@@ -9,7 +9,8 @@ forks.
 
 ## What is here so far
 
-- `build-lv2-pi.sh` — aarch64 build script for the Pi 5.
+- `build-lv2-pi.sh` — aarch64 build script for the Pi 5, with `--zynthian` / `--pistomp`
+  deployment of the standalone.
 
 That is deliberately all of it. Upstream builds VST3, CLAP and (on macOS) an Audio Unit through
 nih-plug, which has no LV2 target, so the LV2 is new code. Before writing it, the fork has to
@@ -56,6 +57,27 @@ figure is the decision:
 - **above ~1.2x, dropouts stable** — phase 2 is worth doing.
 - **near or below 1.0x** — stop. No LV2 wrapper, buffer setting or MOD GUI fixes a host CPU that
   cannot out-run the emulated one.
+
+### Sending it to the Zynthian and the pi-Stomp
+
+```sh
+VXT_PACKAGE=$HOME/VSYNTHXTv202.zip JOBS=4 ./build-lv2-pi.sh --deploy
+```
+
+`--zynthian` sends it to `root@zynthian.local:/usr/local/bin`, `--pistomp` to
+`pistomp@pistomp.local:~/bin`, and `--deploy` does both. Each one checks that the device is
+aarch64, checks for missing shared libraries with `ldd`, copies the Roland zip and writes the
+`~/.local/share/VXT Emulator/config.txt` that points at it, and copies this machine's boot
+snapshot cache so the device skips the cold boot.
+
+Both devices run JACK already, so the binary runs there — but neither can *list* it: the
+Zynthian's engine list and the pi-Stomp's MOD-UI both need the LV2 of phase 2. It is a JACK
+client you start over ssh and wire up in the patchbay. The window needs an X display: on the
+Zynthian that is `:1`, the VNC server its plugins' native GUIs already use; the pi-Stomp runs
+MOD-UI headless, so use `:0` if a session is running there, `ssh -X`, or a VNC server.
+
+The binary is built with `-mcpu=native`, which is fine across your Pi 5s and wrong for a Pi 4
+(`--no-tune` for a portable build).
 
 Notes for the Pi:
 - The first boot builds the OS snapshot from scratch (46–51 s on upstream's Mac, minutes here).
