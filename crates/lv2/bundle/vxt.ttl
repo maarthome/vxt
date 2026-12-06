@@ -1,0 +1,172 @@
+@prefix atom:   <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap:   <http://usefulinc.com/ns/doap#> .
+@prefix foaf:   <http://xmlns.com/foaf/0.1/> .
+@prefix lv2:    <http://lv2plug.in/ns/lv2core#> .
+@prefix midi:   <http://lv2plug.in/ns/ext/midi#> .
+@prefix mod:    <http://moddevices.com/ns/mod#> .
+@prefix pprops: <http://lv2plug.in/ns/ext/port-props#> .
+@prefix rdf:    <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix state:  <http://lv2plug.in/ns/ext/state#> .
+@prefix units:  <http://lv2plug.in/ns/extensions/units#> .
+@prefix urid:   <http://lv2plug.in/ns/ext/urid#> .
+
+<https://github.com/maarthome/vxt#lv2>
+	a lv2:Plugin , lv2:InstrumentPlugin ;
+	doap:name "VXT Emulator" ;
+	doap:license <https://opensource.org/licenses/GPL-3.0> ;
+	doap:maintainer [ foaf:name "maarthome" ] ;
+	rdfs:comment """A Roland V-Synth XT. The plugin contains none of Roland's code: it boots the OS update ZIP you give it, which it looks for in VXT_PACKAGE, then in ~/.local/share/VXT Emulator (config.txt, or a zip dropped there), then in this bundle.
+
+The speed output is the emulator's throughput against the hardware's 240 MHz CPU. At or below 1.0 the machine cannot out-run the synth it is emulating and the audio will break up.""" ;
+
+	mod:brand "maarthome" ;
+	mod:label "VXT" ;
+
+	lv2:requiredFeature urid:map ;
+	lv2:optionalFeature lv2:hardRTCapable ;
+	lv2:extensionData state:interface ;
+
+	lv2:port [
+		a atom:AtomPort , lv2:InputPort ;
+		atom:bufferType atom:Sequence ;
+		atom:supports midi:MidiEvent ;
+		lv2:index 0 ;
+		lv2:symbol "midi_in" ;
+		lv2:name "MIDI In"
+	] , [
+		a lv2:AudioPort , lv2:InputPort ;
+		lv2:portProperty lv2:connectionOptional ;
+		lv2:index 1 ;
+		lv2:symbol "in_l" ;
+		lv2:name "In L"
+	] , [
+		a lv2:AudioPort , lv2:InputPort ;
+		lv2:portProperty lv2:connectionOptional ;
+		lv2:index 2 ;
+		lv2:symbol "in_r" ;
+		lv2:name "In R"
+	] , [
+		a lv2:AudioPort , lv2:OutputPort ;
+		lv2:index 3 ;
+		lv2:symbol "out_l" ;
+		lv2:name "Out L"
+	] , [
+		a lv2:AudioPort , lv2:OutputPort ;
+		lv2:index 4 ;
+		lv2:symbol "out_r" ;
+		lv2:name "Out R"
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:index 5 ;
+		lv2:symbol "input_level" ;
+		lv2:name "Input Level" ;
+		lv2:default 0.0 ;
+		lv2:minimum -12.0 ;
+		lv2:maximum 12.0 ;
+		units:unit units:db
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:index 6 ;
+		lv2:symbol "output_level" ;
+		lv2:name "Output Level" ;
+		lv2:default 0.0 ;
+		lv2:minimum -12.0 ;
+		lv2:maximum 12.0 ;
+		units:unit units:db
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 7 ;
+		lv2:symbol "c1" ;
+		lv2:name "C1" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 127.0
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 8 ;
+		lv2:symbol "c2" ;
+		lv2:name "C2" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 127.0
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 9 ;
+		lv2:symbol "pad_x" ;
+		lv2:name "Pad X" ;
+		lv2:default 64.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 127.0
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 10 ;
+		lv2:symbol "pad_y" ;
+		lv2:name "Pad Y" ;
+		lv2:default 64.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 127.0
+	] , [
+		a lv2:ControlPort , lv2:InputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 11 ;
+		lv2:symbol "beam" ;
+		lv2:name "Beam" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 127.0
+	] , [
+		a lv2:ControlPort , lv2:OutputPort ;
+		lv2:designation lv2:latency ;
+		lv2:portProperty lv2:reportsLatency , lv2:integer , pprops:notOnGUI ;
+		lv2:index 12 ;
+		lv2:symbol "latency" ;
+		lv2:name "Latency" ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 65536.0
+	] , [
+		a lv2:ControlPort , lv2:OutputPort ;
+		lv2:portProperty lv2:integer , lv2:enumeration ;
+		lv2:index 13 ;
+		lv2:symbol "status" ;
+		lv2:name "Status" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 4.0 ;
+		lv2:scalePoint
+			[ rdfs:label "Starting" ; rdf:value 0.0 ] ,
+			[ rdfs:label "Booting" ; rdf:value 1.0 ] ,
+			[ rdfs:label "Loading" ; rdf:value 2.0 ] ,
+			[ rdfs:label "Ready" ; rdf:value 3.0 ] ,
+			[ rdfs:label "Failed" ; rdf:value 4.0 ]
+	] , [
+		a lv2:ControlPort , lv2:OutputPort ;
+		lv2:index 14 ;
+		lv2:symbol "boot" ;
+		lv2:name "Boot" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 100.0 ;
+		units:unit units:pc
+	] , [
+		a lv2:ControlPort , lv2:OutputPort ;
+		lv2:index 15 ;
+		lv2:symbol "speed" ;
+		lv2:name "Speed" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 4.0
+	] , [
+		a lv2:ControlPort , lv2:OutputPort ;
+		lv2:portProperty lv2:integer ;
+		lv2:index 16 ;
+		lv2:symbol "dropouts" ;
+		lv2:name "Dropouts" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1000000.0
+	] .

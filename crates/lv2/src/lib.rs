@@ -1,0 +1,712 @@
+//! VXT as an LV2 instrument: the V-Synth XT emulator behind a hand-written LV2 C ABI, with no
+//! bindings crate, so it builds on a Raspberry Pi with nothing but the engine's own dependencies.
+//!
+//! Upstream ships VST3, CLAP and (on macOS) an Audio Unit through nih-plug, which has no LV2
+//! target. This crate wraps `vxt-engine` directly instead: the engine already runs the emulated
+//! board on its own worker thread and streams 44.1 kHz stereo through a wait-free port, so the
+//! audio thread here only moves frames, stamps MIDI and reads meters.
+//!
+//! What the host sees: MIDI in, stereo in (the V-Synth's `ExtIn` and the VC-2 vocoder use it),
+//! stereo out, input and output levels, the five performance controllers the XT rack lacks, and
+//! five output meters — latency, status, boot progress, speed and dropouts. The speed meter is
+//! the emulator's throughput against the real hardware's 240 MHz: at or below 1.0 the machine
+//! cannot out-run the synth it is emulating, which is the number to watch on a Pi.
+//!
+//! The Roland OS package is never bundled. It is found at run time (see [`paths`]), and a host
+//! that saves plugin state remembers the path it was given.
+
+mod lv2_sys;
+mod paths;
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use lv2_sys::{
+	AtomEvent, AtomSequence, AtomSequenceBody, Descriptor, Feature, LV2Handle, STATE_ERR_NO_PROPERTY, STATE_POD_PORTABLE,
+	STATE_SUCCESS, StateHandle, StateInterface, StateRetrieveFunction, StateStoreFunction, Urid, UridMap, pad_size,
+};
+use vxt_engine::controllers::{CHANNEL, Controller, cc};
+use vxt_engine::{AudioPort, CardMode, Config, ENGINE_RATE, Engine, EngineHandle, HostResampler, InputResampler, Options, Status};
+
+/// The plugin's URI. The TTL in `lv2/` must name the same one.
+const PLUGIN_URI: &CStr = c"https://github.com/maarthome/vxt#lv2";
+/// State property holding the package path.
+const PACKAGE_URI: &CStr = c"https://github.com/maarthome/vxt#package";
+
+const URID_MAP_URI: &CStr = c"http://lv2plug.in/ns/ext/urid#map";
+const MIDI_EVENT_URI: &CStr = c"http://lv2plug.in/ns/ext/midi#MidiEvent";
+const ATOM_STRING_URI: &CStr = c"http://lv2plug.in/ns/ext/atom#String";
+const STATE_INTERFACE_URI: &CStr = c"http://lv2plug.in/ns/ext/state#interface";
+
+/// The emulated SH-4 runs at 240 MHz; the speed meter is measured against it.
+const SH4_HZ: f64 = 240_000_000.0;
+/// Largest block rendered in one go. A bigger host block is rendered in several.
+const MAX_BLOCK: usize = 8192;
+/// How often the meters are recomputed.
+const METER_PERIOD_SECS: f64 = 0.5;
+
+// Port indices, in the order the TTL declares them.
+const PORT_MIDI_IN: u32 = 0;
+const PORT_IN_L: u32 = 1;
+const PORT_IN_R: u32 = 2;
+const PORT_OUT_L: u32 = 3;
+const PORT_OUT_R: u32 = 4;
+const PORT_INPUT_LEVEL: u32 = 5;
+const PORT_OUTPUT_LEVEL: u32 = 6;
+const PORT_C1: u32 = 7;
+const PORT_C2: u32 = 8;
+const PORT_PAD_X: u32 = 9;
+const PORT_PAD_Y: u32 = 10;
+const PORT_BEAM: u32 = 11;
+const PORT_LATENCY: u32 = 12;
+const PORT_STATUS: u32 = 13;
+const PORT_BOOT: u32 = 14;
+const PORT_SPEED: u32 = 15;
+const PORT_DROPOUTS: u32 = 16;
+
+/// Status values written to the status port.
+const STATUS_STARTING: f32 = 0.0;
+const STATUS_BOOTING: f32 = 1.0;
+const STATUS_LOADING: f32 = 2.0;
+const STATUS_READY: f32 = 3.0;
+const STATUS_FAILED: f32 = 4.0;
+
+/// Where the host's buffers are. Null until `connect_port` names them.
+struct Ports {
+	midi_in: *const AtomSequence,
+	in_l: *const f32,
+	in_r: *const f32,
+	out_l: *mut f32,
+	out_r: *mut f32,
+	input_level: *const f32,
+	output_level: *const f32,
+	controllers: [*const f32; 5],
+	latency: *mut f32,
+	status: *mut f32,
+	boot: *mut f32,
+	speed: *mut f32,
+	dropouts: *mut f32,
+}
+
+impl Default for Ports {
+	fn default() -> Self {
+		Self {
+			midi_in: std::ptr::null(),
+			in_l: std::ptr::null(),
+			in_r: std::ptr::null(),
+			out_l: std::ptr::null_mut(),
+			out_r: std::ptr::null_mut(),
+			input_level: std::ptr::null(),
+			output_level: std::ptr::null(),
+			controllers: [std::ptr::null(); 5],
+			latency: std::ptr::null_mut(),
+			status: std::ptr::null_mut(),
+			boot: std::ptr::null_mut(),
+			speed: std::ptr::null_mut(),
+			dropouts: std::ptr::null_mut(),
+		}
+	}
+}
+
+/// Throughput of the emulator against the real hardware, recomputed twice a second.
+struct Meters {
+	taken: Option<(Instant, u64, u64)>,
+	speed: f32,
+	dropouts: f32,
+	status: f32,
+	boot: f32,
+}
+
+impl Default for Meters {
+	fn default() -> Self {
+		Self { taken: None, speed: 0.0, dropouts: 0.0, status: STATUS_STARTING, boot: 0.0 }
+	}
+}
+
+struct Plugin {
+	host_rate: f64,
+	midi_event: Urid,
+	package_urid: Urid,
+	atom_string: Urid,
+
+	/// The engine, and the port it hands to the audio thread. Both are locked only with
+	/// `try_lock` from `run`, so the audio thread never waits for a restart.
+	engine: Mutex<Option<EngineHandle>>,
+	pending: Mutex<Option<AudioPort>>,
+	package: Mutex<Option<PathBuf>>,
+	bundle: Option<PathBuf>,
+
+	// Audio-thread state.
+	audio: Option<AudioPort>,
+	resampler: Option<HostResampler>,
+	in_resampler: Option<InputResampler>,
+	scratch: Vec<[f32; 2]>,
+	in_scratch: Vec<[f32; 2]>,
+	last_at: u64,
+	last_controllers: [Option<u8>; 5],
+	meters: Meters,
+	ports: Ports,
+}
+
+impl Plugin {
+	/// Start an engine on `package` and hand its port to the audio thread. Never called from
+	/// the audio thread: `Engine::start` allocates and spawns the worker.
+	fn start_engine(&self, package: PathBuf) {
+		let card = match std::env::var("VXT_CARD").unwrap_or_default().to_ascii_lowercase().as_str() {
+			"vc1" | "d50" => CardMode::Vc1,
+			"vc2" | "vocoder" => CardMode::Vc2,
+			_ => CardMode::VSynth,
+		};
+		let fill = std::env::var("VXT_FILL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(Options::default().target_fill_frames);
+		let options = Options { target_fill_frames: fill, ..Options::default() };
+		let config = Config { card, options, ..Config::new(&package, paths::cache_dir()) };
+		match Engine::start(config) {
+			Ok(mut handle) => {
+				let port = handle.take_audio();
+				if let Ok(mut slot) = self.pending.lock() {
+					*slot = port;
+				}
+				if let Ok(mut slot) = self.engine.lock() {
+					*slot = Some(handle);
+				}
+				if let Ok(mut slot) = self.package.lock() {
+					*slot = Some(package);
+				}
+			}
+			Err(e) => eprintln!("VXT LV2: could not start the engine: {e}"),
+		}
+	}
+
+	/// Take a port handed over by a (re)start. Returns true when one arrived.
+	fn exchange_audio(&mut self) -> bool {
+		let Ok(mut slot) = self.pending.try_lock() else { return false };
+		match slot.take() {
+			Some(port) => {
+				self.audio = Some(port);
+				true
+			}
+			None => false,
+		}
+	}
+
+	/// Queue this block's MIDI. `now` is the frame the host's "now" meets in the engine.
+	fn send_events(&mut self, n_samples: u32, now: u64) {
+		let seq = self.ports.midi_in;
+		if seq.is_null() {
+			return;
+		}
+		let to_engine = ENGINE_RATE / self.host_rate;
+		// SAFETY: the host owns this buffer for the length of `run`, and the sizes in the atom
+		// header bound every read below.
+		let (body_size, base) = unsafe { ((*seq).atom.size as usize, std::ptr::addr_of!((*seq).body).cast::<u8>()) };
+		let mut offset = size_of::<AtomSequenceBody>();
+		while offset + size_of::<AtomEvent>() <= body_size {
+			// SAFETY: `offset` stays inside the sequence body, checked by the loop condition.
+			// Read unaligned: the spec aligns atoms to eight bytes, but a reference to a
+			// misaligned address would be undefined behaviour if a host ever got that wrong.
+			let event = unsafe { base.add(offset).cast::<AtomEvent>().read_unaligned() };
+			let size = event.body.size as usize;
+			if offset + size_of::<AtomEvent>() + size > body_size {
+				break;
+			}
+			if event.body.atom_type == self.midi_event && (1..=3).contains(&size) {
+				// SAFETY: the body follows its header, and `size` bytes of it are in the buffer.
+				let bytes = unsafe { std::slice::from_raw_parts(base.add(offset + size_of::<AtomEvent>()), size) };
+				let frames = event.time_frames.max(0).min(i64::from(n_samples)) as f64;
+				#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "a non-negative offset of a few thousand frames")]
+				let at = (now + (frames * to_engine) as u64).max(self.last_at);
+				if let Some(port) = self.audio.as_mut()
+					&& port.send_midi(at, bytes)
+				{
+					self.last_at = at;
+				}
+			}
+			offset += size_of::<AtomEvent>() + pad_size(size);
+		}
+	}
+
+	/// The five controller CCs, sent once each and again whenever a value changes. The engine
+	/// assigns their CC numbers in the synth itself after every boot, so nothing is sent until
+	/// it reports the assignments are in place, and all five are resent when they come back.
+	fn send_controllers(&mut self, now: u64) {
+		let assigned = self.audio.as_ref().is_some_and(AudioPort::controllers_assigned);
+		if !assigned {
+			self.last_controllers = [None; 5];
+			return;
+		}
+		for (index, controller) in Controller::ALL.into_iter().enumerate() {
+			let raw = read_control(self.ports.controllers[index], 0.0);
+			#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=127 first")]
+			let value = raw.clamp(0.0, 127.0).round() as u8;
+			if self.last_controllers[index] == Some(value) {
+				continue;
+			}
+			let message = [0xB0 | CHANNEL, cc(controller), value];
+			let at = now.max(self.last_at);
+			if let Some(port) = self.audio.as_mut()
+				&& port.send_midi(at, &message)
+			{
+				self.last_at = at;
+				self.last_controllers[index] = Some(value);
+			}
+		}
+	}
+
+	/// Recompute the meters at most twice a second. `cycles` per busy second against the
+	/// hardware's clock is the throughput figure; the host's own load does not enter it.
+	fn update_meters(&mut self) {
+		let now = Instant::now();
+		if self.meters.taken.is_some_and(|(t, _, _)| now.duration_since(t).as_secs_f64() < METER_PERIOD_SECS) {
+			return;
+		}
+		let Ok(slot) = self.engine.try_lock() else { return };
+		let Some(engine) = slot.as_ref() else { return };
+		let stats = engine.stats();
+		self.meters.dropouts = stats.underrun_calls as f32;
+		(self.meters.status, self.meters.boot) = match engine.status() {
+			Status::Starting => (STATUS_STARTING, 0.0),
+			Status::Booting { percent } => (STATUS_BOOTING, percent),
+			Status::LoadingSnapshot => (STATUS_LOADING, 0.0),
+			Status::Ready { .. } => (STATUS_READY, 100.0),
+			Status::Failed(_) => (STATUS_FAILED, 0.0),
+		};
+		if let Some((taken, cycles, busy)) = self.meters.taken {
+			let elapsed = now.duration_since(taken).as_secs_f64();
+			let run_cycles = stats.cycles.saturating_sub(cycles) as f64;
+			let run_busy = stats.worker_busy_nanos.saturating_sub(busy) as f64 / 1e9;
+			if elapsed > 0.0 && run_busy > 0.0 && run_cycles > 0.0 {
+				#[allow(clippy::cast_possible_truncation, reason = "a ratio of a few units")]
+				let speed = (run_cycles / run_busy / SH4_HZ) as f32;
+				self.meters.speed = speed;
+			}
+		}
+		self.meters.taken = Some((now, stats.cycles, stats.worker_busy_nanos));
+	}
+
+	fn write_meters(&self) {
+		let latency = self.audio.as_ref().map_or(0, AudioPort::target_fill) + self.resampler.as_ref().map_or(0, HostResampler::delay_frames);
+		#[allow(clippy::cast_precision_loss, reason = "a few thousand frames")]
+		write_control(self.ports.latency, latency as f32);
+		write_control(self.ports.status, self.meters.status);
+		write_control(self.ports.boot, self.meters.boot);
+		write_control(self.ports.speed, self.meters.speed);
+		write_control(self.ports.dropouts, self.meters.dropouts);
+	}
+}
+
+/// A control input's value, or `fallback` when the host connected nothing.
+fn read_control(ptr: *const f32, fallback: f32) -> f32 {
+	if ptr.is_null() {
+		return fallback;
+	}
+	// SAFETY: a connected control port points at one float the host owns for this run.
+	unsafe { *ptr }
+}
+
+fn write_control(ptr: *mut f32, value: f32) {
+	if !ptr.is_null() {
+		// SAFETY: a connected control output port points at one float the host owns.
+		unsafe { *ptr = value };
+	}
+}
+
+/// Decibels to a linear gain, as the nih-plug build's level knobs use.
+fn to_gain(db: f32) -> f32 {
+	if db.abs() < f32::EPSILON { 1.0 } else { 10f32.powf(db / 20.0) }
+}
+
+unsafe extern "C" fn instantiate(
+	_descriptor: *const Descriptor,
+	sample_rate: f64,
+	bundle_path: *const c_char,
+	features: *const *const Feature,
+) -> LV2Handle {
+	// The URID map is required: without it MIDI events cannot be recognised.
+	let mut map: Option<&UridMap> = None;
+	if !features.is_null() {
+		let mut i = 0;
+		loop {
+			// SAFETY: the host's feature array is NULL-terminated.
+			let feature = unsafe { *features.add(i) };
+			if feature.is_null() {
+				break;
+			}
+			// SAFETY: a non-null entry points at a feature the host owns for this call.
+			let feature = unsafe { &*feature };
+			// SAFETY: a feature's URI is a NUL-terminated string.
+			if !feature.uri.is_null() && unsafe { CStr::from_ptr(feature.uri) } == URID_MAP_URI && !feature.data.is_null() {
+				// SAFETY: the urid:map feature's data is an LV2_URID_Map.
+				map = Some(unsafe { &*feature.data.cast::<UridMap>() });
+			}
+			i += 1;
+		}
+	}
+	let Some(map) = map else {
+		eprintln!("VXT LV2: the host did not offer urid:map, which this plugin requires");
+		return std::ptr::null_mut();
+	};
+	let Some(map_fn) = map.map else {
+		eprintln!("VXT LV2: the host's urid:map has no map function");
+		return std::ptr::null_mut();
+	};
+	// SAFETY: calling the host's mapper with NUL-terminated URIs, as the extension specifies.
+	let (midi_event, package_urid, atom_string) = unsafe {
+		(
+			map_fn(map.handle, MIDI_EVENT_URI.as_ptr()),
+			map_fn(map.handle, PACKAGE_URI.as_ptr()),
+			map_fn(map.handle, ATOM_STRING_URI.as_ptr()),
+		)
+	};
+
+	let bundle = (!bundle_path.is_null())
+		// SAFETY: the host passes a NUL-terminated path.
+		.then(|| unsafe { CStr::from_ptr(bundle_path) })
+		.and_then(|p| p.to_str().ok())
+		.map(PathBuf::from);
+
+	let resampler = if (sample_rate - ENGINE_RATE).abs() < 0.5 {
+		None
+	} else {
+		match HostResampler::new(sample_rate, MAX_BLOCK) {
+			Ok(r) => Some(r),
+			Err(e) => {
+				eprintln!("VXT LV2: cannot build the sample-rate converter: {e}");
+				return std::ptr::null_mut();
+			}
+		}
+	};
+	let in_resampler = if (sample_rate - ENGINE_RATE).abs() < 0.5 {
+		None
+	} else {
+		match InputResampler::new(sample_rate, MAX_BLOCK) {
+			Ok(r) => Some(r),
+			Err(e) => {
+				eprintln!("VXT LV2: cannot build the input sample-rate converter: {e}");
+				return std::ptr::null_mut();
+			}
+		}
+	};
+
+	let plugin = Box::new(Plugin {
+		host_rate: sample_rate,
+		midi_event,
+		package_urid,
+		atom_string,
+		engine: Mutex::new(None),
+		pending: Mutex::new(None),
+		package: Mutex::new(None),
+		bundle,
+		audio: None,
+		resampler,
+		in_resampler,
+		scratch: vec![[0.0; 2]; MAX_BLOCK],
+		in_scratch: vec![[0.0; 2]; MAX_BLOCK],
+		last_at: 0,
+		last_controllers: [None; 5],
+		meters: Meters::default(),
+		ports: Ports::default(),
+	});
+
+	// A host that restores state gives the package path before the first run; without one, the
+	// engine starts now on whatever the machine offers.
+	match paths::resolve_package(None, plugin.bundle.as_deref()) {
+		Some(package) => {
+			eprintln!("VXT LV2: package {}", package.display());
+			plugin.start_engine(package);
+		}
+		None => eprintln!(
+			"VXT LV2: no V-Synth XT OS package found. Set VXT_PACKAGE, or put the zip in ~/.local/share/VXT Emulator/, or name it in that folder's config.txt"
+		),
+	}
+
+	Box::into_raw(plugin).cast()
+}
+
+unsafe extern "C" fn connect_port(instance: LV2Handle, port: u32, data: *mut c_void) {
+	if instance.is_null() {
+		return;
+	}
+	// SAFETY: the host passes back the handle `instantiate` returned, and calls this from a
+	// thread that is not running `run`.
+	let plugin = unsafe { &mut *instance.cast::<Plugin>() };
+	match port {
+		PORT_MIDI_IN => plugin.ports.midi_in = data.cast(),
+		PORT_IN_L => plugin.ports.in_l = data.cast(),
+		PORT_IN_R => plugin.ports.in_r = data.cast(),
+		PORT_OUT_L => plugin.ports.out_l = data.cast(),
+		PORT_OUT_R => plugin.ports.out_r = data.cast(),
+		PORT_INPUT_LEVEL => plugin.ports.input_level = data.cast(),
+		PORT_OUTPUT_LEVEL => plugin.ports.output_level = data.cast(),
+		PORT_C1 => plugin.ports.controllers[0] = data.cast(),
+		PORT_C2 => plugin.ports.controllers[1] = data.cast(),
+		PORT_PAD_X => plugin.ports.controllers[2] = data.cast(),
+		PORT_PAD_Y => plugin.ports.controllers[3] = data.cast(),
+		PORT_BEAM => plugin.ports.controllers[4] = data.cast(),
+		PORT_LATENCY => plugin.ports.latency = data.cast(),
+		PORT_STATUS => plugin.ports.status = data.cast(),
+		PORT_BOOT => plugin.ports.boot = data.cast(),
+		PORT_SPEED => plugin.ports.speed = data.cast(),
+		PORT_DROPOUTS => plugin.ports.dropouts = data.cast(),
+		_ => {}
+	}
+}
+
+unsafe extern "C" fn activate(_instance: LV2Handle) {}
+
+unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
+	if instance.is_null() {
+		return;
+	}
+	// SAFETY: the handle `instantiate` returned, used by one thread at a time.
+	let plugin = unsafe { &mut *instance.cast::<Plugin>() };
+	let frames = n_samples as usize;
+
+	// A restarted engine hands over a new port between blocks.
+	if plugin.exchange_audio() {
+		plugin.last_at = 0;
+		plugin.last_controllers = [None; 5];
+		if let Some(r) = plugin.resampler.as_mut() {
+			r.new_port();
+		}
+	}
+
+	// MIDI is stamped one fill past the playback position, so a message meets the audio it
+	// belongs to whatever its offset in the block.
+	let now = match plugin.audio.as_mut() {
+		Some(port) => {
+			let consumed = port.consumed();
+			let lead = plugin.resampler.as_mut().map_or(0, |r| r.stamp_lead(consumed));
+			consumed + port.target_fill() as u64 + lead
+		}
+		None => 0,
+	};
+	plugin.send_events(n_samples, now);
+	plugin.send_controllers(now);
+
+	let ready = plugin.audio.as_ref().is_some_and(AudioPort::is_ready);
+	let input_gain = to_gain(read_control(plugin.ports.input_level, 0.0));
+	let output_gain = to_gain(read_control(plugin.ports.output_level, 0.0));
+
+	let mut done = 0;
+	while done < frames {
+		let n = (frames - done).min(MAX_BLOCK);
+
+		// Stereo in first: the V-Synth's ExtIn and the VC-2 vocoder read it.
+		if ready
+			&& !plugin.ports.in_l.is_null()
+			&& !plugin.ports.in_r.is_null()
+			&& let Some(port) = plugin.audio.as_mut()
+		{
+			// SAFETY: the host owns `n_samples` floats on each connected audio port.
+			let (left, right) = unsafe {
+				(
+					std::slice::from_raw_parts(plugin.ports.in_l.add(done), n),
+					std::slice::from_raw_parts(plugin.ports.in_r.add(done), n),
+				)
+			};
+			for i in 0..n {
+				plugin.in_scratch[i] = [left[i] * input_gain, right[i] * input_gain];
+			}
+			match plugin.in_resampler.as_mut() {
+				Some(r) => r.push(port, &plugin.in_scratch[..n]),
+				None => {
+					port.push_input_frames(&plugin.in_scratch[..n]);
+				}
+			}
+		}
+
+		// Out: silence until the engine has queued its first second.
+		match (ready, plugin.audio.as_mut()) {
+			(true, Some(port)) => {
+				let out = &mut plugin.scratch[..n];
+				match plugin.resampler.as_mut() {
+					Some(r) => r.render(port, out),
+					None => {
+						port.pop_frames(out);
+					}
+				}
+			}
+			_ => plugin.scratch[..n].fill([0.0; 2]),
+		}
+
+		if !plugin.ports.out_l.is_null() && !plugin.ports.out_r.is_null() {
+			// SAFETY: the host owns `n_samples` floats on each connected audio port.
+			let (left, right) = unsafe {
+				(
+					std::slice::from_raw_parts_mut(plugin.ports.out_l.add(done), n),
+					std::slice::from_raw_parts_mut(plugin.ports.out_r.add(done), n),
+				)
+			};
+			for (i, frame) in plugin.scratch[..n].iter().enumerate() {
+				left[i] = frame[0] * output_gain;
+				right[i] = frame[1] * output_gain;
+			}
+		}
+		done += n;
+	}
+
+	plugin.update_meters();
+	plugin.write_meters();
+}
+
+unsafe extern "C" fn deactivate(_instance: LV2Handle) {}
+
+unsafe extern "C" fn cleanup(instance: LV2Handle) {
+	if instance.is_null() {
+		return;
+	}
+	// SAFETY: the handle `instantiate` returned, given back exactly once. Dropping the engine
+	// handle stops its worker thread.
+	drop(unsafe { Box::from_raw(instance.cast::<Plugin>()) });
+}
+
+unsafe extern "C" fn save(
+	instance: LV2Handle,
+	store: StateStoreFunction,
+	handle: StateHandle,
+	_flags: u32,
+	_features: *const *const Feature,
+) -> u32 {
+	if instance.is_null() {
+		return STATE_ERR_NO_PROPERTY;
+	}
+	// SAFETY: the handle `instantiate` returned.
+	let plugin = unsafe { &*instance.cast::<Plugin>() };
+	let Some(store) = store else { return STATE_ERR_NO_PROPERTY };
+	let Ok(slot) = plugin.package.lock() else { return STATE_ERR_NO_PROPERTY };
+	let Some(path) = slot.as_ref().and_then(|p| p.to_str()) else { return STATE_SUCCESS };
+	let mut bytes = path.as_bytes().to_vec();
+	bytes.push(0);
+	// SAFETY: the host's store function, called with a POD string it copies before returning.
+	unsafe {
+		store(
+			handle,
+			plugin.package_urid,
+			bytes.as_ptr().cast::<c_void>(),
+			bytes.len(),
+			plugin.atom_string,
+			STATE_POD_PORTABLE,
+		)
+	}
+}
+
+unsafe extern "C" fn restore(
+	instance: LV2Handle,
+	retrieve: StateRetrieveFunction,
+	handle: StateHandle,
+	_flags: u32,
+	_features: *const *const Feature,
+) -> u32 {
+	if instance.is_null() {
+		return STATE_ERR_NO_PROPERTY;
+	}
+	// SAFETY: the handle `instantiate` returned. The host calls this off the audio thread.
+	let plugin = unsafe { &*instance.cast::<Plugin>() };
+	let Some(retrieve) = retrieve else { return STATE_ERR_NO_PROPERTY };
+	let mut size = 0usize;
+	let mut value_type = 0u32;
+	let mut flags = 0u32;
+	// SAFETY: the host's retrieve function, which fills the three out-parameters.
+	let value = unsafe { retrieve(handle, plugin.package_urid, &raw mut size, &raw mut value_type, &raw mut flags) };
+	if value.is_null() || size == 0 {
+		return STATE_ERR_NO_PROPERTY;
+	}
+	// SAFETY: the host owns `size` bytes at `value` until this call returns.
+	let bytes = unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) };
+	let text = match std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default()) {
+		Ok(t) if !t.is_empty() => t,
+		_ => return STATE_ERR_NO_PROPERTY,
+	};
+	let saved = PathBuf::from(text);
+	let current = plugin.package.lock().ok().and_then(|s| s.clone());
+	if current.as_deref() == Some(saved.as_path()) {
+		return STATE_SUCCESS;
+	}
+	if let Some(package) = paths::resolve_package(Some(&saved), plugin.bundle.as_deref()) {
+		eprintln!("VXT LV2: restoring with package {}", package.display());
+		plugin.start_engine(package);
+		STATE_SUCCESS
+	} else {
+		eprintln!("VXT LV2: the saved package {} is gone", saved.display());
+		STATE_ERR_NO_PROPERTY
+	}
+}
+
+static STATE_INTERFACE: StateInterface = StateInterface { save: Some(save), restore: Some(restore) };
+
+unsafe extern "C" fn extension_data(uri: *const c_char) -> *const c_void {
+	if uri.is_null() {
+		return std::ptr::null();
+	}
+	// SAFETY: the host passes a NUL-terminated URI.
+	if unsafe { CStr::from_ptr(uri) } == STATE_INTERFACE_URI {
+		return std::ptr::from_ref(&STATE_INTERFACE).cast();
+	}
+	std::ptr::null()
+}
+
+/// The descriptor is read-only and its pointer is to a string constant, so sharing it is sound.
+struct SyncDescriptor(Descriptor);
+// SAFETY: every field is either a plain function pointer or a pointer to a `'static` C string.
+unsafe impl Sync for SyncDescriptor {}
+
+static DESCRIPTOR: SyncDescriptor = SyncDescriptor(Descriptor {
+	uri: PLUGIN_URI.as_ptr(),
+	instantiate: Some(instantiate),
+	connect_port: Some(connect_port),
+	activate: Some(activate),
+	run: Some(run),
+	deactivate: Some(deactivate),
+	cleanup: Some(cleanup),
+	extension_data: Some(extension_data),
+});
+
+/// The LV2 entry point.
+#[unsafe(no_mangle)]
+pub extern "C" fn lv2_descriptor(index: u32) -> *const Descriptor {
+	if index == 0 { std::ptr::from_ref(&DESCRIPTOR.0) } else { std::ptr::null() }
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::lv2_sys::Atom;
+
+	#[test]
+	fn only_one_descriptor_is_offered() {
+		assert!(!lv2_descriptor(0).is_null());
+		assert!(lv2_descriptor(1).is_null());
+	}
+
+	#[test]
+	fn the_descriptor_carries_the_plugin_uri() {
+		// SAFETY: the descriptor's URI is a 'static C string.
+		let uri = unsafe { CStr::from_ptr((*lv2_descriptor(0)).uri) };
+		assert_eq!(uri, PLUGIN_URI);
+	}
+
+	#[test]
+	fn gain_is_unity_at_zero_decibels() {
+		assert!((to_gain(0.0) - 1.0).abs() < 1e-6);
+		assert!(to_gain(-12.0) < 1.0);
+		assert!(to_gain(12.0) > 1.0);
+	}
+
+	#[test]
+	fn atom_bodies_are_padded_to_eight() {
+		assert_eq!(pad_size(1), 8);
+		assert_eq!(pad_size(3), 8);
+		assert_eq!(pad_size(8), 8);
+		assert_eq!(pad_size(9), 16);
+	}
+
+	#[test]
+	fn the_abi_structs_have_the_layout_the_headers_specify() {
+		assert_eq!(size_of::<Atom>(), 8);
+		assert_eq!(size_of::<AtomEvent>(), 16);
+		assert_eq!(size_of::<AtomSequenceBody>(), 8);
+		assert_eq!(size_of::<AtomSequence>(), 16);
+	}
+}

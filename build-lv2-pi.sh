@@ -1,31 +1,26 @@
 #!/usr/bin/env bash
 #
-# Build VXT on a Raspberry Pi 5 (aarch64, Debian trixie).
+# Build VXT on a Raspberry Pi 5 (aarch64, Debian trixie) and install it on the Zynthian
+# and the pi-Stomp.
 #
-# Phase 1 (now): the upstream project has no LV2 wrapper, so this builds the JACK
-# standalone, `vxt-standalone`, which is what answers the only question that matters
-# first: can a Pi 5 run the emulation at real time? See MY_CHANGES.md.
-#
-# Phase 2 (later, only if phase 1 keeps up): an LV2 around `vxt-engine`, plus the
-# MOD GUI for the pi-Stomp and a Zynthian widget. Until then --zynthian and
-# --pistomp send the standalone, which neither device can list as an engine.
+# Default build is the LV2 instrument (crates/lv2), which is this fork's own work: upstream
+# ships VST3, CLAP and an Audio Unit through nih-plug, which has no LV2 target. The JACK
+# standalone upstream does build is still available with --standalone.
 #
 # Usage:
-#   ./build-lv2-pi.sh --deps          # apt packages (once)
-#   ./build-lv2-pi.sh --rust          # rustup toolchain, trixie's rustc is too old (once)
-#   JOBS=4 ./build-lv2-pi.sh          # build the standalone
-#   JOBS=4 ./build-lv2-pi.sh --run    # build, then run it on JACK
-#   JOBS=4 ./build-lv2-pi.sh --zynthian   # build, then send it to the Zynthian
-#   JOBS=4 ./build-lv2-pi.sh --pistomp    # ... or to the pi-Stomp (--deploy for both)
+#   ./build-lv2-pi.sh --deps              # apt packages (once)
+#   ./build-lv2-pi.sh --rust              # rustup toolchain, trixie's rustc is too old (once)
+#   JOBS=4 ./build-lv2-pi.sh              # build the LV2
+#   JOBS=4 ./build-lv2-pi.sh --deploy     # build it and install on both devices
+#   JOBS=4 ./build-lv2-pi.sh --zynthian   # ... the Zynthian only
+#   JOBS=4 ./build-lv2-pi.sh --pistomp    # ... the pi-Stomp only
+#   JOBS=4 ./build-lv2-pi.sh --standalone --run   # upstream's JACK standalone, run here
 #
 # Environment:
 #   JOBS        parallel cargo jobs (default 4)
 #   CPU_TUNE    compiler tuning flags (default -mcpu=native; --no-tune clears it)
 #   VXT_LTO     fat | thin | off. Default: thin below 8 GB of RAM, else fat.
-#               Upstream's release profile is fat LTO with one codegen unit, which
-#               is what the linker needs ~6 GB for on this tree.
-#   VXT_PACKAGE path to the Roland OS zip, needed to run or deploy. Unset, the script
-#               takes the first zip in ROM/ next to this script.
+#   VXT_PACKAGE path to the Roland OS zip. Unset, the script takes the first zip in ROM/.
 #   ZYNTHIAN    ssh target for --zynthian (default root@zynthian.local)
 #   PISTOMP     ssh target for --pistomp  (default pistomp@pistomp.local)
 #
@@ -33,6 +28,9 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$REPO_DIR/crates/plugin"
+BUNDLE_SRC="$REPO_DIR/crates/lv2/bundle"
+BUNDLE_NAME="VXT.lv2"
+STAGE_DIR="$REPO_DIR/target/$BUNDLE_NAME"
 
 JOBS="${JOBS:-4}"
 CPU_TUNE="${CPU_TUNE--mcpu=native}"
@@ -43,10 +41,14 @@ DO_RUN=0
 DO_DUMMY=0
 DO_ZYN=0
 DO_PISTOMP=0
+BUILD_LV2=1
+BUILD_STANDALONE=0
 MIN_RUST="1.97"
 ZYNTHIAN="${ZYNTHIAN:-root@zynthian.local}"
+ZYN_LV2_DIR="${ZYN_LV2_DIR:-/usr/local/lib/lv2}"
 ZYN_BIN_DIR="${ZYN_BIN_DIR:-/usr/local/bin}"
 PISTOMP="${PISTOMP:-pistomp@pistomp.local}"
+PISTOMP_LV2_DIR="${PISTOMP_LV2_DIR:-.lv2}"
 PISTOMP_BIN_DIR="${PISTOMP_BIN_DIR:-bin}"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; BLD=$'\033[1m'; OFF=$'\033[0m'
@@ -55,25 +57,26 @@ warn() { printf '%s==> %s%s\n' "$YEL" "$*" "$OFF" >&2; }
 die()  { printf '%s==> %s%s\n' "$RED" "$*" "$OFF" >&2; exit 1; }
 
 usage() {
-	sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 	exit 0
 }
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--deps)      DO_DEPS=1 ;;
-		--rust)      DO_RUST=1 ;;
-		--clean)     DO_CLEAN=1 ;;
-		--run)       DO_RUN=1 ;;
-		--dummy)     DO_RUN=1; DO_DUMMY=1 ;;
-		--no-tune)   CPU_TUNE="" ;;
+		--deps)       DO_DEPS=1 ;;
+		--rust)       DO_RUST=1 ;;
+		--clean)      DO_CLEAN=1 ;;
+		--run)        DO_RUN=1; BUILD_STANDALONE=1 ;;
+		--dummy)      DO_RUN=1; DO_DUMMY=1; BUILD_STANDALONE=1 ;;
+		--standalone) BUILD_STANDALONE=1 ;;
+		--lv2-only)   BUILD_STANDALONE=0 ;;
+		--no-lv2)     BUILD_LV2=0 ;;
+		--no-tune)    CPU_TUNE="" ;;
 		--zynthian|--zyn) DO_ZYN=1 ;;
-		--pistomp)   DO_PISTOMP=1 ;;
-		--deploy)    DO_ZYN=1; DO_PISTOMP=1 ;;
-		--x11)
-			die "$1 belongs to the LV2 phase, which does not exist yet. See MY_CHANGES.md." ;;
-		-h|--help)   usage ;;
-		*)           die "unknown option: $1 (try --help)" ;;
+		--pistomp)    DO_PISTOMP=1 ;;
+		--deploy)     DO_ZYN=1; DO_PISTOMP=1 ;;
+		-h|--help)    usage ;;
+		*)            die "unknown option: $1 (try --help)" ;;
 	esac
 	shift
 done
@@ -114,7 +117,7 @@ if [ "$DO_DEPS" = 1 ]; then
 	say "installing build dependencies (the list the project's CI uses, plus a C++ toolchain for asmjit)"
 	sudo apt-get update
 	sudo apt-get install -y --no-install-recommends \
-		build-essential pkg-config curl git \
+		build-essential pkg-config curl git rsync \
 		libasound2-dev libgl-dev libjack-dev \
 		libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
 		libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
@@ -153,6 +156,7 @@ printf '    rustc     %s\n'    "$RUSTV"
 printf '    jobs      %s\n'    "$JOBS"
 printf '    tuning    %s\n'    "${CPU_TUNE:-<none>}"
 printf '    lto       %s\n'    "$LTO"
+printf '    targets   %s\n'    "$([ "$BUILD_LV2" = 1 ] && printf 'lv2 '; [ "$BUILD_STANDALONE" = 1 ] && printf 'standalone'; echo)"
 printf '    memory    %s GB RAM, %s GB swap\n' "$MEM_GB" "$SWAP_GB"
 
 if [ "$LTO" = "fat" ] && [ "$MEM_GB" -lt 8 ]; then
@@ -169,13 +173,8 @@ if [ -n "$CPU_TUNE" ]; then
 	fi
 fi
 
-cd "$PLUGIN_DIR"
-
-if [ "$DO_CLEAN" = 1 ]; then
-	say "cargo clean"
-	cargo clean
-fi
-
+# The root workspace's release profile has no LTO of its own; the plugin workspace asks for
+# fat. Both are set here instead, so a 4 GB Pi can fall back to thin.
 export CARGO_PROFILE_RELEASE_LTO="$LTO"
 [ "$LTO" = "fat" ] || export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
 if [ -n "$CPU_TUNE" ]; then
@@ -184,117 +183,154 @@ if [ -n "$CPU_TUNE" ]; then
 	export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native"
 fi
 
-say "building vxt-standalone (first build pulls the crates and compiles Cranelift and asmjit: expect a long one)"
-START="$(date +%s)"
-cargo build --release -j "$JOBS" --bin vxt-standalone
-ELAPSED=$(( $(date +%s) - START ))
-
+SO="$REPO_DIR/target/release/libvxt_lv2.so"
 BIN="$PLUGIN_DIR/target/release/vxt-standalone"
-[ -x "$BIN" ] || die "the build finished but $BIN is missing"
+START="$(date +%s)"
 
-printf '%s==>%s built in %dm %02ds: %s\n' "$GRN" "$OFF" $(( ELAPSED / 60 )) $(( ELAPSED % 60 )) "$BIN"
+if [ "$DO_CLEAN" = 1 ]; then
+	say "cargo clean"
+	( cd "$REPO_DIR" && cargo clean )
+	( cd "$PLUGIN_DIR" && cargo clean )
+fi
+
+if [ "$BUILD_LV2" = 1 ]; then
+	say "building the LV2 (first build compiles Cranelift and asmjit: expect a long one)"
+	( cd "$REPO_DIR" && cargo build --release -j "$JOBS" -p vxt-lv2 )
+	[ -f "$SO" ] || die "the build finished but $SO is missing"
+
+	# Assemble the bundle: the shared object next to the two Turtle files.
+	rm -rf "$STAGE_DIR"
+	mkdir -p "$STAGE_DIR"
+	cp "$SO" "$STAGE_DIR/vxt_lv2.so"
+	cp "$BUNDLE_SRC/manifest.ttl" "$BUNDLE_SRC/vxt.ttl" "$STAGE_DIR/"
+	say "bundle $STAGE_DIR"
+	command -v lv2ls >/dev/null 2>&1 && LV2_PATH="$REPO_DIR/target" lv2ls 2>/dev/null | grep -q "maarthome/vxt" \
+		&& say "lilv reads the bundle and finds the plugin"
+fi
+
+if [ "$BUILD_STANDALONE" = 1 ]; then
+	say "building vxt-standalone"
+	( cd "$PLUGIN_DIR" && cargo build --release -j "$JOBS" --bin vxt-standalone )
+	[ -x "$BIN" ] || die "the build finished but $BIN is missing"
+	say "binary $BIN"
+fi
+
+ELAPSED=$(( $(date +%s) - START ))
+printf '%s==>%s built in %dm %02ds\n' "$GRN" "$OFF" $(( ELAPSED / 60 )) $(( ELAPSED % 60 ))
 
 # -------------------------------------------------------------------- deploy
-#
-# There is no LV2 yet, so both devices get the standalone. Each runs JACK already,
-# which is enough to run it and read its speed. Neither can list it as an engine:
-# the Zynthian's engine list and the pi-Stomp's MOD-UI both need the LV2 of phase 2.
 
-# deploy_standalone <ssh target> <remote dir> <display name> <display hint>
-deploy_standalone() {
-	local target="$1" dir="$2" name="$3" hint="$4"
-	local arch missing pkg_name run_path
+# The package and the snapshot cache the plugin needs on the device. The LV2 runs inside the
+# host's process, which exports no environment of its own, so the path has to be on disk
+# there: ~/.local/share/VXT Emulator/config.txt, the same place the nih-plug build uses.
+deploy_support() {
+	local target="$1" name="$2" pkg_name local_cache
 
-	say "sending the standalone to $name ($target)"
-	ssh -o ConnectTimeout=10 "$target" true || die "cannot reach $target over ssh"
-
-	arch="$(ssh "$target" uname -m)"
-	[ "$arch" = "$ARCH" ] || die "$name is $arch and this build is $ARCH"
-
-	ssh "$target" "mkdir -p '$dir'"
-	scp -q "$BIN" "$target:$dir/vxt-standalone"
-	ssh "$target" "chmod +x '$dir/vxt-standalone'"
-
-	case "$dir" in
-		/*) run_path="$dir/vxt-standalone" ;;
-		*)  run_path="~/$dir/vxt-standalone" ;;
-	esac
-	say "installed $run_path on $name"
-
-	missing="$(ssh "$target" "ldd '$dir/vxt-standalone' 2>/dev/null | grep 'not found' || true")"
-	if [ -n "$missing" ]; then
-		warn "$name is missing shared libraries:"
-		printf '%s\n' "$missing" >&2
-		warn "install them there, for example: apt install libjack-jackd2-0 libgl1 libxcb1 libxkbcommon0"
-	else
-		say "every shared library it needs is present on $name"
-	fi
-
-	# The package, and the config file that points at it, so the binary finds it there too.
 	if [ -n "${VXT_PACKAGE:-}" ] && [ -f "$VXT_PACKAGE" ]; then
 		pkg_name="$(basename "$VXT_PACKAGE")"
 		say "copying $pkg_name to $name and writing its config.txt"
 		scp -q "$VXT_PACKAGE" "$target:$pkg_name"
 		ssh "$target" "mkdir -p \"\$HOME/.local/share/VXT Emulator\" && printf 'package = %s\n' \"\$HOME/$pkg_name\" > \"\$HOME/.local/share/VXT Emulator/config.txt\""
 	else
-		warn "VXT_PACKAGE is not set, so the Roland zip was not copied; $name needs its own copy."
+		warn "VXT_PACKAGE is not set and ROM/ holds no zip, so $name has no OS package: the plugin will load and stay silent."
 	fi
 
-	# A boot snapshot costs minutes to make; copy this machine's if it has one.
-	LOCAL_CACHE="${XDG_DATA_HOME:-$HOME/.local/share}/VXT Emulator/cache"
-	if [ -d "$LOCAL_CACHE" ] && [ -n "$(ls -A "$LOCAL_CACHE" 2>/dev/null)" ]; then
+	local_cache="${XDG_DATA_HOME:-$HOME/.local/share}/VXT Emulator/cache"
+	if [ -d "$local_cache" ] && [ -n "$(ls -A "$local_cache" 2>/dev/null)" ]; then
 		if command -v rsync >/dev/null 2>&1; then
 			say "copying the boot snapshot cache, so $name skips the cold boot"
 			ssh "$target" "mkdir -p \"\$HOME/.local/share/VXT Emulator/cache\""
-			rsync -a "$LOCAL_CACHE/" "$target:'.local/share/VXT Emulator/cache/'"
+			rsync -a "$local_cache/" "$target:'.local/share/VXT Emulator/cache/'"
 		else
-			warn "no rsync here, so the snapshot cache was not copied ($name will boot the OS once itself)"
+			warn "no rsync here, so the snapshot cache was not copied ($name boots the OS once itself)"
 		fi
 	fi
+}
 
-	cat <<EOF
+# deploy_lv2 <ssh target> <lv2 dir> <display name>
+deploy_lv2() {
+	local target="$1" dir="$2" name="$3" arch missing
 
-On $name, with JACK already running:
+	say "installing $BUNDLE_NAME on $name ($target:$dir)"
+	ssh -o ConnectTimeout=10 "$target" true || die "cannot reach $target over ssh"
+	arch="$(ssh "$target" uname -m)"
+	[ "$arch" = "$ARCH" ] || die "$name is $arch and this build is $ARCH"
 
-  ssh $target 'bash -lc "$hint $run_path --backend jack"'
+	ssh "$target" "mkdir -p '$dir'"
+	if command -v rsync >/dev/null 2>&1; then
+		rsync -a --delete "$STAGE_DIR/" "$target:'$dir/$BUNDLE_NAME/'"
+	else
+		ssh "$target" "rm -rf '$dir/$BUNDLE_NAME'"
+		scp -qr "$STAGE_DIR" "$target:$dir/"
+	fi
 
-Connect its outputs in the patchbay, then read the speed and the dropout count off
-the status strip once it says READY.
+	missing="$(ssh "$target" "ldd '$dir/$BUNDLE_NAME/vxt_lv2.so' 2>/dev/null | grep 'not found' || true")"
+	if [ -n "$missing" ]; then
+		warn "$name is missing shared libraries:"
+		printf '%s\n' "$missing" >&2
+	else
+		say "every shared library it needs is present on $name"
+	fi
 
-EOF
+	deploy_support "$target" "$name"
 }
 
 if [ "$DO_ZYN" = 1 ] || [ "$DO_PISTOMP" = 1 ]; then
 	[ -z "$CPU_TUNE" ] || say "built with $CPU_TUNE: fine between Pi 5s, not for a Pi 4 (--no-tune for that)"
 fi
 
-# :1 is the Zynthian's VNC X server, the one its plugins' native GUIs already use.
-[ "$DO_ZYN" = 1 ] && deploy_standalone "$ZYNTHIAN" "$ZYN_BIN_DIR" "the Zynthian" "DISPLAY=:1"
+if [ "$DO_ZYN" = 1 ]; then
+	[ "$BUILD_LV2" = 1 ] && deploy_lv2 "$ZYNTHIAN" "$ZYN_LV2_DIR" "the Zynthian"
+	if [ "$BUILD_STANDALONE" = 1 ]; then
+		ssh "$ZYNTHIAN" "mkdir -p '$ZYN_BIN_DIR'"
+		scp -q "$BIN" "$ZYNTHIAN:$ZYN_BIN_DIR/vxt-standalone"
+		ssh "$ZYNTHIAN" "chmod +x '$ZYN_BIN_DIR/vxt-standalone'"
+		say "installed $ZYN_BIN_DIR/vxt-standalone on the Zynthian"
+	fi
+	cat <<EOF
 
-# The pi-Stomp runs MOD-UI headless, so the window needs a display: :0 if one is
-# running, otherwise ssh -X from here, or start a VNC server there.
-[ "$DO_PISTOMP" = 1 ] && deploy_standalone "$PISTOMP" "$PISTOMP_BIN_DIR" "the pi-Stomp" "DISPLAY=:0"
+The Zynthian keeps the type it gave a plugin the first time it saw it, so a new plugin has to
+be scanned before it shows up as a MIDI Synth:
+
+  ssh $ZYNTHIAN 'cd /zynthian/zynthian-ui && ZYNTHIAN_CONFIG_DIR=/zynthian/config ZYNTHIAN_SYS_DIR=/zynthian/zynthian-sys python3 zyngine/zynthian_lv2.py engines'
+  ssh $ZYNTHIAN 'systemctl restart zynthian'
+
+EOF
+fi
+
+if [ "$DO_PISTOMP" = 1 ]; then
+	[ "$BUILD_LV2" = 1 ] && deploy_lv2 "$PISTOMP" "$PISTOMP_LV2_DIR" "the pi-Stomp"
+	if [ "$BUILD_STANDALONE" = 1 ]; then
+		ssh "$PISTOMP" "mkdir -p '$PISTOMP_BIN_DIR'"
+		scp -q "$BIN" "$PISTOMP:$PISTOMP_BIN_DIR/vxt-standalone"
+		ssh "$PISTOMP" "chmod +x '$PISTOMP_BIN_DIR/vxt-standalone'"
+		say "installed ~/$PISTOMP_BIN_DIR/vxt-standalone on the pi-Stomp"
+	fi
+	if [ "$BUILD_LV2" = 1 ]; then
+		say "restarting mod-ui so it rescans"
+		ssh "$PISTOMP" 'sudo systemctl restart mod-ui' || warn "could not restart mod-ui; do it on the pi-Stomp yourself"
+	fi
+fi
 
 # ----------------------------------------------------------------------- run
 
 if [ "$DO_RUN" = 1 ]; then
-	if [ "$DO_DUMMY" = 0 ] && [ -z "${VXT_PACKAGE:-}" ] && [ ! -f "$HOME/.config/VXT Emulator/config.txt" ]; then
-		warn "VXT_PACKAGE is not set. Point it at your Roland OS zip, for example:"
-		warn "  VXT_PACKAGE=\$HOME/VSYNTHXTv202.zip $0 --run"
-	fi
 	BACKEND="jack"
 	[ "$DO_DUMMY" = 1 ] && BACKEND="dummy"
 	say "starting vxt-standalone on the $BACKEND backend"
-	say "the first boot of the OS has no snapshot yet and takes minutes on a Pi; later starts load the cache"
-	say "watch the status strip: READY shows the speed and the dropout count. Below 1.0x it cannot keep up."
+	say "the first boot has no snapshot yet and takes minutes on a Pi; later starts load the cache"
 	exec "$BIN" --backend "$BACKEND" ${VXT_STANDALONE_ARGS:-}
 fi
 
-cat <<EOF
+if [ "$BUILD_LV2" = 1 ] && [ "$DO_ZYN" = 0 ] && [ "$DO_PISTOMP" = 0 ]; then
+	cat <<EOF
 
-Next:
+Install it with --deploy (both devices), --zynthian or --pistomp.
 
-  VXT_PACKAGE=\$HOME/VSYNTHXTv202.zip $0 --run
-  $BIN --help
+Watch the plugin's **speed** output: it is the emulator's throughput against the hardware's
+240 MHz CPU. At or below 1.0 the Pi cannot out-run the synth it is emulating. **dropouts**
+counts the gaps the host heard, and **status** goes 0 starting, 1 booting, 2 loading, 3 ready,
+4 failed.
 
 EOF
+fi

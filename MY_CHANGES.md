@@ -7,19 +7,101 @@ Target: a Raspberry Pi 5 (aarch64, Debian trixie) as the development machine, an
 pi-Stomp (MOD-UI) and a Zynthian, the same route as my surge, shortcircuit-xt and reflecticon
 forks.
 
-## What is here so far
+## What is here
 
-- `build-lv2-pi.sh` — aarch64 build script for the Pi 5, with `--zynthian` / `--pistomp`
-  deployment of the standalone.
+- **`crates/lv2`** — VXT as an LV2 instrument. Upstream ships VST3, CLAP and (on macOS) an Audio
+  Unit through nih-plug, which has no LV2 target, so this is new code: a hand-written LV2 C ABI
+  around `vxt-engine`, with no bindings crate, so it builds with nothing but the engine's own
+  dependencies.
+- **`crates/lv2/bundle`** — `manifest.ttl` and `vxt.ttl`. The plugin is declared
+  `lv2:InstrumentPlugin`, which is what makes the Zynthian file it as a MIDI Synth.
+- **`build-lv2-pi.sh`** — aarch64 build for the Pi 5, and installation on both devices.
 
-That is deliberately all of it. Upstream builds VST3, CLAP and (on macOS) an Audio Unit through
-nih-plug, which has no LV2 target, so the LV2 is new code. Before writing it, the fork has to
-answer a cheaper question.
+## The LV2
 
-## The question: does a Pi 5 run this at real time?
+URI `https://github.com/maarthome/vxt#lv2`, bundle `VXT.lv2`, binary `vxt_lv2.so`.
 
-VXT is not a DSP plugin. It emulates the XT's SH-4 CPU and its ESP effect chips and boots Roland's
-own OS inside them, so the host CPU has to out-run the hardware:
+The engine does the hard part already: it runs the emulated board on its own worker thread and
+streams 44.1 kHz stereo through a wait-free port. The audio thread in this crate only moves
+frames, stamps MIDI and reads meters, so nothing in `run()` waits or allocates.
+
+| # | Port | |
+| --- | --- | --- |
+| 0 | `midi_in` | atom sequence, MIDI |
+| 1, 2 | `in_l`, `in_r` | audio in, optional — the V-Synth's `ExtIn` and the VC-2 vocoder use it |
+| 3, 4 | `out_l`, `out_r` | audio out |
+| 5, 6 | `input_level`, `output_level` | −12…+12 dB |
+| 7–11 | `c1`, `c2`, `pad_x`, `pad_y`, `beam` | the five performance controllers the XT rack lacks, sent as CC20–24 on channel 1 |
+| 12 | `latency` | `lv2:latency`: the engine's fill plus the resampler |
+| 13 | `status` | 0 starting, 1 booting, 2 loading, 3 ready, 4 failed |
+| 14 | `boot` | boot progress, % |
+| 15 | `speed` | **emulator throughput against the hardware's 240 MHz CPU** |
+| 16 | `dropouts` | gaps the host heard |
+
+`speed` is the number this fork exists to find out. It is emulated cycles per *busy* worker
+second over 240 MHz, so it measures the machine, not the host's load. At or below 1.0 the Pi
+cannot out-run the synth it is emulating and the audio breaks up; buffering cannot fix that.
+
+**The Roland OS package** is never bundled and never committed. The plugin looks for it in this
+order: the path saved in the host's plugin state, `VXT_PACKAGE`, the `package = …` line in
+`~/.local/share/VXT Emulator/config.txt`, the first zip in that folder, then the first zip in the
+plugin's own bundle. A host exports no environment of its own, so on the devices the config file
+is what does it — and `build-lv2-pi.sh` writes it when it deploys. The path the plugin ends up
+with is saved and restored through `state:interface`, so a pedalboard or snapshot remembers it.
+
+Other environment: `VXT_CARD=vsynth|vc1|vc2` picks the internal OS or V-Card at load time, and
+`VXT_FILL` overrides the engine's queue in frames (4096 ≈ 93 ms, which is the default and the
+plugin's reported latency).
+
+### Not done yet
+
+- **No GUI.** Hosts draw the ports themselves. No X11 editor, no MOD GUI, no Zynthian widget.
+- **No SysEx in.** Only 1–3 byte MIDI messages are passed; the engine's own SysEx path is not
+  wired to the atom port.
+- **Presets** are not exported as LV2 presets.
+- **Not yet compiled against the real engine.** The crate is type-checked and unit-tested
+  against a signature-faithful stub of `vxt-engine`; the first real build is on the Pi.
+
+## Build and install
+
+```sh
+./build-lv2-pi.sh --deps      # apt packages, once
+./build-lv2-pi.sh --rust      # rustup; trixie's rustc is older than the 1.97 this tree needs
+JOBS=4 ./build-lv2-pi.sh --deploy
+```
+
+`--deploy` builds the LV2 and installs it on both devices: `/usr/local/lib/lv2/VXT.lv2` on the
+Zynthian, `~/.lv2/VXT.lv2` on the pi-Stomp, where it restarts `mod-ui`. Each deployment checks
+the device is aarch64, reports anything `ldd` cannot resolve there, copies the Roland zip with a
+`config.txt` pointing at it, and copies this machine's boot snapshot cache so the device skips
+the cold boot. `--zynthian` and `--pistomp` do one device; `--standalone` also builds upstream's
+JACK standalone, and `--run` runs it here.
+
+The Roland OS is not in this repository and must not be: download **V-Synth XT System Update
+Version 2.02 (PC)** from Roland and keep the zip as it is, unzipped. I keep mine in `ROM/` next
+to the script, which is git-ignored; the script picks up the first zip it finds there.
+
+The Zynthian stores a plugin's type the first time it scans it, so after the first install:
+
+```sh
+ssh root@zynthian.local 'cd /zynthian/zynthian-ui && ZYNTHIAN_CONFIG_DIR=/zynthian/config ZYNTHIAN_SYS_DIR=/zynthian/zynthian-sys python3 zyngine/zynthian_lv2.py engines'
+ssh root@zynthian.local 'systemctl restart zynthian'
+```
+
+Notes for the Pi:
+- The first boot builds the OS snapshot from scratch (46–51 s on upstream's Mac, minutes here).
+  Later starts load the cached snapshot from `~/.local/share/VXT Emulator/cache`.
+- The first note of a session costs about 2 s on upstream's machine while the emulated code path
+  is JIT-compiled, and scales with the rest.
+- Upstream's release profile is fat LTO with one codegen unit. On a 4 GB Pi the linker can be
+  OOM-killed; the script falls back to thin LTO below 8 GB of RAM (`VXT_LTO=fat` overrides).
+- The build is tuned with `-mcpu=native`, which is right across my Pi 5s and wrong for a Pi 4
+  (`--no-tune` for a portable build).
+
+## Can a Pi 5 keep up?
+
+VXT emulates the XT's SH-4 CPU and its ESP effect chips and boots Roland's own OS inside them,
+so the host CPU has to out-run the hardware:
 
 | | |
 | --- | --- |
@@ -28,82 +110,16 @@ own OS inside them, so the host CPU has to out-run the hardware:
 | upstream's SH-4 JIT, DSP-heavy snapshot | 210 M cycles/s |
 | upstream's ESP Cranelift kernel | 40 M clocks/s against a 300 M target, "not met" (`crates/esp-jit/README.md`) |
 
-Those numbers are from upstream's own machine, an Apple-silicon Mac — about 1.6–1.9x real time at
-the play screen, and under 1x on the heavy snapshot. A Cortex-A76 at 2.4 GHz is roughly 3x slower
-per core on JIT-generated integer code, which puts the Pi 5 somewhere near half of real time.
-
-Buffering does not rescue this: SETUP → BUFFER (93 / 46 / 23 ms) hides jitter, but the average
-throughput still has to beat real time.
+Those are upstream's figures on an Apple-silicon Mac: about 1.6–1.9x real time at the play
+screen, under 1x on the heavy snapshot. A Cortex-A76 at 2.4 GHz is roughly 3x slower per core on
+JIT-generated integer code, so the Pi 5 may well land near half of real time. The `speed` port
+settles it on the hardware rather than on paper.
 
 What is *not* a problem: aarch64 is upstream's own development architecture (the SH-4 JIT is
 portable Cranelift; the ESP engine is gearmulator's C++ with asmjit's a64 backend). Only Linux
 x86-64 is built in CI, so this is the first aarch64 Linux build, but it is a build, not a port.
 
-## Phase 1: measure it
-
-```sh
-./build-lv2-pi.sh --deps      # apt packages, once
-./build-lv2-pi.sh --rust      # rustup; trixie's rustc is older than the 1.97 this tree needs
-JOBS=4 ./build-lv2-pi.sh
-JOBS=4 ./build-lv2-pi.sh --run
-```
-
-The Roland OS is not in this repository and must not be: download **V-Synth XT System Update
-Version 2.02 (PC)** from Roland and keep the zip as it is, unzipped. I keep mine in `ROM/` next
-to the script, which is git-ignored; the script picks up the first zip it finds there, so
-`VXT_PACKAGE` only has to be set when the zip lives somewhere else.
-
-The standalone's status strip shows `READY` with a **speed** figure and a dropout count. That
-figure is the decision:
-
-- **above ~1.2x, dropouts stable** — phase 2 is worth doing.
-- **near or below 1.0x** — stop. No LV2 wrapper, buffer setting or MOD GUI fixes a host CPU that
-  cannot out-run the emulated one.
-
-### Sending it to the Zynthian and the pi-Stomp
-
-```sh
-JOBS=4 ./build-lv2-pi.sh --deploy
-```
-
-`--zynthian` sends it to `root@zynthian.local:/usr/local/bin`, `--pistomp` to
-`pistomp@pistomp.local:~/bin`, and `--deploy` does both. Each one checks that the device is
-aarch64, checks for missing shared libraries with `ldd`, copies the Roland zip and writes the
-`~/.local/share/VXT Emulator/config.txt` that points at it, and copies this machine's boot
-snapshot cache so the device skips the cold boot.
-
-Both devices run JACK already, so the binary runs there — but neither can *list* it: the
-Zynthian's engine list and the pi-Stomp's MOD-UI both need the LV2 of phase 2. It is a JACK
-client you start over ssh and wire up in the patchbay. The window needs an X display: on the
-Zynthian that is `:1`, the VNC server its plugins' native GUIs already use; the pi-Stomp runs
-MOD-UI headless, so use `:0` if a session is running there, `ssh -X`, or a VNC server.
-
-The binary is built with `-mcpu=native`, which is fine across your Pi 5s and wrong for a Pi 4
-(`--no-tune` for a portable build).
-
-Notes for the Pi:
-- The first boot builds the OS snapshot from scratch (46–51 s on upstream's Mac, minutes here).
-  Later starts load the cached snapshot from `~/.config/VXT Emulator/cache`.
-- The first note of a session costs about 2 s on upstream's machine while the emulated code path
-  is JIT-compiled, and scales with the rest.
-- Upstream's release profile is fat LTO with one codegen unit. On a 4 GB Pi the linker can be
-  OOM-killed; the script falls back to thin LTO below 8 GB of RAM (`VXT_LTO=fat` overrides).
-
-## Phase 2: the LV2 (not started)
-
-Only if phase 1 keeps up. The seam is clean: `crates/engine` (`vxt-engine`) is a headless engine
-that runs the board on a worker thread and streams stereo audio, exposing `Engine`, `EngineHandle`,
-`AudioPort`, `MidiTap`, `Framebuffer` and `HostResampler` — the same shape as the wrapper in my
-nord-stage-4-emulator fork.
-
-1. LV2 plugin around `vxt-engine`: MIDI in, stereo out, input/output level and the C1, C2, Pad X,
-   Pad Y and Beam controls upstream exposes as host parameters, the package path as plugin state,
-   and the boot and patch loading on the worker extension.
-2. X11 GUI. The HD editor is egui on baseview with an OpenGL context; either parent it into an
-   LV2 X11UI, or run it over VNC with jalv as I do with Aether.
-3. MOD GUI for the pi-Stomp and a Zynthian widget, following mdin_shimmer and shortcircuit-xt.
-
 ## Licence
 
-Upstream is GPL-3.0 (the ESP engine comes from gearmulator), so this fork is too. No Roland code,
-data or artwork is in this repository.
+Upstream is GPL-3.0 (the ESP engine comes from gearmulator), so this fork is too, `crates/lv2`
+included. No Roland code, data or artwork is in this repository.

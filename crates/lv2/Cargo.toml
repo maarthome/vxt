@@ -1,0 +1,32 @@
+[package]
+name = "vxt-lv2"
+version = "0.1.0"
+description = "VXT Emulator as an LV2 instrument: vxt-engine behind a hand-written LV2 C ABI, for the Zynthian and the pi-Stomp"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[lib]
+name = "vxt_lv2"
+# cdylib is the plugin binary; rlib so the unit tests can be run.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vxt-engine = { path = "../engine" }
+
+# The LV2 ABI is a C boundary, so this crate needs `unsafe` where the rest of the workspace
+# forbids it. Every unsafe block carries a SAFETY comment, as in crates/jit.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+undocumented_unsafe_blocks = "deny"
