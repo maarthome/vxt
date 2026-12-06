@@ -24,7 +24,8 @@
 #   VXT_LTO     fat | thin | off. Default: thin below 8 GB of RAM, else fat.
 #               Upstream's release profile is fat LTO with one codegen unit, which
 #               is what the linker needs ~6 GB for on this tree.
-#   VXT_PACKAGE path to your Roland OS zip (VSYNTHXTv202.zip), needed to run or deploy
+#   VXT_PACKAGE path to the Roland OS zip, needed to run or deploy. Unset, the script
+#               takes the first zip in ROM/ next to this script.
 #   ZYNTHIAN    ssh target for --zynthian (default root@zynthian.local)
 #   PISTOMP     ssh target for --pistomp  (default pistomp@pistomp.local)
 #
@@ -54,7 +55,7 @@ warn() { printf '%s==> %s%s\n' "$YEL" "$*" "$OFF" >&2; }
 die()  { printf '%s==> %s%s\n' "$RED" "$*" "$OFF" >&2; exit 1; }
 
 usage() {
-	sed -n '3,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 	exit 0
 }
 
@@ -86,6 +87,18 @@ MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
 MEM_GB=$(( MEM_KB / 1024 / 1024 ))
 SWAP_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
 SWAP_GB=$(( SWAP_KB / 1024 / 1024 ))
+
+# The Roland OS zip: VXT_PACKAGE wins, otherwise the first zip in ROM/ (git-ignored),
+# which is where I keep it. It is Roland's and never goes in the repository.
+if [ -z "${VXT_PACKAGE:-}" ]; then
+	for _zip in "$REPO_DIR"/ROM/*.zip; do
+		[ -f "$_zip" ] || continue
+		VXT_PACKAGE="$_zip"
+		export VXT_PACKAGE
+		say "package: $VXT_PACKAGE"
+		break
+	done
+fi
 
 if [ -n "${VXT_LTO:-}" ]; then
 	LTO="$VXT_LTO"

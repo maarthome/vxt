@@ -17,3 +17,6 @@ target/
 # Local logs and OS files
 perf.log
 .DS_Store
+
+# Roland OS packages: never committed
+ROM/

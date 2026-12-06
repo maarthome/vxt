@@ -45,11 +45,13 @@ x86-64 is built in CI, so this is the first aarch64 Linux build, but it is a bui
 ./build-lv2-pi.sh --deps      # apt packages, once
 ./build-lv2-pi.sh --rust      # rustup; trixie's rustc is older than the 1.97 this tree needs
 JOBS=4 ./build-lv2-pi.sh
-VXT_PACKAGE=$HOME/VSYNTHXTv202.zip JOBS=4 ./build-lv2-pi.sh --run
+JOBS=4 ./build-lv2-pi.sh --run
 ```
 
 The Roland OS is not in this repository and must not be: download **V-Synth XT System Update
-Version 2.02 (PC)** from Roland and keep the zip as it is, unzipped.
+Version 2.02 (PC)** from Roland and keep the zip as it is, unzipped. I keep mine in `ROM/` next
+to the script, which is git-ignored; the script picks up the first zip it finds there, so
+`VXT_PACKAGE` only has to be set when the zip lives somewhere else.
 
 The standalone's status strip shows `READY` with a **speed** figure and a dropout count. That
 figure is the decision:
@@ -61,7 +63,7 @@ figure is the decision:
 ### Sending it to the Zynthian and the pi-Stomp
 
 ```sh
-VXT_PACKAGE=$HOME/VSYNTHXTv202.zip JOBS=4 ./build-lv2-pi.sh --deploy
+JOBS=4 ./build-lv2-pi.sh --deploy
 ```
 
 `--zynthian` sends it to `root@zynthian.local:/usr/local/bin`, `--pistomp` to
