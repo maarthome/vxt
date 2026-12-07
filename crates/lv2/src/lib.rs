@@ -23,6 +23,7 @@ mod paths;
 mod ui;
 
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -169,6 +170,11 @@ impl Meters {
 fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f64) -> JoinHandle<()> {
 	let engine = Arc::clone(slot);
 	let meters = Arc::clone(meters);
+	// Zynthian runs its engines where neither a terminal nor the journal catches their stderr,
+	// so the only way to see what the plugin is doing inside a chain is a file it writes itself.
+	let mut log_file = std::env::var("VXT_LOG_FILE")
+		.ok()
+		.and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok());
 	std::thread::spawn(move || {
 		let mut taken: Option<(Instant, u64, u64)> = None;
 		let mut logged = Instant::now();
@@ -263,7 +269,7 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					|| "warming up".to_owned(),
 					|base| format!("{} since warm-up", counters.underrun_calls.saturating_sub(base)),
 				);
-				eprintln!(
+				let line = format!(
 					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0} ({since_warm}) buffer {} frames ({:.0} ms){}",
 					Meters::get(&meters.speed),
 					Meters::get(&meters.dropouts),
@@ -271,6 +277,11 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					engine.current_fill() as f64 * 1000.0 / vxt_engine::ENGINE_RATE,
 					if engine.auto_fill() { " auto" } else { "" }
 				);
+				eprintln!("{line}");
+				if let Some(file) = log_file.as_mut() {
+					writeln!(file, "{line}").ok();
+					file.flush().ok();
+				}
 			}
 		}
 	})
