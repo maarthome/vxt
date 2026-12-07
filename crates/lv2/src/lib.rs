@@ -139,6 +139,11 @@ pub(crate) struct Meters {
 	status: AtomicU32,
 	boot: AtomicU32,
 	stop: AtomicBool,
+	/// MIDI messages handed to the engine since the last log line.
+	midi_seen: AtomicU32,
+	/// Loudest output sample since the last log line, as f32 bits. Non-negative floats order
+	/// the same as their bit patterns, so `fetch_max` on the bits is a peak.
+	out_peak: AtomicU32,
 }
 
 impl Default for Meters {
@@ -149,6 +154,8 @@ impl Default for Meters {
 			status: AtomicU32::new(STATUS_STARTING.to_bits()),
 			boot: AtomicU32::new(0.0f32.to_bits()),
 			stop: AtomicBool::new(false),
+			midi_seen: AtomicU32::new(0),
+			out_peak: AtomicU32::new(0),
 		}
 	}
 }
@@ -277,6 +284,10 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					engine.current_fill() as f64 * 1000.0 / vxt_engine::ENGINE_RATE,
 					if engine.auto_fill() { " auto" } else { "" }
 				);
+				let midi = meters.midi_seen.swap(0, Ordering::Relaxed);
+				let peak = f32::from_bits(meters.out_peak.swap(0, Ordering::Relaxed));
+				let level = if peak > 0.0 { format!("{:.0} dB", 20.0 * peak.log10()) } else { "silent".to_owned() };
+				let line = format!("{line} midi {midi} out {level}");
 				eprintln!("{line}");
 				if let Some(file) = log_file.as_mut() {
 					writeln!(file, "{line}").ok();
@@ -513,6 +524,7 @@ impl Plugin {
 					&& port.send_midi(at, bytes)
 				{
 					self.last_at = at;
+					self.meters.midi_seen.fetch_add(1, Ordering::Relaxed);
 				}
 			}
 			offset += size_of::<AtomEvent>() + pad_size(size);
@@ -817,10 +829,13 @@ unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
 					std::slice::from_raw_parts_mut(plugin.ports.out_r.add(done), n),
 				)
 			};
+			let mut peak = 0.0f32;
 			for (i, frame) in plugin.scratch[..n].iter().enumerate() {
 				left[i] = frame[0] * output_gain;
 				right[i] = frame[1] * output_gain;
+				peak = peak.max(left[i].abs()).max(right[i].abs());
 			}
+			plugin.meters.out_peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
 		}
 		done += n;
 	}
