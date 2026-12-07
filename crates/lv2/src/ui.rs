@@ -201,11 +201,16 @@ fn scale_policy() -> WindowScalePolicy {
 	}
 }
 
-/// What to ask the X server for. baseview's own default wants an sRGB-capable, 8-bit-alpha,
-/// 24-bit-depth, 8-bit-stencil framebuffer, and a VNC X server on a Pi has no such config to
-/// give: it answers GLXBadFBConfig and baseview panics. The editor draws flat 2D, so none of
-/// that is needed — ask for the plainest config that will do, and let the environment put any
-/// of it back on a machine where the default would have been fine.
+/// What to ask the X server for.
+///
+/// Two things in baseview's default are more than a Pi can give. It wants OpenGL 3.2 core, and
+/// the Pi 5's V3D driver stops at 3.1 (`glxinfo -B`: "Max core profile version: 3.1", GLSL
+/// 1.40); and it wants an sRGB-capable framebuffer with alpha, depth and stencil. Either one
+/// makes GLX answer GLXBadFBConfig, and baseview panics before the editor draws a pixel.
+///
+/// So: 3.1, colour only. egui draws flat 2D and needs no depth, stencil or multisampling, and
+/// it does its own gamma when the framebuffer is not sRGB. `VXT_UI_GL=3.3` and the two flags
+/// below put any of it back on a machine whose driver is happier.
 fn gl_config() -> GlConfig {
 	let version = std::env::var("VXT_UI_GL").ok().and_then(|v| {
 		let (major, minor) = v.split_once('.')?;
@@ -213,7 +218,7 @@ fn gl_config() -> GlConfig {
 	});
 	let env_on = |name: &str| std::env::var(name).is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
 	GlConfig {
-		version: version.unwrap_or((3, 2)),
+		version: version.unwrap_or((3, 1)),
 		profile: if env_on("VXT_UI_GL_COMPAT") { Profile::Compatibility } else { Profile::Core },
 		red_bits: 8,
 		green_bits: 8,
