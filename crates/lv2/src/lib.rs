@@ -20,8 +20,10 @@ mod paths;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use lv2_sys::{
 	AtomEvent, AtomSequence, AtomSequenceBody, Descriptor, Feature, LV2Handle, STATE_ERR_NO_PROPERTY, STATE_POD_PORTABLE,
@@ -110,19 +112,94 @@ impl Default for Ports {
 	}
 }
 
-/// Throughput of the emulator against the real hardware, recomputed twice a second.
+/// The meters, written by the meter thread and read by the audio thread. Floats are kept as
+/// their bit patterns so `run` only ever does relaxed atomic loads: no lock, no clock read.
 struct Meters {
-	taken: Option<(Instant, u64, u64)>,
-	speed: f32,
-	dropouts: f32,
-	status: f32,
-	boot: f32,
+	speed: AtomicU32,
+	dropouts: AtomicU32,
+	status: AtomicU32,
+	boot: AtomicU32,
+	stop: AtomicBool,
 }
 
 impl Default for Meters {
 	fn default() -> Self {
-		Self { taken: None, speed: 0.0, dropouts: 0.0, status: STATUS_STARTING, boot: 0.0 }
+		Self {
+			speed: AtomicU32::new(0.0f32.to_bits()),
+			dropouts: AtomicU32::new(0.0f32.to_bits()),
+			status: AtomicU32::new(STATUS_STARTING.to_bits()),
+			boot: AtomicU32::new(0.0f32.to_bits()),
+			stop: AtomicBool::new(false),
+		}
 	}
+}
+
+impl Meters {
+	fn get(value: &AtomicU32) -> f32 {
+		f32::from_bits(value.load(Ordering::Relaxed))
+	}
+
+	fn set(value: &AtomicU32, new: f32) {
+		value.store(new.to_bits(), Ordering::Relaxed);
+	}
+}
+
+/// Poll the engine off the audio thread: update the meters, and write a line to stderr every
+/// `log_secs` seconds. On a device with no GUI that log is the only readout there is, so it is
+/// on by default; `VXT_LOG=0` turns it off. The Zynthian shows it in `journalctl -fu zynthian`,
+/// the pi-Stomp in `journalctl -fu mod-ui`.
+fn spawn_meter_thread(engine: &Arc<Mutex<Option<EngineHandle>>>, meters: &Arc<Meters>, log_secs: f64) -> JoinHandle<()> {
+	let engine = Arc::clone(engine);
+	let meters = Arc::clone(meters);
+	std::thread::spawn(move || {
+		let mut taken: Option<(Instant, u64, u64)> = None;
+		let mut logged = Instant::now();
+		while !meters.stop.load(Ordering::Acquire) {
+			std::thread::sleep(Duration::from_millis(250));
+			let Some((counters, state)) = engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
+				continue;
+			};
+
+			Meters::set(&meters.dropouts, counters.underrun_calls as f32);
+			let (code, boot) = match state {
+				Status::Starting => (STATUS_STARTING, 0.0),
+				Status::Booting { percent } => (STATUS_BOOTING, percent),
+				Status::LoadingSnapshot => (STATUS_LOADING, 0.0),
+				Status::Ready { .. } => (STATUS_READY, 100.0),
+				Status::Failed(_) => (STATUS_FAILED, 0.0),
+			};
+			Meters::set(&meters.status, code);
+			Meters::set(&meters.boot, boot);
+
+			let now = Instant::now();
+			if let Some((at, cycles, busy)) = taken {
+				let busy_secs = counters.worker_busy_nanos.saturating_sub(busy) as f64 / 1e9;
+				let run_cycles = counters.cycles.saturating_sub(cycles) as f64;
+				if now.duration_since(at).as_secs_f64() >= METER_PERIOD_SECS && busy_secs > 0.0 && run_cycles > 0.0 {
+					Meters::set(&meters.speed, (run_cycles / busy_secs / SH4_HZ) as f32);
+					taken = Some((now, counters.cycles, counters.worker_busy_nanos));
+				}
+			} else {
+				taken = Some((now, counters.cycles, counters.worker_busy_nanos));
+			}
+
+			if log_secs > 0.0 && now.duration_since(logged).as_secs_f64() >= log_secs {
+				logged = now;
+				let name = match code {
+					STATUS_BOOTING => "booting",
+					STATUS_LOADING => "loading",
+					STATUS_READY => "ready",
+					STATUS_FAILED => "failed",
+					_ => "starting",
+				};
+				eprintln!(
+					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0}",
+					Meters::get(&meters.speed),
+					Meters::get(&meters.dropouts)
+				);
+			}
+		}
+	})
 }
 
 struct Plugin {
@@ -133,7 +210,7 @@ struct Plugin {
 
 	/// The engine, and the port it hands to the audio thread. Both are locked only with
 	/// `try_lock` from `run`, so the audio thread never waits for a restart.
-	engine: Mutex<Option<EngineHandle>>,
+	engine: Arc<Mutex<Option<EngineHandle>>>,
 	pending: Mutex<Option<AudioPort>>,
 	package: Mutex<Option<PathBuf>>,
 	bundle: Option<PathBuf>,
@@ -146,7 +223,8 @@ struct Plugin {
 	in_scratch: Vec<[f32; 2]>,
 	last_at: u64,
 	last_controllers: [Option<u8>; 5],
-	meters: Meters,
+	meters: Arc<Meters>,
+	meter_thread: Option<JoinHandle<()>>,
 	ports: Ports,
 }
 
@@ -254,45 +332,14 @@ impl Plugin {
 		}
 	}
 
-	/// Recompute the meters at most twice a second. `cycles` per busy second against the
-	/// hardware's clock is the throughput figure; the host's own load does not enter it.
-	fn update_meters(&mut self) {
-		let now = Instant::now();
-		if self.meters.taken.is_some_and(|(t, _, _)| now.duration_since(t).as_secs_f64() < METER_PERIOD_SECS) {
-			return;
-		}
-		let Ok(slot) = self.engine.try_lock() else { return };
-		let Some(engine) = slot.as_ref() else { return };
-		let stats = engine.stats();
-		self.meters.dropouts = stats.underrun_calls as f32;
-		(self.meters.status, self.meters.boot) = match engine.status() {
-			Status::Starting => (STATUS_STARTING, 0.0),
-			Status::Booting { percent } => (STATUS_BOOTING, percent),
-			Status::LoadingSnapshot => (STATUS_LOADING, 0.0),
-			Status::Ready { .. } => (STATUS_READY, 100.0),
-			Status::Failed(_) => (STATUS_FAILED, 0.0),
-		};
-		if let Some((taken, cycles, busy)) = self.meters.taken {
-			let elapsed = now.duration_since(taken).as_secs_f64();
-			let run_cycles = stats.cycles.saturating_sub(cycles) as f64;
-			let run_busy = stats.worker_busy_nanos.saturating_sub(busy) as f64 / 1e9;
-			if elapsed > 0.0 && run_busy > 0.0 && run_cycles > 0.0 {
-				#[allow(clippy::cast_possible_truncation, reason = "a ratio of a few units")]
-				let speed = (run_cycles / run_busy / SH4_HZ) as f32;
-				self.meters.speed = speed;
-			}
-		}
-		self.meters.taken = Some((now, stats.cycles, stats.worker_busy_nanos));
-	}
-
 	fn write_meters(&self) {
 		let latency = self.audio.as_ref().map_or(0, AudioPort::target_fill) + self.resampler.as_ref().map_or(0, HostResampler::delay_frames);
 		#[allow(clippy::cast_precision_loss, reason = "a few thousand frames")]
 		write_control(self.ports.latency, latency as f32);
-		write_control(self.ports.status, self.meters.status);
-		write_control(self.ports.boot, self.meters.boot);
-		write_control(self.ports.speed, self.meters.speed);
-		write_control(self.ports.dropouts, self.meters.dropouts);
+		write_control(self.ports.status, Meters::get(&self.meters.status));
+		write_control(self.ports.boot, Meters::get(&self.meters.boot));
+		write_control(self.ports.speed, Meters::get(&self.meters.speed));
+		write_control(self.ports.dropouts, Meters::get(&self.meters.dropouts));
 	}
 }
 
@@ -389,12 +436,12 @@ unsafe extern "C" fn instantiate(
 		}
 	};
 
-	let plugin = Box::new(Plugin {
+	let mut plugin = Box::new(Plugin {
 		host_rate: sample_rate,
 		midi_event,
 		package_urid,
 		atom_string,
-		engine: Mutex::new(None),
+		engine: Arc::new(Mutex::new(None)),
 		pending: Mutex::new(None),
 		package: Mutex::new(None),
 		bundle,
@@ -405,7 +452,8 @@ unsafe extern "C" fn instantiate(
 		in_scratch: vec![[0.0; 2]; MAX_BLOCK],
 		last_at: 0,
 		last_controllers: [None; 5],
-		meters: Meters::default(),
+		meters: Arc::new(Meters::default()),
+		meter_thread: None,
 		ports: Ports::default(),
 	});
 
@@ -420,6 +468,14 @@ unsafe extern "C" fn instantiate(
 			"VXT LV2: no V-Synth XT OS package found. Set VXT_PACKAGE, or put the zip in ~/.local/share/VXT Emulator/, or name it in that folder's config.txt"
 		),
 	}
+
+	// With no GUI yet, the log is the only place the speed can be read on a device.
+	let log_secs = match std::env::var("VXT_LOG").as_deref() {
+		Ok("0" | "off" | "false") => 0.0,
+		Ok(v) => v.parse::<f64>().unwrap_or(5.0),
+		Err(_) => 5.0,
+	};
+	plugin.meter_thread = Some(spawn_meter_thread(&plugin.engine, &plugin.meters, log_secs));
 
 	Box::into_raw(plugin).cast()
 }
@@ -547,7 +603,6 @@ unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
 		done += n;
 	}
 
-	plugin.update_meters();
 	plugin.write_meters();
 }
 
@@ -559,7 +614,12 @@ unsafe extern "C" fn cleanup(instance: LV2Handle) {
 	}
 	// SAFETY: the handle `instantiate` returned, given back exactly once. Dropping the engine
 	// handle stops its worker thread.
-	drop(unsafe { Box::from_raw(instance.cast::<Plugin>()) });
+	let mut plugin = unsafe { Box::from_raw(instance.cast::<Plugin>()) };
+	plugin.meters.stop.store(true, Ordering::Release);
+	if let Some(thread) = plugin.meter_thread.take() {
+		thread.join().ok();
+	}
+	drop(plugin);
 }
 
 unsafe extern "C" fn save(

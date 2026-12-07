@@ -53,6 +53,17 @@ Other environment: `VXT_CARD=vsynth|vc1|vc2` picks the internal OS or V-Card at 
 `VXT_FILL` overrides the engine's queue in frames (4096 ≈ 93 ms, which is the default and the
 plugin's reported latency).
 
+Because there is no GUI yet, the plugin also writes a line to stderr every five seconds, from
+its own thread (never the audio thread):
+
+```
+VXT LV2: ready 100% speed 0.62x dropouts 3
+```
+
+`VXT_LOG=0` turns it off, `VXT_LOG=30` slows it down. On the Zynthian it lands in
+`journalctl -fu zynthian`, on the pi-Stomp in the mod-host/mod-ui journal. `jalv.gtk3` over VNC
+also draws the output ports in its generic UI, which is the other way to watch the speed.
+
 ### Not done yet
 
 - **No GUI.** Hosts draw the ports themselves. No X11 editor, no MOD GUI, no Zynthian widget.
