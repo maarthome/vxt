@@ -203,6 +203,8 @@ if [ "$BUILD_LV2" = 1 ]; then
 	mkdir -p "$STAGE_DIR"
 	cp "$SO" "$STAGE_DIR/vxt_lv2.so"
 	cp "$BUNDLE_SRC/manifest.ttl" "$BUNDLE_SRC/vxt.ttl" "$STAGE_DIR/"
+	# The MOD GUI: the pi-Stomp's MOD-UI reads it, other hosts ignore it.
+	cp -r "$BUNDLE_SRC/modgui" "$STAGE_DIR/"
 	say "bundle $STAGE_DIR"
 	command -v lv2ls >/dev/null 2>&1 && LV2_PATH="$REPO_DIR/target" lv2ls 2>/dev/null | grep -q "maarthome/vxt" \
 		&& say "lilv reads the bundle and finds the plugin"

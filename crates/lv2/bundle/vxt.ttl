@@ -3,6 +3,7 @@
 @prefix foaf:   <http://xmlns.com/foaf/0.1/> .
 @prefix lv2:    <http://lv2plug.in/ns/lv2core#> .
 @prefix midi:   <http://lv2plug.in/ns/ext/midi#> .
+@prefix modgui: <http://moddevices.com/ns/modgui#> .
 @prefix mod:    <http://moddevices.com/ns/mod#> .
 @prefix pprops: <http://lv2plug.in/ns/ext/port-props#> .
 @prefix rdf:    <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
@@ -26,6 +27,23 @@ The speed output is the emulator's throughput against the hardware's 240 MHz CPU
 	lv2:requiredFeature urid:map ;
 	lv2:optionalFeature lv2:hardRTCapable ;
 	lv2:extensionData state:interface ;
+
+	modgui:gui [
+		a modgui:Gui ;
+		modgui:resourcesDirectory <modgui> ;
+		modgui:iconTemplate <modgui/icon-vxt.html> ;
+		modgui:stylesheet <modgui/stylesheet-vxt.css> ;
+		modgui:screenshot <modgui/screenshot-vxt.png> ;
+		modgui:thumbnail <modgui/thumbnail-vxt.png> ;
+		modgui:brand "maarthome" ;
+		modgui:label "VXT" ;
+		modgui:monitoredOutputs
+			[ lv2:symbol "status" ] ,
+			[ lv2:symbol "boot" ] ,
+			[ lv2:symbol "speed" ] ,
+			[ lv2:symbol "dropouts" ] ,
+			[ lv2:symbol "latency" ]
+	] ;
 
 	lv2:port [
 		a atom:AtomPort , lv2:InputPort ;

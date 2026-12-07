@@ -1,0 +1,130 @@
+/* VXT Emulator — MOD GUI.
+ *
+ * The pedal face is the screenshot, placed as an <img> by the icon template, with the controls
+ * positioned on top of it. Coordinates below are pixels in that 1120x400 image, so moving a
+ * control is a matter of changing its left/top in icon-vxt.html.
+ */
+
+.mod-pedal-vxt {
+	position: relative;
+	width: 1120px;
+	height: 400px;
+	color: #e8e8ec;
+	font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+.mod-pedal-vxt-face {
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: 1120px;
+	height: 400px;
+	pointer-events: none;
+	user-select: none;
+}
+
+/* ---------------------------------------------------------------- readout */
+
+.mod-pedal-vxt-readout {
+	position: absolute;
+	left: 40px;
+	top: 130px;
+	width: 264px;
+	height: 214px;
+	pointer-events: none;
+}
+
+.mod-pedal-vxt-row {
+	position: absolute;
+	left: 0;
+	width: 248px;
+	height: 26px;
+}
+
+.mod-pedal-vxt-value {
+	position: absolute;
+	right: 0;
+	top: 0;
+	min-width: 96px;
+	text-align: right;
+	font-size: 17px;
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	color: #e8e8ec;
+	text-shadow: 0 1px 0 #000;
+}
+
+/* The speed figure is the one to watch: at or below 1.0 the Pi cannot keep up. */
+.mod-pedal-vxt-row:nth-child(2) .mod-pedal-vxt-value {
+	color: #e2562e;
+}
+
+/* ------------------------------------------------------------------ knobs */
+
+.mod-pedal-vxt-knob {
+	position: absolute;
+	cursor: ns-resize;
+}
+
+/* The face already carries the knob bodies, so the widget only needs its pointer and a
+ * hit area. MOD rotates .mod-knob-image through its own transform. */
+.mod-pedal-vxt-knob .mod-knob-image {
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: 100%;
+	height: 100%;
+	border-radius: 50%;
+	background: transparent;
+}
+
+.mod-pedal-vxt-knob .mod-knob-image::after {
+	content: "";
+	position: absolute;
+	left: 50%;
+	top: 11%;
+	width: 6px;
+	height: 6px;
+	margin-left: -3px;
+	border-radius: 50%;
+	background: #f4f4f6;
+	box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+}
+
+.mod-pedal-vxt-knob:hover .mod-knob-image {
+	box-shadow: 0 0 0 2px rgba(226, 86, 46, 0.55);
+}
+
+.mod-pedal-vxt-knob-value {
+	position: absolute;
+	left: 50%;
+	top: 50%;
+	transform: translate(-50%, -50%);
+	font-size: 14px;
+	font-weight: 600;
+	color: #e8e8ec;
+	pointer-events: none;
+	text-shadow: 0 1px 2px #000;
+}
+
+/* ------------------------------------------------------------------ jacks */
+
+.mod-pedal-vxt .mod-input {
+	position: absolute;
+	left: -22px;
+	width: 44px;
+	height: 44px;
+}
+
+.mod-pedal-vxt .mod-output {
+	position: absolute;
+	right: -22px;
+	width: 44px;
+	height: 44px;
+}
+
+.mod-pedal-vxt .mod-input:nth-of-type(1) { top: 120px; }
+.mod-pedal-vxt .mod-input:nth-of-type(2) { top: 190px; }
+.mod-pedal-vxt .mod-input:nth-of-type(3) { top: 260px; }
+.mod-pedal-vxt .mod-output:nth-of-type(1) { top: 150px; }
+.mod-pedal-vxt .mod-output:nth-of-type(2) { top: 220px; }

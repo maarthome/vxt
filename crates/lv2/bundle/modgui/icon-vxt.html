@@ -1,0 +1,78 @@
+<div class="mod-pedal mod-pedal-vxt {{#cns}}{{cns}}{{/cns}}" mod-instance="{{{instanceId}}}">
+
+    <img class="mod-pedal-vxt-face" src="{{{ns}}}/screenshot-vxt.png" alt="" draggable="false">
+
+    <div class="mod-pedal-vxt-readout">
+        <div class="mod-pedal-vxt-row" style="top: 44px;">
+            <span class="mod-pedal-vxt-value" mod-role="output-control-port-value" mod-port-symbol="status">—</span>
+        </div>
+        <div class="mod-pedal-vxt-row" style="top: 86px;">
+            <span class="mod-pedal-vxt-value" mod-role="output-control-port-value" mod-port-symbol="speed">—</span>
+        </div>
+        <div class="mod-pedal-vxt-row" style="top: 128px;">
+            <span class="mod-pedal-vxt-value" mod-role="output-control-port-value" mod-port-symbol="dropouts">—</span>
+        </div>
+        <div class="mod-pedal-vxt-row" style="top: 170px;">
+            <span class="mod-pedal-vxt-value" mod-role="output-control-port-value" mod-port-symbol="latency">—</span>
+        </div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 332px; top: 156px; width: 80px; height: 80px;"
+         mod-role="input-control-port" mod-port-symbol="input_level" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="input_level"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="input_level"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 430px; top: 156px; width: 80px; height: 80px;"
+         mod-role="input-control-port" mod-port-symbol="output_level" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="output_level"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="output_level"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 564px; top: 160px; width: 72px; height: 72px;"
+         mod-role="input-control-port" mod-port-symbol="c1" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="c1"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="c1"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 658px; top: 160px; width: 72px; height: 72px;"
+         mod-role="input-control-port" mod-port-symbol="c2" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="c2"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="c2"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 752px; top: 160px; width: 72px; height: 72px;"
+         mod-role="input-control-port" mod-port-symbol="pad_x" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="pad_x"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="pad_x"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 846px; top: 160px; width: 72px; height: 72px;"
+         mod-role="input-control-port" mod-port-symbol="pad_y" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="pad_y"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="pad_y"></div>
+    </div>
+
+    <div class="mod-knob mod-port mod-pedal-vxt-knob" style="left: 940px; top: 160px; width: 72px; height: 72px;"
+         mod-role="input-control-port" mod-port-symbol="beam" mod-widget="custom">
+        <div class="mod-knob-image" mod-role="input-control-port" mod-port-symbol="beam"></div>
+        <div class="mod-pedal-vxt-knob-value" mod-role="input-control-port-value" mod-port-symbol="beam"></div>
+    </div>
+
+    {{#effect.ports.audio.input}}
+    <div class="mod-input mod-input-disconnected" mod-role="input-audio-port" mod-port-symbol="{{symbol}}" title="{{name}}">
+        <div class="mod-pedal-input-image"></div>
+    </div>
+    {{/effect.ports.audio.input}}
+    {{#effect.ports.audio.output}}
+    <div class="mod-output mod-output-disconnected" mod-role="output-audio-port" mod-port-symbol="{{symbol}}" title="{{name}}">
+        <div class="mod-pedal-output-image"></div>
+    </div>
+    {{/effect.ports.audio.output}}
+    {{#effect.ports.midi.input}}
+    <div class="mod-input mod-input-disconnected" mod-role="input-midi-port" mod-port-symbol="{{symbol}}" title="{{name}}">
+        <div class="mod-pedal-input-image"></div>
+    </div>
+    {{/effect.ports.midi.input}}
+
+</div>
