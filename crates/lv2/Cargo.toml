@@ -2,18 +2,37 @@
 name = "vxt-lv2"
 version = "0.1.0"
 description = "VXT Emulator as an LV2 instrument: vxt-engine behind a hand-written LV2 C ABI, for the Zynthian and the pi-Stomp"
-edition.workspace = true
-rust-version.workspace = true
+edition = "2024"
+rust-version = "1.97"
 license = "GPL-3.0-only"
-publish.workspace = true
+publish = false
+
+# This crate is its own workspace, for the same reason crates/plugin is: the `ui` feature pulls
+# nih-plug in (for its native_ui editor), whose `standalone` feature brings midir with alsa 0.7,
+# and cargo will not resolve that alongside the cpal 0.18 the poc frontend uses in the main
+# workspace. Build it from this folder, or with build-lv2-pi.sh.
+[workspace]
+members = ["."]
+resolver = "3"
 
 [lib]
 name = "vxt_lv2"
 # cdylib is the plugin binary; rlib so the unit tests can be run.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# The X11 editor: upstream's own HD pages (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX) hosted in
+# an LV2 X11UI. Off by default, because it drags in nih-plug, egui and baseview, and the plugin
+# itself must keep building without any of that.
+ui = ["dep:vxt-plugin", "dep:egui-baseview", "dep:baseview", "dep:raw-window-handle"]
+
 [dependencies]
 vxt-engine = { path = "../engine" }
+vxt-plugin = { path = "../plugin", optional = true }
+egui-baseview = { path = "../plugin/vendor/egui-baseview", optional = true }
+baseview = { path = "../plugin/vendor/baseview", optional = true }
+raw-window-handle = { version = "0.5", optional = true }
 
 # The LV2 ABI is a C boundary, so this crate needs `unsafe` where the rest of the workspace
 # forbids it. Every unsafe block carries a SAFETY comment, as in crates/jit.
@@ -30,3 +49,22 @@ cast_sign_loss = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 undocumented_unsafe_blocks = "deny"
+
+# The same vendored revisions crates/plugin pins. This crate is the workspace root when it is
+# built, so its own patch table is the one that applies: without these, the nih-plug and
+# egui-baseview git dependencies would resolve to upstream revisions instead of the vendored ones.
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "../plugin/vendor/baseview" }
+
+[patch."https://github.com/BillyDM/egui-baseview.git"]
+egui-baseview = { path = "../plugin/vendor/egui-baseview" }
+
+[patch."https://github.com/robbert-vdh/nih-plug"]
+nih_plug_egui = { path = "../plugin/vendor/nih_plug_egui" }
+
+# Whole-program LTO, as in crates/plugin: the JIT runtime, the machine and the engine inline
+# across crates. build-lv2-pi.sh overrides this to thin on a Pi with less than 8 GB of RAM.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1

@@ -14,6 +14,7 @@
 #   JOBS=4 ./build-lv2-pi.sh --deploy     # build it and install on both devices
 #   JOBS=4 ./build-lv2-pi.sh --zynthian   # ... the Zynthian only
 #   JOBS=4 ./build-lv2-pi.sh --pistomp    # ... the pi-Stomp only
+#   JOBS=4 ./build-lv2-pi.sh --ui         # with the X11 editor (nih-plug + egui: a long build)
 #   JOBS=4 ./build-lv2-pi.sh --standalone --run   # upstream's JACK standalone, run here
 #
 # Environment:
@@ -28,6 +29,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$REPO_DIR/crates/plugin"
+LV2_DIR="$REPO_DIR/crates/lv2"
 BUNDLE_SRC="$REPO_DIR/crates/lv2/bundle"
 BUNDLE_NAME="VXT.lv2"
 STAGE_DIR="$REPO_DIR/target/$BUNDLE_NAME"
@@ -43,6 +45,7 @@ DO_ZYN=0
 DO_PISTOMP=0
 BUILD_LV2=1
 BUILD_STANDALONE=0
+BUILD_UI=0
 MIN_RUST="1.97"
 ZYNTHIAN="${ZYNTHIAN:-root@zynthian.local}"
 ZYN_LV2_DIR="${ZYN_LV2_DIR:-/usr/local/lib/lv2}"
@@ -57,7 +60,7 @@ warn() { printf '%s==> %s%s\n' "$YEL" "$*" "$OFF" >&2; }
 die()  { printf '%s==> %s%s\n' "$RED" "$*" "$OFF" >&2; exit 1; }
 
 usage() {
-	sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 	exit 0
 }
 
@@ -69,6 +72,7 @@ while [ $# -gt 0 ]; do
 		--run)        DO_RUN=1; BUILD_STANDALONE=1 ;;
 		--dummy)      DO_RUN=1; DO_DUMMY=1; BUILD_STANDALONE=1 ;;
 		--standalone) BUILD_STANDALONE=1 ;;
+		--ui)         BUILD_UI=1 ;;
 		--lv2-only)   BUILD_STANDALONE=0 ;;
 		--no-lv2)     BUILD_LV2=0 ;;
 		--no-tune)    CPU_TUNE="" ;;
@@ -183,19 +187,24 @@ if [ -n "$CPU_TUNE" ]; then
 	export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native"
 fi
 
-SO="$REPO_DIR/target/release/libvxt_lv2.so"
+SO="$LV2_DIR/target/release/libvxt_lv2.so"
 BIN="$PLUGIN_DIR/target/release/vxt-standalone"
 START="$(date +%s)"
 
 if [ "$DO_CLEAN" = 1 ]; then
 	say "cargo clean"
-	( cd "$REPO_DIR" && cargo clean )
+	( cd "$LV2_DIR" && cargo clean )
 	( cd "$PLUGIN_DIR" && cargo clean )
 fi
 
 if [ "$BUILD_LV2" = 1 ]; then
-	say "building the LV2 (first build compiles Cranelift and asmjit: expect a long one)"
-	( cd "$REPO_DIR" && cargo build --release -j "$JOBS" -p vxt-lv2 )
+	if [ "$BUILD_UI" = 1 ]; then
+		say "building the LV2 with the X11 editor (nih-plug, egui and baseview as well: a long one)"
+		( cd "$LV2_DIR" && cargo build --release -j "$JOBS" --features ui )
+	else
+		say "building the LV2 (first build compiles Cranelift and asmjit: expect a long one)"
+		( cd "$LV2_DIR" && cargo build --release -j "$JOBS" )
+	fi
 	[ -f "$SO" ] || die "the build finished but $SO is missing"
 
 	# Assemble the bundle: the shared object next to the two Turtle files.
@@ -205,6 +214,12 @@ if [ "$BUILD_LV2" = 1 ]; then
 	cp "$BUNDLE_SRC/manifest.ttl" "$BUNDLE_SRC/vxt.ttl" "$STAGE_DIR/"
 	# The MOD GUI: the pi-Stomp's MOD-UI reads it, other hosts ignore it.
 	cp -r "$BUNDLE_SRC/modgui" "$STAGE_DIR/"
+	# The X11 editor is only declared when it was actually built into the binary.
+	if [ "$BUILD_UI" = 1 ]; then
+		cp "$BUNDLE_SRC/ui.ttl" "$STAGE_DIR/"
+		printf '\n<https://github.com/maarthome/vxt#lv2> <http://www.w3.org/2000/01/rdf-schema#seeAlso> <ui.ttl> .\n' >> "$STAGE_DIR/manifest.ttl"
+		say "the bundle declares the X11 editor"
+	fi
 	say "bundle $STAGE_DIR"
 	command -v lv2ls >/dev/null 2>&1 && LV2_PATH="$REPO_DIR/target" lv2ls 2>/dev/null | grep -q "maarthome/vxt" \
 		&& say "lilv reads the bundle and finds the plugin"

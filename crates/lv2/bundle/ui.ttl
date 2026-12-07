@@ -1,0 +1,14 @@
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix ui:  <http://lv2plug.in/ns/extensions/ui#> .
+
+# Only installed by builds made with --ui (see build-lv2-pi.sh): the editor is a cargo feature,
+# so a bundle without it must not advertise a UI binary that is not there.
+
+<https://github.com/maarthome/vxt#lv2>
+	ui:ui <https://github.com/maarthome/vxt#x11ui> .
+
+<https://github.com/maarthome/vxt#x11ui>
+	a ui:X11UI ;
+	ui:binary <vxt_lv2.so> ;
+	lv2:requiredFeature ui:idleInterface , <http://lv2plug.in/ns/ext/instance-access> ;
+	lv2:extensionData ui:idleInterface .

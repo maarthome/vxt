@@ -16,7 +16,11 @@
 //! that saves plugin state remembers the path it was given.
 
 mod lv2_sys;
+#[cfg(feature = "ui")]
+mod lv2ui_sys;
 mod paths;
+#[cfg(feature = "ui")]
+mod ui;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
@@ -50,30 +54,30 @@ const MAX_BLOCK: usize = 8192;
 const METER_PERIOD_SECS: f64 = 0.5;
 
 // Port indices, in the order the TTL declares them.
-const PORT_MIDI_IN: u32 = 0;
-const PORT_IN_L: u32 = 1;
-const PORT_IN_R: u32 = 2;
-const PORT_OUT_L: u32 = 3;
-const PORT_OUT_R: u32 = 4;
-const PORT_INPUT_LEVEL: u32 = 5;
-const PORT_OUTPUT_LEVEL: u32 = 6;
-const PORT_C1: u32 = 7;
-const PORT_C2: u32 = 8;
-const PORT_PAD_X: u32 = 9;
-const PORT_PAD_Y: u32 = 10;
-const PORT_BEAM: u32 = 11;
-const PORT_LATENCY: u32 = 12;
-const PORT_STATUS: u32 = 13;
-const PORT_BOOT: u32 = 14;
-const PORT_SPEED: u32 = 15;
-const PORT_DROPOUTS: u32 = 16;
+pub(crate) const PORT_MIDI_IN: u32 = 0;
+pub(crate) const PORT_IN_L: u32 = 1;
+pub(crate) const PORT_IN_R: u32 = 2;
+pub(crate) const PORT_OUT_L: u32 = 3;
+pub(crate) const PORT_OUT_R: u32 = 4;
+pub(crate) const PORT_INPUT_LEVEL: u32 = 5;
+pub(crate) const PORT_OUTPUT_LEVEL: u32 = 6;
+pub(crate) const PORT_C1: u32 = 7;
+pub(crate) const PORT_C2: u32 = 8;
+pub(crate) const PORT_PAD_X: u32 = 9;
+pub(crate) const PORT_PAD_Y: u32 = 10;
+pub(crate) const PORT_BEAM: u32 = 11;
+pub(crate) const PORT_LATENCY: u32 = 12;
+pub(crate) const PORT_STATUS: u32 = 13;
+pub(crate) const PORT_BOOT: u32 = 14;
+pub(crate) const PORT_SPEED: u32 = 15;
+pub(crate) const PORT_DROPOUTS: u32 = 16;
 
 /// Status values written to the status port.
-const STATUS_STARTING: f32 = 0.0;
-const STATUS_BOOTING: f32 = 1.0;
-const STATUS_LOADING: f32 = 2.0;
-const STATUS_READY: f32 = 3.0;
-const STATUS_FAILED: f32 = 4.0;
+pub(crate) const STATUS_STARTING: f32 = 0.0;
+pub(crate) const STATUS_BOOTING: f32 = 1.0;
+pub(crate) const STATUS_LOADING: f32 = 2.0;
+pub(crate) const STATUS_READY: f32 = 3.0;
+pub(crate) const STATUS_FAILED: f32 = 4.0;
 
 /// Where the host's buffers are. Null until `connect_port` names them.
 struct Ports {
@@ -114,7 +118,7 @@ impl Default for Ports {
 
 /// The meters, written by the meter thread and read by the audio thread. Floats are kept as
 /// their bit patterns so `run` only ever does relaxed atomic loads: no lock, no clock read.
-struct Meters {
+pub(crate) struct Meters {
 	speed: AtomicU32,
 	dropouts: AtomicU32,
 	status: AtomicU32,
@@ -135,7 +139,7 @@ impl Default for Meters {
 }
 
 impl Meters {
-	fn get(value: &AtomicU32) -> f32 {
+	pub(crate) fn get(value: &AtomicU32) -> f32 {
 		f32::from_bits(value.load(Ordering::Relaxed))
 	}
 
@@ -229,6 +233,13 @@ struct Plugin {
 }
 
 impl Plugin {
+	/// The engine slot and the meters, for the editor in `ui`. It reads the engine directly
+	/// through the instance-access feature rather than through ports.
+	#[cfg(feature = "ui")]
+	pub(crate) fn ui_links(&self) -> (Arc<Mutex<Option<EngineHandle>>>, Arc<Meters>) {
+		(Arc::clone(&self.engine), Arc::clone(&self.meters))
+	}
+
 	/// Start an engine on `package` and hand its port to the audio thread. Never called from
 	/// the audio thread: `Engine::start` allocates and spawns the worker.
 	fn start_engine(&self, package: PathBuf) {

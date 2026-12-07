@@ -13,8 +13,9 @@ mod buffer;
 mod clock;
 mod config;
 pub mod editor;
-mod controller;
-mod gain;
+// `pub` so the LV2 editor in crates/lv2 can act on the NativeAction values these define.
+pub mod controller;
+pub mod gain;
 mod hub;
 mod midi;
 mod mute;

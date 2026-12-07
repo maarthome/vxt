@@ -15,6 +15,9 @@ forks.
   dependencies.
 - **`crates/lv2/bundle`** — `manifest.ttl` and `vxt.ttl`. The plugin is declared
   `lv2:InstrumentPlugin`, which is what makes the Zynthian file it as a MIDI Synth.
+- **`crates/lv2/src/ui.rs`** — the X11 editor, behind the `ui` cargo feature: upstream's own HD
+  pages (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX) hosted in an LV2 X11UI.
+- **`crates/lv2/bundle/modgui`** — the MOD GUI the pi-Stomp's MOD-UI draws.
 - **`build-lv2-pi.sh`** — aarch64 build for the Pi 5, and installation on both devices.
 
 ## The LV2
@@ -64,9 +67,51 @@ VXT LV2: ready 100% speed 0.62x dropouts 3
 `journalctl -fu zynthian`, on the pi-Stomp in the mod-host/mod-ui journal. `jalv.gtk3` over VNC
 also draws the output ports in its generic UI, which is the other way to watch the speed.
 
+## The two GUIs
+
+### The X11 editor (jalv, so the Zynthian) — `--ui`, first draft
+
+Upstream's HD editor is about 9,000 lines of egui in `crates/plugin/src/native_ui`, so this does
+not redraw it: `native_ui::draw` renders the whole 640x480 editor given an `egui::Ui`, a
+`NativeUiState` and the synth catalog, and hands back a list of `NativeAction`. The LV2 editor
+opens an egui window with baseview, parents it into the host's window, and calls that each frame.
+
+It reaches the engine through the **instance-access** feature rather than through ports, which is
+how the pages get `SynthState` and can send SysEx straight to the firmware. Knob moves on the
+screens come back as ordinary control-port writes, queued and flushed on the host's thread in
+`idle`, since writing a port from the editor's own thread is not allowed.
+
+Because nih-plug, egui and baseview are a heavy dependency tree — and nih-plug's alsa cannot be
+resolved alongside the main workspace's cpal — `crates/lv2` is now its own workspace, as
+`crates/plugin` is, and the editor is an **optional feature that is off by default**. A plugin
+built without `--ui` has none of it, and the bundle only declares a UI when one was built.
+
+```sh
+JOBS=4 ./build-lv2-pi.sh --ui --deploy
+```
+
+Two upstream files changed for this: `crates/plugin/src/lib.rs` makes `controller` and `gain`
+public (their types already appear in the public `NativeAction`), and the root `Cargo.toml` no
+longer lists `crates/lv2` as a member.
+
+**This is a first draft that has never been compiled**, because nih-plug, egui and baseview are
+not reachable from the machine it was written on. Expect a compile round or two; the plugin
+itself is unaffected either way, which is what the feature flag is for.
+
+### The MOD GUI (pi-Stomp)
+
+`modgui/` in the bundle: the pedal face, the two levels and five controllers as knobs, and a
+readout plate wired to the monitored outputs, so the speed figure is visible on the pi-Stomp
+without a native GUI. MOD-UI is the only thing that renders this and it is not on the dev Pi, so
+it is also untested; the controls are positioned in pixels of the 1120x400 face in
+`icon-vxt.html`, which makes nudging them a one-line edit.
+
+MOD-UI has no way to receive the emulated LCD, so the pedal face carries controls and meters
+only. The screens are a jalv/Zynthian thing.
+
 ### Not done yet
 
-- **No GUI.** Hosts draw the ports themselves. No X11 editor, no MOD GUI, no Zynthian widget.
+- **No Zynthian widget** (`zyngui:widget`), so the Zynthian's own control pages show the ports.
 - **No SysEx in.** Only 1–3 byte MIDI messages are passed; the engine's own SysEx path is not
   wired to the atom port.
 - **Presets** are not exported as LV2 presets.

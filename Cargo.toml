@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/vsynth-pkg", "crates/ssfdc", "crates/sh4", "crates/jit", "crates/esp-dsp", "crates/esp-jit", "crates/esp-native", "crates/machine", "crates/poc", "crates/frontend", "crates/engine", "crates/lv2"]
-exclude = ["crates/plugin"]
+members = ["crates/vsynth-pkg", "crates/ssfdc", "crates/sh4", "crates/jit", "crates/esp-dsp", "crates/esp-jit", "crates/esp-native", "crates/machine", "crates/poc", "crates/frontend", "crates/engine"]
+# crates/lv2 is its own workspace, like crates/plugin: its `ui` feature pulls nih-plug in, whose
+# alsa 0.7 cannot be resolved alongside this workspace's cpal 0.18.
+exclude = ["crates/plugin", "crates/lv2"]
 
 [workspace.package]
 edition = "2024"
