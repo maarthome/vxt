@@ -24,6 +24,10 @@ The speed output is the emulator's throughput against the hardware's 240 MHz CPU
 	mod:brand "maarthome" ;
 	mod:label "VXT" ;
 
+	# Both are mandatory for MOD-UI, and hosts that index plugins use them to spot a rebuild.
+	lv2:minorVersion 1 ;
+	lv2:microVersion 0 ;
+
 	lv2:requiredFeature urid:map ;
 	lv2:optionalFeature lv2:hardRTCapable ;
 	lv2:extensionData state:interface ;
