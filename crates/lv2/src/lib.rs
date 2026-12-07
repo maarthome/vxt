@@ -175,6 +175,7 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 		let mut seen_underruns = 0u64;
 		let mut settled = Instant::now();
 		let mut ready_since: Option<Instant> = None;
+		let mut base_underruns: Option<u64> = None;
 		while !meters.stop.load(Ordering::Acquire) {
 			std::thread::sleep(Duration::from_millis(250));
 			let Some((counters, state)) = engine.engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
@@ -207,32 +208,44 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 			// The buffer is the plugin's latency, so hold it no higher than the audio needs:
 			// step up the moment the host hears a gap, and creep back down while it does not.
 			// Only ever here, off the audio thread; `run` applies it with one lock-free call.
-			if engine.auto_fill() && matches!(state, Status::Ready { .. }) {
+			if matches!(state, Status::Ready { .. }) {
 				if ready_since.is_none() {
 					ready_since = Some(now);
 				}
-				let fill = engine.current_fill();
-				let step = FILL_STEPS.iter().position(|f| *f >= fill).unwrap_or(FILL_STEPS.len() - 1);
 				let warm = ready_since.is_some_and(|t| now.duration_since(t).as_secs_f64() >= FILL_WARMUP_SECS);
-				if counters.underrun_calls > seen_underruns {
-					// This size ran dry. Mark it and everything under it as out of bounds.
-					engine.blocked_fill.store(fill.max(engine.blocked_fill()), Ordering::Relaxed);
-					if step + 1 < FILL_STEPS.len() {
-						engine.request_fill(FILL_STEPS[step + 1]);
-					}
-					settled = now;
-				} else if warm
-					&& step > 0
-					&& FILL_STEPS[step - 1] > engine.blocked_fill()
-					&& Meters::get(&meters.speed) > FILL_SPEED_MARGIN
-					&& now.duration_since(settled).as_secs_f64() >= FILL_SETTLE_SECS
-				{
-					engine.request_fill(FILL_STEPS[step - 1]);
-					settled = now;
+				if warm && base_underruns.is_none() {
+					base_underruns = Some(counters.underrun_calls);
 				}
-				seen_underruns = counters.underrun_calls;
-			} else if !matches!(state, Status::Ready { .. }) {
+				if !warm {
+					// Starting up drops audio: the snapshot loads, the JIT compiles, the first
+					// patch arrives. None of that says anything about what buffer this machine
+					// can hold, so it is not counted against any size.
+					seen_underruns = counters.underrun_calls;
+					settled = now;
+				} else if engine.auto_fill() {
+					let fill = engine.current_fill();
+					let step = FILL_STEPS.iter().position(|f| *f >= fill).unwrap_or(FILL_STEPS.len() - 1);
+					if counters.underrun_calls > seen_underruns {
+						// This size ran dry with the engine warm. Mark it and everything under
+						// it as out of bounds, and go back up a step.
+						engine.blocked_fill.store(fill.max(engine.blocked_fill()), Ordering::Relaxed);
+						if step + 1 < FILL_STEPS.len() {
+							engine.request_fill(FILL_STEPS[step + 1]);
+						}
+						settled = now;
+					} else if step > 0
+						&& FILL_STEPS[step - 1] > engine.blocked_fill()
+						&& Meters::get(&meters.speed) > FILL_SPEED_MARGIN
+						&& now.duration_since(settled).as_secs_f64() >= FILL_SETTLE_SECS
+					{
+						engine.request_fill(FILL_STEPS[step - 1]);
+						settled = now;
+					}
+					seen_underruns = counters.underrun_calls;
+				}
+			} else {
 				ready_since = None;
+				base_underruns = None;
 			}
 
 			if log_secs > 0.0 && now.duration_since(logged).as_secs_f64() >= log_secs {
@@ -244,8 +257,14 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					STATUS_FAILED => "failed",
 					_ => "starting",
 				};
+				// Dropouts since the engine warmed up are the ones worth reading: the startup
+				// ones are unavoidable and say nothing about the buffer.
+				let since_warm = base_underruns.map_or_else(
+					|| "warming up".to_owned(),
+					|base| format!("{} since warm-up", counters.underrun_calls.saturating_sub(base)),
+				);
 				eprintln!(
-					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0} buffer {} frames ({:.0} ms){}",
+					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0} ({since_warm}) buffer {} frames ({:.0} ms){}",
 					Meters::get(&meters.speed),
 					Meters::get(&meters.dropouts),
 					engine.current_fill(),
