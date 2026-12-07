@@ -14,6 +14,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use baseview::gl::{GlConfig, Profile};
 use baseview::{Size, WindowOpenOptions, WindowScalePolicy};
 use egui_baseview::{EguiWindow, GraphicsConfig, Queue, egui};
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle, XlibWindowHandle};
@@ -200,6 +201,33 @@ fn scale_policy() -> WindowScalePolicy {
 	}
 }
 
+/// What to ask the X server for. baseview's own default wants an sRGB-capable, 8-bit-alpha,
+/// 24-bit-depth, 8-bit-stencil framebuffer, and a VNC X server on a Pi has no such config to
+/// give: it answers GLXBadFBConfig and baseview panics. The editor draws flat 2D, so none of
+/// that is needed — ask for the plainest config that will do, and let the environment put any
+/// of it back on a machine where the default would have been fine.
+fn gl_config() -> GlConfig {
+	let version = std::env::var("VXT_UI_GL").ok().and_then(|v| {
+		let (major, minor) = v.split_once('.')?;
+		Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+	});
+	let env_on = |name: &str| std::env::var(name).is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+	GlConfig {
+		version: version.unwrap_or((3, 2)),
+		profile: if env_on("VXT_UI_GL_COMPAT") { Profile::Compatibility } else { Profile::Core },
+		red_bits: 8,
+		green_bits: 8,
+		blue_bits: 8,
+		alpha_bits: 0,
+		depth_bits: 0,
+		stencil_bits: 0,
+		samples: None,
+		srgb: env_on("VXT_UI_GL_SRGB"),
+		double_buffer: true,
+		vsync: false,
+	}
+}
+
 unsafe extern "C" fn instantiate(
 	_descriptor: *const UiDescriptor,
 	_plugin_uri: *const c_char,
@@ -266,7 +294,7 @@ unsafe extern "C" fn instantiate(
 		title: "VXT Emulator".to_owned(),
 		size: Size::new(UI_W, UI_H),
 		scale: scale_policy(),
-		gl_config: None,
+		gl_config: Some(gl_config()),
 	};
 
 	let window = EguiWindow::open_parented(
