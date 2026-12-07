@@ -258,7 +258,9 @@ deploy_lv2() {
 
 	ssh "$target" "mkdir -p '$dir'"
 	if command -v rsync >/dev/null 2>&1; then
-		rsync -a --delete "$STAGE_DIR/" "$target:'$dir/$BUNDLE_NAME/'"
+		# No quotes around the remote path: it has no spaces, and quoting it would make an
+		# absolute path relative to the remote home.
+		rsync -a --delete "$STAGE_DIR/" "$target:$dir/$BUNDLE_NAME/"
 	else
 		ssh "$target" "rm -rf '$dir/$BUNDLE_NAME'"
 		scp -qr "$STAGE_DIR" "$target:$dir/"
