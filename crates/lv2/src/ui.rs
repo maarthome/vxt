@@ -19,7 +19,7 @@ use baseview::{Size, WindowOpenOptions, WindowScalePolicy};
 use egui_baseview::{EguiWindow, GraphicsConfig, Queue, egui};
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle, XlibWindowHandle};
 use vxt_engine::controllers::Controller;
-use vxt_engine::{CardMode, Status, SynthCatalog};
+use vxt_engine::{CardMode, SynthCatalog};
 use vxt_plugin::controller::ControllerEdit;
 use vxt_plugin::gain::{Gain, GainEdit};
 use vxt_plugin::native_ui::{self, EngineInfo, EngineLight, Level, NativeAction, NativeUiState};
@@ -144,7 +144,6 @@ struct Editor {
 	shared: Arc<Shared>,
 	state: NativeUiState,
 	catalog: Option<Arc<SynthCatalog>>,
-	seen_generation: u64,
 	/// `None` keeps the editor filling the window; `Some` is a scale the user chose.
 	zoom: Option<f32>,
 	show_setup: bool,
@@ -175,6 +174,13 @@ fn apply_scale(ctx: &egui::Context, zoom: Option<f32>) -> egui::Rect {
 		ctx.request_repaint();
 	}
 	window
+}
+
+/// How long to wait before drawing again. `VXT_UI_FPS=30` for a smoother editor on a machine
+/// with cores to spare, `VXT_UI_FPS=10` to leave more of them to the emulator.
+fn frame_interval() -> Duration {
+	let fps = std::env::var("VXT_UI_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|f| *f >= 1.0).unwrap_or(20.0);
+	Duration::from_secs_f64(1.0 / fps.min(60.0))
 }
 
 /// The status port's number as the setup panel words it.
@@ -314,10 +320,9 @@ impl Editor {
 			if self.catalog.is_none() {
 				self.catalog = engine.synth_catalog();
 			}
-			incoming = engine.synth_state(self.seen_generation);
-			if matches!(engine.status(), Status::Ready { .. }) {
-				self.seen_generation = self.seen_generation.max(1);
-			}
+			// The generation the pages have already drawn. Passing anything older makes the
+			// engine clone the whole synth state again, every frame, with its lock held.
+			incoming = engine.synth_state(self.state.engine_generation);
 		}
 		self.state.sync_from_engine(incoming, pointer_down);
 		self.state.engine = self.shared.engine_info();
@@ -331,8 +336,9 @@ impl Editor {
 			self.setup_panel(ctx);
 		}
 
-		// The engine's screen state changes on its own, so keep asking for frames.
-		ctx.request_repaint_after(Duration::from_millis(33));
+		// The engine's screen state changes on its own, so keep asking for frames — but no
+		// faster than needed: every frame here is a core the emulator is not getting.
+		ctx.request_repaint_after(frame_interval());
 	}
 }
 
@@ -448,7 +454,6 @@ unsafe extern "C" fn instantiate(
 		shared: Arc::clone(&shared),
 		state: NativeUiState::default(),
 		catalog: None,
-		seen_generation: 0,
 		zoom: std::env::var("VXT_UI_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).filter(|z| *z > 0.0),
 		show_setup: false,
 	};
