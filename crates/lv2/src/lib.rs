@@ -50,6 +50,16 @@ const STATE_INTERFACE_URI: &CStr = c"http://lv2plug.in/ns/ext/state#interface";
 const SH4_HZ: f64 = 240_000_000.0;
 /// Largest block rendered in one go. A bigger host block is rendered in several.
 const MAX_BLOCK: usize = 8192;
+/// The buffer sizes the adaptive fill walks between: 93, 46, 23 and 12 ms at 44.1 kHz. The
+/// engine's own default is the top one, which is safe and slow; the bottom one is as tight as
+/// this is worth pushing, since a JIT miss on a code path the synth has not run before costs
+/// far more than any of them.
+const FILL_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+/// Dropout-free seconds before the fill tries one step lower.
+const FILL_SETTLE_SECS: f64 = 8.0;
+/// Throughput the emulator must have spare before the fill is allowed down a step.
+const FILL_SPEED_MARGIN: f32 = 1.25;
+
 /// How often the meters are recomputed.
 const METER_PERIOD_SECS: f64 = 0.5;
 
@@ -158,6 +168,8 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 	std::thread::spawn(move || {
 		let mut taken: Option<(Instant, u64, u64)> = None;
 		let mut logged = Instant::now();
+		let mut seen_underruns = 0u64;
+		let mut settled = Instant::now();
 		while !meters.stop.load(Ordering::Acquire) {
 			std::thread::sleep(Duration::from_millis(250));
 			let Some((counters, state)) = engine.engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
@@ -187,6 +199,27 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 				taken = Some((now, counters.cycles, counters.worker_busy_nanos));
 			}
 
+			// The buffer is the plugin's latency, so hold it no higher than the audio needs:
+			// step up the moment the host hears a gap, and creep back down while it does not.
+			// Only ever here, off the audio thread; `run` applies it with one lock-free call.
+			if engine.auto_fill() && matches!(state, Status::Ready { .. }) {
+				let fill = engine.current_fill();
+				let step = FILL_STEPS.iter().position(|f| *f >= fill).unwrap_or(FILL_STEPS.len() - 1);
+				if counters.underrun_calls > seen_underruns {
+					if step + 1 < FILL_STEPS.len() {
+						engine.request_fill(FILL_STEPS[step + 1]);
+					}
+					settled = now;
+				} else if step > 0
+					&& Meters::get(&meters.speed) > FILL_SPEED_MARGIN
+					&& now.duration_since(settled).as_secs_f64() >= FILL_SETTLE_SECS
+				{
+					engine.request_fill(FILL_STEPS[step - 1]);
+					settled = now;
+				}
+				seen_underruns = counters.underrun_calls;
+			}
+
 			if log_secs > 0.0 && now.duration_since(logged).as_secs_f64() >= log_secs {
 				logged = now;
 				let name = match code {
@@ -197,9 +230,12 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					_ => "starting",
 				};
 				eprintln!(
-					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0}",
+					"VXT LV2: {name} {boot:.0}% speed {:.2}x dropouts {:.0} buffer {} frames ({:.0} ms){}",
 					Meters::get(&meters.speed),
-					Meters::get(&meters.dropouts)
+					Meters::get(&meters.dropouts),
+					engine.current_fill(),
+					engine.current_fill() as f64 * 1000.0 / vxt_engine::ENGINE_RATE,
+					if engine.auto_fill() { " auto" } else { "" }
 				);
 			}
 		}
@@ -217,6 +253,21 @@ pub(crate) struct EngineSlot {
 	card: AtomicU8,
 	/// A fill the audio thread should ask the worker for; 0 when there is nothing new.
 	fill_request: AtomicUsize,
+	/// The fill in force, so the meter thread knows what it is stepping from.
+	current_fill: AtomicUsize,
+	/// Whether the meter thread may lower the fill by itself.
+	auto_fill: AtomicBool,
+}
+
+/// A fill named outright in `VXT_FILL`, in frames. `VXT_FILL=auto` is not one.
+fn fixed_fill() -> Option<usize> {
+	std::env::var("VXT_FILL").ok().and_then(|v| v.parse::<usize>().ok()).filter(|f| *f > 0)
+}
+
+/// What the engine starts on. Starting at the engine's own default and letting the adaptive
+/// buffer walk down is the safe order: a cold JIT is slowest in the first seconds.
+fn starting_fill() -> usize {
+	fixed_fill().unwrap_or_else(|| Options::default().target_fill_frames)
 }
 
 impl EngineSlot {
@@ -232,7 +283,23 @@ impl EngineSlot {
 			package: Mutex::new(None),
 			card: AtomicU8::new(card),
 			fill_request: AtomicUsize::new(0),
+			current_fill: AtomicUsize::new(starting_fill()),
+			// A fixed VXT_FILL means the user has chosen; otherwise the buffer tunes itself.
+			auto_fill: AtomicBool::new(fixed_fill().is_none()),
 		}
+	}
+
+	pub(crate) fn current_fill(&self) -> usize {
+		self.current_fill.load(Ordering::Relaxed)
+	}
+
+	pub(crate) fn auto_fill(&self) -> bool {
+		self.auto_fill.load(Ordering::Relaxed)
+	}
+
+	/// Hand the buffer back to the meter thread, which walks it down while the audio is clean.
+	pub(crate) fn set_auto_fill(&self, on: bool) {
+		self.auto_fill.store(on, Ordering::Relaxed);
 	}
 
 	pub(crate) fn card(&self) -> CardMode {
@@ -270,10 +337,8 @@ impl EngineSlot {
 			},
 			Ordering::Relaxed,
 		);
-		let fill = std::env::var("VXT_FILL")
-			.ok()
-			.and_then(|v| v.parse::<usize>().ok())
-			.unwrap_or(Options::default().target_fill_frames);
+		let fill = starting_fill();
+		self.current_fill.store(fill, Ordering::Relaxed);
 		let options = Options { target_fill_frames: fill, ..Options::default() };
 		let config = Config { card, options, ..Config::new(&package, paths::cache_dir()) };
 		match Engine::start(config) {
@@ -320,6 +385,9 @@ struct Plugin {
 	in_scratch: Vec<[f32; 2]>,
 	last_at: u64,
 	last_controllers: [Option<u8>; 5],
+	/// `VXT_NO_INPUT=1`: do not resample and push the host's input at all. The V-Synth only
+	/// reads it for ExtIn and the VC-2 vocoder, and the work is not free.
+	skip_input: bool,
 	meters: Arc<Meters>,
 	meter_thread: Option<JoinHandle<()>>,
 	ports: Ports,
@@ -526,6 +594,7 @@ unsafe extern "C" fn instantiate(
 		in_scratch: vec![[0.0; 2]; MAX_BLOCK],
 		last_at: 0,
 		last_controllers: [None; 5],
+		skip_input: std::env::var("VXT_NO_INPUT").is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false")),
 		meters: Arc::new(Meters::default()),
 		meter_thread: None,
 		ports: Ports::default(),
@@ -598,6 +667,7 @@ unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
 		&& let Some(port) = plugin.audio.as_ref()
 	{
 		port.set_target_fill(frames);
+		plugin.slot.current_fill.store(frames, Ordering::Relaxed);
 	}
 
 	// A restarted engine hands over a new port between blocks.
@@ -632,6 +702,7 @@ unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
 
 		// Stereo in first: the V-Synth's ExtIn and the VC-2 vocoder read it.
 		if ready
+			&& !plugin.skip_input
 			&& !plugin.ports.in_l.is_null()
 			&& !plugin.ports.in_r.is_null()
 			&& let Some(port) = plugin.audio.as_mut()

@@ -253,15 +253,24 @@ impl Editor {
 				});
 				ui.separator();
 
+				let auto = slot.auto_fill();
+				let fill = slot.current_fill();
 				ui.label("BUFFER");
 				ui.horizontal(|ui| {
-					for (label, frames) in [("93 ms", 4096_usize), ("46 ms", 2048), ("23 ms", 1024)] {
-						if ui.button(label).clicked() {
+					if ui.selectable_label(auto, "Auto").clicked() {
+						slot.set_auto_fill(true);
+					}
+					for (label, frames) in [("93 ms", 4096_usize), ("46 ms", 2048), ("23 ms", 1024), ("12 ms", 512)] {
+						if ui.selectable_label(!auto && fill == frames, label).clicked() {
+							slot.set_auto_fill(false);
 							slot.request_fill(frames);
 						}
 					}
-					ui.label("the queue the worker keeps ahead");
 				});
+				ui.label(format!(
+					"Now {fill} frames, {:.0} ms. Auto starts safe and walks down while nothing drops out, and steps back up the moment something does.",
+					fill as f64 * 1000.0 / 44_100.0
+				));
 				ui.separator();
 
 				ui.label("ENGINE");
