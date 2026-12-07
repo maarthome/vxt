@@ -176,11 +176,20 @@ fn apply_scale(ctx: &egui::Context, zoom: Option<f32>) -> egui::Rect {
 	window
 }
 
-/// How long to wait before drawing again. `VXT_UI_FPS=30` for a smoother editor on a machine
-/// with cores to spare, `VXT_UI_FPS=10` to leave more of them to the emulator.
+/// How long to wait before drawing again while something is happening. `VXT_UI_FPS=30` for a
+/// smoother editor on a machine with cores to spare, `VXT_UI_FPS=10` to leave more to the
+/// emulator.
 fn frame_interval() -> Duration {
 	let fps = std::env::var("VXT_UI_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|f| *f >= 1.0).unwrap_or(20.0);
 	Duration::from_secs_f64(1.0 / fps.min(60.0))
+}
+
+/// How long to wait when nothing is. Redrawing an idle editor is pure cost: on a Pi it is a
+/// core taken off the emulator to paint pixels that did not change. The meters still move, so
+/// it is a slower rate rather than no rate at all.
+fn idle_interval() -> Duration {
+	let fps = std::env::var("VXT_UI_IDLE_FPS").ok().and_then(|v| v.parse::<f64>().ok()).filter(|f| *f >= 0.5).unwrap_or(4.0);
+	Duration::from_secs_f64(1.0 / fps)
 }
 
 /// The status port's number as the setup panel words it.
@@ -333,6 +342,8 @@ impl Editor {
 			// engine clone the whole synth state again, every frame, with its lock held.
 			incoming = engine.synth_state(self.state.engine_generation);
 		}
+		// Nothing new from the synth and no one touching the editor: draw slowly.
+		let busy = incoming.is_some() || pointer_down || ctx.input(|i| !i.events.is_empty());
 		self.state.sync_from_engine(incoming, pointer_down);
 		self.state.engine = self.shared.engine_info();
 
@@ -347,7 +358,7 @@ impl Editor {
 
 		// The engine's screen state changes on its own, so keep asking for frames — but no
 		// faster than needed: every frame here is a core the emulator is not getting.
-		ctx.request_repaint_after(frame_interval());
+		ctx.request_repaint_after(if busy { frame_interval() } else { idle_interval() });
 	}
 }
 
