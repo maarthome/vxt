@@ -57,6 +57,10 @@ const MAX_BLOCK: usize = 8192;
 const FILL_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
 /// Dropout-free seconds before the fill tries one step lower.
 const FILL_SETTLE_SECS: f64 = 8.0;
+/// Seconds of a ready engine before the fill is touched at all. The first minute is the worst
+/// one: every patch and every code path is still being compiled, so a buffer chosen there would
+/// be chosen against the emulator at its slowest.
+const FILL_WARMUP_SECS: f64 = 45.0;
 /// Throughput the emulator must have spare before the fill is allowed down a step.
 const FILL_SPEED_MARGIN: f32 = 1.25;
 
@@ -170,6 +174,7 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 		let mut logged = Instant::now();
 		let mut seen_underruns = 0u64;
 		let mut settled = Instant::now();
+		let mut ready_since: Option<Instant> = None;
 		while !meters.stop.load(Ordering::Acquire) {
 			std::thread::sleep(Duration::from_millis(250));
 			let Some((counters, state)) = engine.engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
@@ -203,14 +208,22 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 			// step up the moment the host hears a gap, and creep back down while it does not.
 			// Only ever here, off the audio thread; `run` applies it with one lock-free call.
 			if engine.auto_fill() && matches!(state, Status::Ready { .. }) {
+				if ready_since.is_none() {
+					ready_since = Some(now);
+				}
 				let fill = engine.current_fill();
 				let step = FILL_STEPS.iter().position(|f| *f >= fill).unwrap_or(FILL_STEPS.len() - 1);
+				let warm = ready_since.is_some_and(|t| now.duration_since(t).as_secs_f64() >= FILL_WARMUP_SECS);
 				if counters.underrun_calls > seen_underruns {
+					// This size ran dry. Mark it and everything under it as out of bounds.
+					engine.blocked_fill.store(fill.max(engine.blocked_fill()), Ordering::Relaxed);
 					if step + 1 < FILL_STEPS.len() {
 						engine.request_fill(FILL_STEPS[step + 1]);
 					}
 					settled = now;
-				} else if step > 0
+				} else if warm
+					&& step > 0
+					&& FILL_STEPS[step - 1] > engine.blocked_fill()
 					&& Meters::get(&meters.speed) > FILL_SPEED_MARGIN
 					&& now.duration_since(settled).as_secs_f64() >= FILL_SETTLE_SECS
 				{
@@ -218,6 +231,8 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 					settled = now;
 				}
 				seen_underruns = counters.underrun_calls;
+			} else if !matches!(state, Status::Ready { .. }) {
+				ready_since = None;
 			}
 
 			if log_secs > 0.0 && now.duration_since(logged).as_secs_f64() >= log_secs {
@@ -257,6 +272,9 @@ pub(crate) struct EngineSlot {
 	current_fill: AtomicUsize,
 	/// Whether the meter thread may lower the fill by itself.
 	auto_fill: AtomicBool,
+	/// The smallest fill that has run dry, or 0. Nothing at or below it is tried again: a size
+	/// that broke once will break again, and hearing it twice is worse than 23 ms of latency.
+	blocked_fill: AtomicUsize,
 }
 
 /// A fill named outright in `VXT_FILL`, in frames. `VXT_FILL=auto` is not one.
@@ -284,6 +302,7 @@ impl EngineSlot {
 			card: AtomicU8::new(card),
 			fill_request: AtomicUsize::new(0),
 			current_fill: AtomicUsize::new(starting_fill()),
+			blocked_fill: AtomicUsize::new(0),
 			// A fixed VXT_FILL means the user has chosen; otherwise the buffer tunes itself.
 			auto_fill: AtomicBool::new(fixed_fill().is_none()),
 		}
@@ -298,8 +317,16 @@ impl EngineSlot {
 	}
 
 	/// Hand the buffer back to the meter thread, which walks it down while the audio is clean.
+	/// Turning it on again forgets what broke before, so a quieter patch can try lower.
 	pub(crate) fn set_auto_fill(&self, on: bool) {
+		if on {
+			self.blocked_fill.store(0, Ordering::Relaxed);
+		}
 		self.auto_fill.store(on, Ordering::Relaxed);
+	}
+
+	pub(crate) fn blocked_fill(&self) -> usize {
+		self.blocked_fill.load(Ordering::Relaxed)
 	}
 
 	pub(crate) fn card(&self) -> CardMode {
@@ -339,7 +366,20 @@ impl EngineSlot {
 		);
 		let fill = starting_fill();
 		self.current_fill.store(fill, Ordering::Relaxed);
-		let options = Options { target_fill_frames: fill, ..Options::default() };
+		let env_off = |name: &str| std::env::var(name).is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+		let options = Options {
+			target_fill_frames: fill,
+			// Per-block JIT timing is instrumentation the engine does not need to make sound.
+			jit_block_timing: !env_off("VXT_JIT_TIMING"),
+			// Cycles per worker iteration: smaller interleaves more finely at a little more
+			// overhead, which can steady a queue that keeps running dry.
+			chunk_cycles: std::env::var("VXT_CHUNK")
+				.ok()
+				.and_then(|v| v.parse::<u64>().ok())
+				.filter(|c| *c > 0)
+				.unwrap_or(Options::default().chunk_cycles),
+			..Options::default()
+		};
 		let config = Config { card, options, ..Config::new(&package, paths::cache_dir()) };
 		match Engine::start(config) {
 			Ok(mut handle) => {

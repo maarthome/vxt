@@ -276,9 +276,15 @@ impl Editor {
 						}
 					}
 				});
+				let blocked = slot.blocked_fill();
 				ui.label(format!(
-					"Now {fill} frames, {:.0} ms. Auto starts safe and walks down while nothing drops out, and steps back up the moment something does.",
-					fill as f64 * 1000.0 / 44_100.0
+					"Now {fill} frames, {:.0} ms.{}",
+					fill as f64 * 1000.0 / 44_100.0,
+					if blocked > 0 {
+						format!(" {blocked} ran dry, so auto stays above it; pick Auto again to let it retry.")
+					} else {
+						" Auto walks down while nothing drops out and steps up the moment something does.".to_owned()
+					}
 				));
 				ui.separator();
 
