@@ -19,14 +19,14 @@ use baseview::{Size, WindowOpenOptions, WindowScalePolicy};
 use egui_baseview::{EguiWindow, GraphicsConfig, Queue, egui};
 use raw_window_handle::{HasRawWindowHandle, RawWindowHandle, XlibWindowHandle};
 use vxt_engine::controllers::Controller;
-use vxt_engine::{EngineHandle, Status, SynthCatalog};
+use vxt_engine::{CardMode, Status, SynthCatalog};
 use vxt_plugin::controller::ControllerEdit;
 use vxt_plugin::gain::{Gain, GainEdit};
 use vxt_plugin::native_ui::{self, EngineInfo, EngineLight, Level, NativeAction, NativeUiState};
 
 use crate::lv2_sys::Feature;
 use crate::lv2ui_sys::{UiController, UiDescriptor, UiHandle, UiIdleInterface, UiWidget, UiWriteFunction};
-use crate::{Meters, PORT_BEAM, PORT_C1, PORT_INPUT_LEVEL, PORT_OUTPUT_LEVEL, Plugin, STATUS_FAILED, STATUS_READY};
+use crate::{EngineSlot, Meters, PORT_BEAM, PORT_C1, PORT_INPUT_LEVEL, PORT_OUTPUT_LEVEL, Plugin, STATUS_FAILED, STATUS_READY};
 
 const UI_URI: &CStr = c"https://github.com/maarthome/vxt#x11ui";
 const UI_PARENT_URI: &CStr = c"http://lv2plug.in/ns/extensions/ui#parent";
@@ -37,6 +37,12 @@ const UI_IDLE_URI: &CStr = c"http://lv2plug.in/ns/extensions/ui#idleInterface";
 const UI_W: f64 = 640.0;
 const UI_H: f64 = 480.0;
 
+/// How far the scale may be pushed by hand before it stops helping.
+const MIN_ZOOM: f32 = 0.75;
+const MAX_ZOOM: f32 = 6.0;
+/// What the + and - keys and buttons move the scale by.
+const ZOOM_STEP: f32 = 0.25;
+
 /// Levels then controllers, in the order the editor wants them.
 const CONTROL_COUNT: usize = 7;
 
@@ -45,7 +51,7 @@ const LEVEL_DB: f32 = 12.0;
 
 /// What the editor thread and the LV2 thread share.
 struct Shared {
-	engine: Arc<Mutex<Option<EngineHandle>>>,
+	slot: Arc<EngineSlot>,
 	meters: Arc<Meters>,
 	/// The values the host last sent, as `[input, output, c1, c2, pad_x, pad_y, beam]`.
 	controls: Mutex<[f32; CONTROL_COUNT]>,
@@ -102,15 +108,15 @@ impl Shared {
 		for action in actions {
 			match action {
 				NativeAction::MidiRaw(bytes) => {
-					if let Ok(slot) = self.engine.lock()
-						&& let Some(engine) = slot.as_ref()
+					if let Ok(guard) = self.slot.engine.lock()
+						&& let Some(engine) = guard.as_ref()
 					{
 						engine.send_midi_raw(bytes);
 					}
 				}
 				NativeAction::Panic => {
-					if let Ok(slot) = self.engine.lock()
-						&& let Some(engine) = slot.as_ref()
+					if let Ok(guard) = self.slot.engine.lock()
+						&& let Some(engine) = guard.as_ref()
 					{
 						for channel in 0..16u8 {
 							engine.send_midi_raw(vec![0xB0 | channel, 123, 0]);
@@ -139,16 +145,171 @@ struct Editor {
 	state: NativeUiState,
 	catalog: Option<Arc<SynthCatalog>>,
 	seen_generation: u64,
+	/// `None` keeps the editor filling the window; `Some` is a scale the user chose.
+	zoom: Option<f32>,
+	show_setup: bool,
+}
+
+/// The editor is laid out in points against a 640x480 design, and every size in it — type, key
+/// caps, knob rings, the envelope and wave graphs — is in those units. Left alone, a bigger
+/// window just shows more background: the drawing keeps its pixel size and reads as small, which
+/// is what the first build looked like.
+///
+/// Two things fix that together. The window's size sets egui's points-per-pixel, so the whole
+/// editor grows as one and text grows with it; and the editor is then given the *whole* window
+/// rather than a 640x480 box inside it, so whatever room is left over after the type is legible
+/// goes to the pages — the graphs and knob rows stretch into it instead of sitting in a border.
+///
+/// The scale that makes 640x480 fill the window is the largest that keeps all of it on screen,
+/// so it is the default: biggest readable text. A smaller scale set by hand (the setup panel,
+/// Ctrl −, or `VXT_UI_ZOOM`) trades type size for layout area and makes the drawings larger
+/// again. That trade is the only one there is: both come out of the same pixels.
+fn apply_scale(ctx: &egui::Context, zoom: Option<f32>) -> egui::Rect {
+	let points_per_pixel = ctx.pixels_per_point();
+	let window = ctx.screen_rect();
+	let pixels = window.size() * points_per_pixel;
+	let fit = (pixels.x / UI_W as f32).min(pixels.y / UI_H as f32);
+	let wanted = zoom.unwrap_or(fit).clamp(MIN_ZOOM, MAX_ZOOM);
+	if (wanted - points_per_pixel).abs() > 0.005 {
+		ctx.set_pixels_per_point(wanted);
+		ctx.request_repaint();
+	}
+	window
+}
+
+/// The status port's number as the setup panel words it.
+fn status_name(status: f32) -> &'static str {
+	match status as i32 {
+		1 => "booting",
+		2 => "loading",
+		3 => "ready",
+		4 => "failed",
+		_ => "starting",
+	}
 }
 
 impl Editor {
+	/// Ctrl with `+`, `-` or `0`: bigger, smaller, back to filling the window.
+	fn zoom_keys(&mut self, ctx: &egui::Context) {
+		let (bigger, smaller, reset) = ctx.input(|i| {
+			let held = i.modifiers.ctrl || i.modifiers.command;
+			(
+				held && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+				held && i.key_pressed(egui::Key::Minus),
+				held && i.key_pressed(egui::Key::Num0),
+			)
+		});
+		let current = ctx.pixels_per_point();
+		if reset {
+			self.zoom = None;
+		} else if bigger {
+			self.zoom = Some((current + ZOOM_STEP).min(MAX_ZOOM));
+		} else if smaller {
+			self.zoom = Some((current - ZOOM_STEP).max(MIN_ZOOM));
+		}
+	}
+
+	/// The gear in the status line. The standalone opens its own setup window there; in a plugin
+	/// the host owns the parameters, so this shows what the LV2 side knows and the scale controls.
+	fn setup_panel(&mut self, ctx: &egui::Context) {
+		let mut open = self.show_setup;
+		let scale = ctx.pixels_per_point();
+		let fitting = self.zoom.is_none();
+		let mut zoom = self.zoom;
+		let package = self.shared.slot.package().map_or_else(|| "none found".to_owned(), |p| p.display().to_string());
+		let meters = Arc::clone(&self.shared.meters);
+		let slot = Arc::clone(&self.shared.slot);
+		let card = slot.card();
+		egui::Window::new("VXT setup")
+			.open(&mut open)
+			.collapsible(false)
+			.resizable(false)
+			.default_width(440.0)
+			.show(ctx, |ui| {
+				ui.label("PACKAGE");
+				ui.label(&package);
+				ui.horizontal(|ui| {
+					if ui.button("Restart engine").clicked() {
+						slot.restart(card);
+					}
+					ui.label("set it in ~/.local/share/VXT Emulator/config.txt or VXT_PACKAGE");
+				});
+				ui.separator();
+
+				ui.label("V-CARD");
+				ui.horizontal(|ui| {
+					for (label, mode) in [("V-Synth", CardMode::VSynth), ("VC-1", CardMode::Vc1), ("VC-2", CardMode::Vc2)] {
+						if ui.selectable_label(card == mode, label).clicked() && card != mode {
+							slot.restart(mode);
+						}
+					}
+					ui.label("reboots the emulator");
+				});
+				ui.separator();
+
+				ui.label("BUFFER");
+				ui.horizontal(|ui| {
+					for (label, frames) in [("93 ms", 4096_usize), ("46 ms", 2048), ("23 ms", 1024)] {
+						if ui.button(label).clicked() {
+							slot.request_fill(frames);
+						}
+					}
+					ui.label("the queue the worker keeps ahead");
+				});
+				ui.separator();
+
+				ui.label("ENGINE");
+				ui.label(format!(
+					"Status {} · boot {:.0}% · speed {:.2}x · dropouts {:.0}",
+					status_name(Meters::get(&meters.status)),
+					Meters::get(&meters.boot),
+					Meters::get(&meters.speed),
+					Meters::get(&meters.dropouts),
+				));
+				ui.label("Speed is the emulator against the hardware's 240 MHz CPU. Below 1.0 it cannot keep up.");
+				ui.separator();
+				ui.horizontal(|ui| {
+					ui.label(format!("Scale {scale:.2}x"));
+					if ui.button("−").clicked() {
+						zoom = Some((scale - ZOOM_STEP).max(MIN_ZOOM));
+					}
+					if ui.button("+").clicked() {
+						zoom = Some((scale + ZOOM_STEP).min(MAX_ZOOM));
+					}
+					if ui.selectable_label(fitting, "Fit window").clicked() {
+						zoom = None;
+					}
+				});
+				ui.label("Ctrl + and Ctrl − do the same, Ctrl 0 goes back to filling the window.");
+				ui.label("VXT_UI_SCALE sets the size the editor opens at, VXT_UI_ZOOM a fixed scale.");
+				ui.separator();
+				ui.label("Not in the plugin: SKIN and BACKLIGHT (the LCD skin is the standalone's), DAW SYNC (the host's transport is not wired to the synth yet) and UPDATES (a plugin does not check for its own releases).");
+			});
+		self.zoom = zoom;
+		self.show_setup = open;
+	}
+
+	/// Carry out the screens' actions, keeping the ones the editor itself owns.
+	fn dispatch(&mut self, actions: Vec<NativeAction>) {
+		let mut engine_actions = Vec::with_capacity(actions.len());
+		for action in actions {
+			match action {
+				NativeAction::ToggleSetup => self.show_setup = !self.show_setup,
+				other => engine_actions.push(other),
+			}
+		}
+		self.shared.apply(engine_actions);
+	}
+
 	fn frame(&mut self, ctx: &egui::Context) {
+		let screen = apply_scale(ctx, self.zoom);
+		self.zoom_keys(ctx);
 		let pointer_down = ctx.input(|i| i.pointer.any_down());
 
 		// Pull what the engine has, if it is running.
 		let mut incoming = None;
-		if let Ok(slot) = self.shared.engine.lock()
-			&& let Some(engine) = slot.as_ref()
+		if let Ok(guard) = self.shared.slot.engine.lock()
+			&& let Some(engine) = guard.as_ref()
 		{
 			if self.catalog.is_none() {
 				self.catalog = engine.synth_catalog();
@@ -161,11 +322,14 @@ impl Editor {
 		self.state.sync_from_engine(incoming, pointer_down);
 		self.state.engine = self.shared.engine_info();
 
+		let mut actions = Vec::new();
 		egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-			let rect = ui.max_rect();
-			let actions = native_ui::draw(ui, rect, &mut self.state, self.catalog.as_deref());
-			self.shared.apply(actions);
+			actions = native_ui::draw(ui, screen, &mut self.state, self.catalog.as_deref());
 		});
+		self.dispatch(actions);
+		if self.show_setup {
+			self.setup_panel(ctx);
+		}
 
 		// The engine's screen state changes on its own, so keep asking for frames.
 		ctx.request_repaint_after(Duration::from_millis(33));
@@ -190,14 +354,6 @@ unsafe impl HasRawWindowHandle for ParentWindow {
 		let mut handle = XlibWindowHandle::empty();
 		handle.window = self.0;
 		RawWindowHandle::Xlib(handle)
-	}
-}
-
-/// The scale the window opens at. `VXT_UI_SCALE=1.5` for a 960x720 editor on a big screen.
-fn scale_policy() -> WindowScalePolicy {
-	match std::env::var("VXT_UI_SCALE").ok().and_then(|v| v.parse::<f64>().ok()) {
-		Some(scale) if scale > 0.0 => WindowScalePolicy::ScaleFactor(scale),
-		_ => WindowScalePolicy::SystemScaleFactor,
 	}
 }
 
@@ -279,10 +435,10 @@ unsafe extern "C" fn instantiate(
 	// SAFETY: instance-access hands back the LV2_Handle of our own DSP instance, which is the
 	// `Plugin` this crate allocated in its `instantiate`.
 	let plugin = unsafe { &*instance.cast::<Plugin>() };
-	let (engine, meters) = plugin.ui_links();
+	let (slot, meters) = plugin.ui_links();
 
 	let shared = Arc::new(Shared {
-		engine,
+		slot,
 		meters,
 		controls: Mutex::new([0.0, 0.0, 0.0, 0.0, 64.0, 64.0, 0.0]),
 		writes: Mutex::new(Vec::new()),
@@ -293,12 +449,17 @@ unsafe extern "C" fn instantiate(
 		state: NativeUiState::default(),
 		catalog: None,
 		seen_generation: 0,
+		zoom: std::env::var("VXT_UI_ZOOM").ok().and_then(|v| v.parse::<f32>().ok()).filter(|z| *z > 0.0),
+		show_setup: false,
 	};
 
+	// VXT_UI_SCALE is the size the window asks the host for, in editors: 1.0 is 640x480, 1.5 is
+	// 960x720. Hosts are free to ignore it and resize, which the scaling above then follows.
+	let open_scale = std::env::var("VXT_UI_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(1.5);
 	let options = WindowOpenOptions {
 		title: "VXT Emulator".to_owned(),
-		size: Size::new(UI_W, UI_H),
-		scale: scale_policy(),
+		size: Size::new(UI_W * open_scale, UI_H * open_scale),
+		scale: WindowScalePolicy::ScaleFactor(1.0),
 		gl_config: Some(gl_config()),
 	};
 

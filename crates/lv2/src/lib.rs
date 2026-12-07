@@ -24,7 +24,7 @@ mod ui;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -152,15 +152,15 @@ impl Meters {
 /// `log_secs` seconds. On a device with no GUI that log is the only readout there is, so it is
 /// on by default; `VXT_LOG=0` turns it off. The Zynthian shows it in `journalctl -fu zynthian`,
 /// the pi-Stomp in `journalctl -fu mod-ui`.
-fn spawn_meter_thread(engine: &Arc<Mutex<Option<EngineHandle>>>, meters: &Arc<Meters>, log_secs: f64) -> JoinHandle<()> {
-	let engine = Arc::clone(engine);
+fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f64) -> JoinHandle<()> {
+	let engine = Arc::clone(slot);
 	let meters = Arc::clone(meters);
 	std::thread::spawn(move || {
 		let mut taken: Option<(Instant, u64, u64)> = None;
 		let mut logged = Instant::now();
 		while !meters.stop.load(Ordering::Acquire) {
 			std::thread::sleep(Duration::from_millis(250));
-			let Some((counters, state)) = engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
+			let Some((counters, state)) = engine.engine.lock().ok().and_then(|slot| slot.as_ref().map(|e| (e.stats(), e.status()))) else {
 				continue;
 			};
 
@@ -206,49 +206,74 @@ fn spawn_meter_thread(engine: &Arc<Mutex<Option<EngineHandle>>>, meters: &Arc<Me
 	})
 }
 
-struct Plugin {
-	host_rate: f64,
-	midi_event: Urid,
-	package_urid: Urid,
-	atom_string: Urid,
-
-	/// The engine, and the port it hands to the audio thread. Both are locked only with
-	/// `try_lock` from `run`, so the audio thread never waits for a restart.
-	engine: Arc<Mutex<Option<EngineHandle>>>,
+/// The engine, and what it takes to start another one: shared by the audio thread, the meter
+/// thread and the editor, so any of them can restart it without reaching into the plugin.
+pub(crate) struct EngineSlot {
+	engine: Mutex<Option<EngineHandle>>,
+	/// A port handed to the audio thread at the next block.
 	pending: Mutex<Option<AudioPort>>,
 	package: Mutex<Option<PathBuf>>,
-	bundle: Option<PathBuf>,
-
-	// Audio-thread state.
-	audio: Option<AudioPort>,
-	resampler: Option<HostResampler>,
-	in_resampler: Option<InputResampler>,
-	scratch: Vec<[f32; 2]>,
-	in_scratch: Vec<[f32; 2]>,
-	last_at: u64,
-	last_controllers: [Option<u8>; 5],
-	meters: Arc<Meters>,
-	meter_thread: Option<JoinHandle<()>>,
-	ports: Ports,
+	/// The V-Card the next start uses: 0 the V-Synth's own OS, 1 VC-1, 2 VC-2.
+	card: AtomicU8,
+	/// A fill the audio thread should ask the worker for; 0 when there is nothing new.
+	fill_request: AtomicUsize,
 }
 
-impl Plugin {
-	/// The engine slot and the meters, for the editor in `ui`. It reads the engine directly
-	/// through the instance-access feature rather than through ports.
-	#[cfg(feature = "ui")]
-	pub(crate) fn ui_links(&self) -> (Arc<Mutex<Option<EngineHandle>>>, Arc<Meters>) {
-		(Arc::clone(&self.engine), Arc::clone(&self.meters))
+impl EngineSlot {
+	fn new() -> Self {
+		let card = match std::env::var("VXT_CARD").unwrap_or_default().to_ascii_lowercase().as_str() {
+			"vc1" | "d50" => 1,
+			"vc2" | "vocoder" => 2,
+			_ => 0,
+		};
+		Self {
+			engine: Mutex::new(None),
+			pending: Mutex::new(None),
+			package: Mutex::new(None),
+			card: AtomicU8::new(card),
+			fill_request: AtomicUsize::new(0),
+		}
 	}
 
-	/// Start an engine on `package` and hand its port to the audio thread. Never called from
-	/// the audio thread: `Engine::start` allocates and spawns the worker.
-	fn start_engine(&self, package: PathBuf) {
-		let card = match std::env::var("VXT_CARD").unwrap_or_default().to_ascii_lowercase().as_str() {
-			"vc1" | "d50" => CardMode::Vc1,
-			"vc2" | "vocoder" => CardMode::Vc2,
+	pub(crate) fn card(&self) -> CardMode {
+		match self.card.load(Ordering::Relaxed) {
+			1 => CardMode::Vc1,
+			2 => CardMode::Vc2,
 			_ => CardMode::VSynth,
-		};
-		let fill = std::env::var("VXT_FILL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(Options::default().target_fill_frames);
+		}
+	}
+
+	pub(crate) fn package(&self) -> Option<PathBuf> {
+		self.package.lock().ok().and_then(|p| p.clone())
+	}
+
+	/// What the host's status asks for next block. The audio thread clears it.
+	pub(crate) fn request_fill(&self, frames: usize) {
+		self.fill_request.store(frames, Ordering::Relaxed);
+	}
+
+	fn take_fill_request(&self) -> Option<usize> {
+		match self.fill_request.swap(0, Ordering::Relaxed) {
+			0 => None,
+			frames => Some(frames),
+		}
+	}
+
+	/// Start an engine on `package`. Never called from the audio thread: `Engine::start`
+	/// allocates and spawns the worker.
+	pub(crate) fn start(&self, package: PathBuf, card: CardMode) {
+		self.card.store(
+			match card {
+				CardMode::Vc1 => 1,
+				CardMode::Vc2 => 2,
+				CardMode::VSynth => 0,
+			},
+			Ordering::Relaxed,
+		);
+		let fill = std::env::var("VXT_FILL")
+			.ok()
+			.and_then(|v| v.parse::<usize>().ok())
+			.unwrap_or(Options::default().target_fill_frames);
 		let options = Options { target_fill_frames: fill, ..Options::default() };
 		let config = Config { card, options, ..Config::new(&package, paths::cache_dir()) };
 		match Engine::start(config) {
@@ -268,9 +293,49 @@ impl Plugin {
 		}
 	}
 
+	/// Start again on the package already in use, with `card`. Returns false with no package.
+	pub(crate) fn restart(&self, card: CardMode) -> bool {
+		let Some(package) = self.package() else { return false };
+		self.start(package, card);
+		true
+	}
+}
+
+struct Plugin {
+	host_rate: f64,
+	midi_event: Urid,
+	package_urid: Urid,
+	atom_string: Urid,
+
+	/// The engine. Its locks are only ever taken with `try_lock` from `run`, so the audio
+	/// thread never waits for a restart.
+	slot: Arc<EngineSlot>,
+	bundle: Option<PathBuf>,
+
+	// Audio-thread state.
+	audio: Option<AudioPort>,
+	resampler: Option<HostResampler>,
+	in_resampler: Option<InputResampler>,
+	scratch: Vec<[f32; 2]>,
+	in_scratch: Vec<[f32; 2]>,
+	last_at: u64,
+	last_controllers: [Option<u8>; 5],
+	meters: Arc<Meters>,
+	meter_thread: Option<JoinHandle<()>>,
+	ports: Ports,
+}
+
+impl Plugin {
+	/// The engine and the meters, for the editor in `ui`. It reads the engine directly through
+	/// the instance-access feature rather than through ports, and can restart it.
+	#[cfg(feature = "ui")]
+	pub(crate) fn ui_links(&self) -> (Arc<EngineSlot>, Arc<Meters>) {
+		(Arc::clone(&self.slot), Arc::clone(&self.meters))
+	}
+
 	/// Take a port handed over by a (re)start. Returns true when one arrived.
 	fn exchange_audio(&mut self) -> bool {
-		let Ok(mut slot) = self.pending.try_lock() else { return false };
+		let Ok(mut slot) = self.slot.pending.try_lock() else { return false };
 		match slot.take() {
 			Some(port) => {
 				self.audio = Some(port);
@@ -452,9 +517,7 @@ unsafe extern "C" fn instantiate(
 		midi_event,
 		package_urid,
 		atom_string,
-		engine: Arc::new(Mutex::new(None)),
-		pending: Mutex::new(None),
-		package: Mutex::new(None),
+		slot: Arc::new(EngineSlot::new()),
 		bundle,
 		audio: None,
 		resampler,
@@ -473,7 +536,7 @@ unsafe extern "C" fn instantiate(
 	match paths::resolve_package(None, plugin.bundle.as_deref()) {
 		Some(package) => {
 			eprintln!("VXT LV2: package {}", package.display());
-			plugin.start_engine(package);
+			plugin.slot.start(package, plugin.slot.card());
 		}
 		None => eprintln!(
 			"VXT LV2: no V-Synth XT OS package found. Set VXT_PACKAGE, or put the zip in ~/.local/share/VXT Emulator/, or name it in that folder's config.txt"
@@ -486,7 +549,7 @@ unsafe extern "C" fn instantiate(
 		Ok(v) => v.parse::<f64>().unwrap_or(5.0),
 		Err(_) => 5.0,
 	};
-	plugin.meter_thread = Some(spawn_meter_thread(&plugin.engine, &plugin.meters, log_secs));
+	plugin.meter_thread = Some(spawn_meter_thread(&plugin.slot, &plugin.meters, log_secs));
 
 	Box::into_raw(plugin).cast()
 }
@@ -529,6 +592,13 @@ unsafe extern "C" fn run(instance: LV2Handle, n_samples: u32) {
 	// SAFETY: the handle `instantiate` returned, used by one thread at a time.
 	let plugin = unsafe { &mut *instance.cast::<Plugin>() };
 	let frames = n_samples as usize;
+
+	// A fill the editor asked for. Lock-free, so it is safe here.
+	if let Some(frames) = plugin.slot.take_fill_request()
+		&& let Some(port) = plugin.audio.as_ref()
+	{
+		port.set_target_fill(frames);
+	}
 
 	// A restarted engine hands over a new port between blocks.
 	if plugin.exchange_audio() {
@@ -646,7 +716,7 @@ unsafe extern "C" fn save(
 	// SAFETY: the handle `instantiate` returned.
 	let plugin = unsafe { &*instance.cast::<Plugin>() };
 	let Some(store) = store else { return STATE_ERR_NO_PROPERTY };
-	let Ok(slot) = plugin.package.lock() else { return STATE_ERR_NO_PROPERTY };
+	let Ok(slot) = plugin.slot.package.lock() else { return STATE_ERR_NO_PROPERTY };
 	let Some(path) = slot.as_ref().and_then(|p| p.to_str()) else { return STATE_SUCCESS };
 	let mut bytes = path.as_bytes().to_vec();
 	bytes.push(0);
@@ -691,13 +761,13 @@ unsafe extern "C" fn restore(
 		_ => return STATE_ERR_NO_PROPERTY,
 	};
 	let saved = PathBuf::from(text);
-	let current = plugin.package.lock().ok().and_then(|s| s.clone());
+	let current = plugin.slot.package();
 	if current.as_deref() == Some(saved.as_path()) {
 		return STATE_SUCCESS;
 	}
 	if let Some(package) = paths::resolve_package(Some(&saved), plugin.bundle.as_deref()) {
 		eprintln!("VXT LV2: restoring with package {}", package.display());
-		plugin.start_engine(package);
+		plugin.slot.start(package, plugin.slot.card());
 		STATE_SUCCESS
 	} else {
 		eprintln!("VXT LV2: the saved package {} is gone", saved.display());

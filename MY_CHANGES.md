@@ -76,6 +76,21 @@ not redraw it: `native_ui::draw` renders the whole 640x480 editor given an `egui
 `NativeUiState` and the synth catalog, and hands back a list of `NativeAction`. The LV2 editor
 opens an egui window with baseview, parents it into the host's window, and calls that each frame.
 
+**Scaling.** The editor is laid out against a fixed 640x480 in points, so on a big window it
+used to draw at its old pixel size in one corner and read as tiny. Now the window's size sets
+egui's points-per-pixel and the editor is handed the whole window: everything grows together and
+the pages spread into whatever room is left. The scale that makes 640x480 fill the window is the
+default, which is the largest readable type; a smaller scale set by hand trades type size for
+layout area, which is the only trade there is. The setup panel has − / + / Fit, Ctrl − / Ctrl + /
+Ctrl 0 do the same, `VXT_UI_SCALE` sets the size the window opens at (1.5 by default) and
+`VXT_UI_ZOOM` pins a fixed scale.
+
+**The setup panel** behind the gear carries what a plugin can offer of the standalone's SETUP:
+the package with a restart, the V-Card (V-Synth / VC-1 / VC-2, which reboots the emulator), the
+buffer (93 / 46 / 23 ms), the engine's readouts and the scale controls. It names the four rows
+that cannot follow: SKIN and BACKLIGHT belong to the LCD skin, DAW SYNC needs the host transport
+wired to the synth, and a plugin has no business checking for its own releases.
+
 It reaches the engine through the **instance-access** feature rather than through ports, which is
 how the pages get `SynthState` and can send SysEx straight to the firmware. Knob moves on the
 screens come back as ordinary control-port writes, queued and flushed on the host's thread in
