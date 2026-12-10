@@ -133,6 +133,16 @@ pub enum DiskRequest {
     /// like the `.p00` loader) and selected ([`DiskReply::PresetLoaded`]). The OS still has to
     /// import the staged samples (Import Files) for them to play.
     LoadPreset { files: Vec<ProjectFile>, slot: u16 },
+    /// Delete these files from `INTERNAL.PRJ/WAVE` (file names as [`StagedWave::file_name`]);
+    /// names that are not there are skipped ([`DiskReply::WavesRemoved`] lists those removed).
+    RemoveWaves(Vec<String>),
+    /// A `.prj` project folder written into the project, for the OS's Load Project to read
+    /// ([`DiskReply::ProjectStaged`]): `Patch/NNN Name.p00` replace the patch files of their
+    /// numbers, `Wave/NNN Name.wav` (or `.aif`) replace the link or sample of their numbers (as on
+    /// the real unit, a project's samples keep their numbers), and root `*.s00` files replace the
+    /// settings files of the same name. Other files are skipped. Nothing is written unless every
+    /// file is readable and the result fits both the disk and sample RAM (all WAVs in `WAVE`).
+    StageProject(Vec<ProjectFile>),
 }
 
 /// A sample on the disk.
@@ -165,6 +175,23 @@ pub struct StagedWave {
     pub number: u16,
     /// Its file name in `INTERNAL.PRJ/WAVE`.
     pub file_name: String,
+    /// Bytes the OS takes for it in sample RAM (16-bit frames), without its own overhead.
+    pub ram_bytes: u64,
+}
+
+/// What [`DiskRequest::StageProject`] wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedProject {
+    /// File names written into `PATCH`.
+    pub patches: Vec<String>,
+    /// Samples written into `WAVE`, at the numbers the folder gave them.
+    pub waves: Vec<StagedWave>,
+    /// Settings files written into the project folder.
+    pub system_files: Vec<String>,
+    /// Files of the folder that are none of these, as given.
+    pub skipped: Vec<String>,
+    /// Sample RAM the OS will need for all WAVs of `WAVE` after a Load Project, overheads included.
+    pub ram_needed: u64,
 }
 
 /// A project folder built in memory.
@@ -218,6 +245,9 @@ pub enum DiskReply {
         /// Oscillators pointed at a new number.
         remapped: usize,
     },
+    /// The file names removed from `INTERNAL.PRJ/WAVE`.
+    WavesRemoved(Vec<String>),
+    ProjectStaged(StagedProject),
 }
 
 /// Why a disk operation failed. Nothing was changed.
@@ -254,6 +284,19 @@ pub enum DiskError {
     MissingWaves(Vec<u16>),
     /// The helper thread stopped without a result.
     Internal,
+    /// The samples need more sample RAM than the synth has free (bytes).
+    NoSampleMemory { needed: u64, free: u64 },
+    /// A project folder file this cannot read.
+    BadProject(String),
+    /// The synth's screen did not show what a step waited for: the flow stopped there (see
+    /// [`crate::flow`]). The text says which screen or dialog was expected.
+    Screen(String),
+    /// The OS showed an error dialog (its text, as drawn) and the flow stopped there.
+    Os(String),
+    /// The OS imported or loaded fewer samples than were put on the disk for it (their file names).
+    NotImported(Vec<String>),
+    /// The disk screens for this device are not driven yet.
+    Unsupported(&'static str),
 }
 
 /// Bytes as decimal megabytes, for messages.
@@ -293,6 +336,19 @@ impl fmt::Display for DiskError {
             ),
             Self::MissingWaves(n) => write!(f, "the preset plays sample{} {} but its Wave folder lacks {}", if n.len() == 1 { "" } else { "s" }, list_numbers(n), if n.len() == 1 { "it" } else { "them" }),
             Self::Internal => f.write_str("the disk operation stopped unexpectedly"),
+            Self::NoSampleMemory { needed, free } => write!(
+                f,
+                "not enough sample memory on the synth: {:.1} MB needed, {:.1} MB free ({:.1} s of mono audio at 44.1 kHz); \
+                 delete samples on the synth or load fewer",
+                megabytes(*needed),
+                megabytes(*free),
+                seconds_mono(*free)
+            ),
+            Self::BadProject(e) => write!(f, "not a project folder: {e}"),
+            Self::Screen(e) => write!(f, "the synth's screen did not show {e}; the operation was stopped and the synth left at its play screen"),
+            Self::Os(e) => write!(f, "the synth reported an error: {e}"),
+            Self::NotImported(names) => write!(f, "the synth did not import {}", names.join(", ")),
+            Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
         }
     }
 }
@@ -303,6 +359,12 @@ impl From<fat16::Error> for DiskError {
     fn from(e: fat16::Error) -> Self {
         Self::Volume(e.to_string())
     }
+}
+
+/// Bytes of 16-bit mono sample RAM as seconds at 44.1 kHz, as the OS's REMAIN TIME counts.
+#[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+fn seconds_mono(bytes: u64) -> f64 {
+    bytes as f64 / 88_200.0
 }
 
 fn list_numbers(numbers: &[u16]) -> String {
@@ -487,9 +549,134 @@ fn stage_waves(
     for ((file, bytes), number) in files.iter().zip(&converted).zip(targets) {
         let file_name = wave_file_name(number, &sample_name(&file.name));
         vol.write(&format!("{}/{file_name}", wave_dir(project)), bytes)?;
-        staged.push(StagedWave { from: None, number, file_name });
+        let ram_bytes = wavefile::os_sample_bytes(bytes).unwrap_or(bytes.len() as u64);
+        staged.push(StagedWave { from: None, number, file_name, ram_bytes });
     }
     Ok(staged)
+}
+
+/// Delete `names` from `WAVE`, skipping names that are not there.
+fn remove_waves(vol: &mut Volume<'_>, project: &str, names: &[String]) -> Result<Vec<String>, DiskError> {
+    let dir = wave_dir(project);
+    let present: BTreeSet<String> = vol.list(&dir)?.into_iter().filter(|e| !e.is_dir).map(|e| e.name).collect();
+    let mut removed = Vec::new();
+    for name in names {
+        if present.contains(name) && !removed.contains(name) {
+            vol.remove(&format!("{dir}/{name}"))?;
+            removed.push(name.clone());
+        }
+    }
+    Ok(removed)
+}
+
+/// Sample RAM the OS 2.02 has for samples when it holds none: its free count at boot (the Sampling
+/// screen's REMAIN TIME 272.7 s at 88 200 bytes a second).
+pub const SAMPLE_MEMORY_BYTES: u64 = 24_054_360;
+/// Sample RAM the OS takes per sample besides the frames (measured 1 320 bytes; rounded up).
+pub const SAMPLE_OVERHEAD_BYTES: u64 = 4096;
+
+/// A project folder's files by kind: patches, samples with their numbers, settings files, and the
+/// paths of the rest.
+type ProjectParts<'a> = (Vec<PatchFile>, Vec<(u16, AudioFile)>, Vec<&'a ProjectFile>, Vec<String>);
+
+/// Split a project folder's files into patches, samples (with their numbers), settings files and
+/// the rest.
+fn read_project(files: &[ProjectFile]) -> Result<ProjectParts<'_>, DiskError> {
+    let (mut patches, mut waves, mut system, mut skipped) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for f in files {
+        let (dir, name) = match f.path.rsplit_once('/') {
+            Some((dir, name)) => (dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase(), name),
+            None => (String::new(), f.path.as_str()),
+        };
+        let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        match (dir.as_str(), ext.as_str()) {
+            ("patch", "p00") => {
+                patches.push(p00::parse(name, &f.bytes).map_err(|e| DiskError::BadProject(format!("{}: {e}", f.path)))?);
+            }
+            ("wave", "wav" | "aif" | "aiff") => {
+                let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+                let (number, _, _) = parse_wave_name(&format!("{stem}.wav"))
+                    .ok_or_else(|| DiskError::BadProject(format!("{}: the name does not start with a sample number", f.path)))?;
+                waves.push((number, AudioFile { name: name.to_owned(), bytes: f.bytes.clone() }));
+            }
+            ("", "s00") => system.push(f),
+            _ => skipped.push(f.path.clone()),
+        }
+    }
+    if patches.is_empty() && waves.is_empty() && system.is_empty() {
+        return Err(DiskError::BadProject("no Patch/*.p00, Wave/*.wav or *.s00 files".into()));
+    }
+    let mut numbers = BTreeSet::new();
+    if let Some((n, _)) = waves.iter().find(|(n, _)| !numbers.insert(*n)) {
+        return Err(DiskError::BadProject(format!("two samples numbered {n:03}")));
+    }
+    let mut slots = BTreeSet::new();
+    if let Some(p) = patches.iter().find(|p| !slots.insert(p.slot)) {
+        return Err(DiskError::BadProject(format!("two patches numbered {:03}", p.slot + 1)));
+    }
+    waves.sort_by_key(|w| w.0);
+    Ok((patches, waves, system, skipped))
+}
+
+/// Write a project folder into the project (see [`DiskRequest::StageProject`]).
+fn stage_project(vol: &mut Volume<'_>, project: &str, layout: &PatchLayout, files: &[ProjectFile]) -> Result<StagedProject, DiskError> {
+    let (patches, waves, system, skipped) = read_project(files)?;
+    let converted = waves
+        .iter()
+        .map(|(_, f)| wavefile::to_os_wav(&f.bytes).map_err(|error| DiskError::Audio { file: f.name.clone(), error }))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Sample RAM after Load Project: the new samples and every WAV of `WAVE` they do not replace.
+    let numbers: BTreeSet<u16> = waves.iter().map(|w| w.0).collect();
+    let entries = wave_entries(vol, project)?;
+    let mut ram_needed = 0;
+    for e in entries.iter().filter(|e| !e.link && !numbers.contains(&e.number)) {
+        let bytes = vol.read(&format!("{}/{}", wave_dir(project), e.file_name))?;
+        ram_needed += wavefile::os_sample_bytes(&bytes).unwrap_or(u64::from(e.size)) + SAMPLE_OVERHEAD_BYTES;
+    }
+    for bytes in &converted {
+        ram_needed += wavefile::os_sample_bytes(bytes).unwrap_or(bytes.len() as u64) + SAMPLE_OVERHEAD_BYTES;
+    }
+    if ram_needed > SAMPLE_MEMORY_BYTES {
+        return Err(DiskError::NoSampleMemory { needed: ram_needed, free: SAMPLE_MEMORY_BYTES });
+    }
+    // Disk space for everything at once, against everything it replaces.
+    let mut new: Vec<usize> = converted.iter().map(Vec::len).collect();
+    new.extend(patches.iter().map(|p| p00::HEADER.len() + p.body.len()));
+    new.extend(system.iter().map(|f| f.bytes.len()));
+    let mut freed: Vec<u32> = entries.iter().filter(|e| numbers.contains(&e.number)).map(|e| e.size).collect();
+    let slots: BTreeSet<u16> = patches.iter().map(|p| p.slot).collect();
+    freed.extend(
+        vol.list(&patch_dir(project))?
+            .iter()
+            .filter(|e| !e.is_dir && synth_state::parse_patch_filename(&e.name).is_some_and(|(s, _)| slots.contains(&s)))
+            .map(|e| e.size),
+    );
+    let root = vol.list(project)?;
+    let mut replaced_system = Vec::new();
+    for f in &system {
+        if let Some(e) = root.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(&f.path)) {
+            freed.push(e.size);
+            replaced_system.push(e.name.clone());
+        }
+    }
+    check_space(vol, &new, &freed)?;
+    // Write: the checks above make the per-kind checks below pass.
+    let audio: Vec<AudioFile> = waves.iter().map(|(_, f)| f.clone()).collect();
+    let staged_waves = if audio.is_empty() {
+        Vec::new()
+    } else {
+        stage_waves(vol, project, &audio, &WaveNumbers::Keep(waves.iter().map(|w| w.0).collect()), &BTreeSet::new())?
+    };
+    let staged_patches = if patches.is_empty() { Vec::new() } else { stage_patches(vol, project, layout, &patches)? };
+    for name in &replaced_system {
+        vol.remove(&format!("{project}/{name}"))?;
+    }
+    let mut system_files = Vec::new();
+    for f in &system {
+        vol.write(&format!("{project}/{}", f.path), &f.bytes)?;
+        system_files.push(f.path.clone());
+    }
+    Ok(StagedProject { patches: staged_patches, waves: staged_waves, system_files, skipped, ram_needed })
 }
 
 /// Write `.p00` files into `PATCH` under the OS's name pattern, replacing each number's file.
@@ -618,7 +805,7 @@ fn export_project(
 }
 
 /// A preset's patch body (RAM layout) and its samples with the numbers their names give.
-type Preset = ([u8; BODY_LEN], Vec<(u16, AudioFile)>);
+pub(crate) type Preset = ([u8; BODY_LEN], Vec<(u16, AudioFile)>);
 
 /// A preset folder's patch (RAM layout, from its first `Patch/*.p00`) and samples with the numbers
 /// their names give.
@@ -658,16 +845,10 @@ fn read_preset(files: &[ProjectFile]) -> Result<Preset, DiskError> {
     Ok((body, waves))
 }
 
-/// Stage a preset's samples at free numbers and point its patch at them. Returns the patch to put
-/// into the slot, the staged samples, and how many oscillators were changed.
-fn load_preset(
-    vol: &mut Volume<'_>,
-    project: &str,
-    layout: &PatchLayout,
-    files: &[ProjectFile],
-    in_ram: &BTreeSet<u16>,
-) -> Result<([u8; BODY_LEN], Vec<StagedWave>, usize), DiskError> {
-    let (mut body, waves) = read_preset(files)?;
+/// A preset folder's patch (RAM layout) and the samples it plays, with the numbers their names
+/// give, in number order. Fails when the patch plays a user sample the folder lacks.
+pub(crate) fn preset_parts(layout: &PatchLayout, files: &[ProjectFile]) -> Result<Preset, DiskError> {
+    let (body, waves) = read_preset(files)?;
     // Only the samples the patch plays are staged; a folder may carry more.
     let used = layout.used_waves(&body);
     let waves: Vec<(u16, AudioFile)> = waves.into_iter().filter(|(n, _)| used.contains(n)).collect();
@@ -678,6 +859,19 @@ fn load_preset(
     if !lacking.is_empty() {
         return Err(DiskError::MissingWaves(lacking));
     }
+    Ok((body, waves))
+}
+
+/// Stage a preset's samples at free numbers and point its patch at them. Returns the patch to put
+/// into the slot, the staged samples, and how many oscillators were changed.
+fn load_preset(
+    vol: &mut Volume<'_>,
+    project: &str,
+    layout: &PatchLayout,
+    files: &[ProjectFile],
+    in_ram: &BTreeSet<u16>,
+) -> Result<([u8; BODY_LEN], Vec<StagedWave>, usize), DiskError> {
+    let (mut body, waves) = preset_parts(layout, files)?;
     let audio: Vec<AudioFile> = waves.iter().map(|(_, f)| f.clone()).collect();
     let mut staged = stage_waves(vol, project, &audio, &WaveNumbers::NextFree, in_ram)?;
     let mut map = BTreeMap::new();
@@ -1017,7 +1211,14 @@ fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -
         Ok(mut vol) => apply(&mut vol, project, request, view, &mut slot),
         Err(e) => Err(e.into()),
     };
-    let writes = matches!(request, DiskRequest::StageWaves { .. } | DiskRequest::StagePatches(_) | DiskRequest::LoadPreset { .. });
+    let writes = matches!(
+        request,
+        DiskRequest::StageWaves { .. }
+            | DiskRequest::StagePatches(_)
+            | DiskRequest::LoadPreset { .. }
+            | DiskRequest::RemoveWaves(_)
+            | DiskRequest::StageProject(_)
+    );
     if result.is_err() || !writes {
         return Outcome { result, change: None, slot: None };
     }
@@ -1053,6 +1254,8 @@ fn apply(
             *slot_out = Some((*slot, body));
             Ok(DiskReply::PresetLoaded { slot: *slot, waves, remapped })
         }
+        DiskRequest::RemoveWaves(names) => remove_waves(vol, project, names).map(DiskReply::WavesRemoved),
+        DiskRequest::StageProject(files) => stage_project(vol, project, &view.layout, files).map(DiskReply::ProjectStaged),
     }
 }
 

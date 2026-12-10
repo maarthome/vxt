@@ -918,9 +918,15 @@ const SAMPLE_ID_BASE: u32 = 2999;
 const SAMPLE_EDITED_AT: usize = 0x30;
 const SAMPLE_NAME_AT: usize = 0x34;
 const SAMPLE_NAME_LEN: usize = 16;
-/// Words of a sample record that are always zero, and words that hold `SDRAM` pointers.
-const SAMPLE_ZERO_WORDS: [usize; 6] = [0x04, 0x0C, 0x14, 0x1C, 0x28, 0x2C];
+/// Words of a sample record that are always zero, words that hold `SDRAM` pointers, and words that
+/// hold pointers only for a sample encoded for `VariPhrase` (zero otherwise).
+const SAMPLE_ZERO_WORDS: [usize; 3] = [0x04, 0x28, 0x2C];
 const SAMPLE_POINTER_WORDS: [usize; 2] = [0x08, 0x10];
+const SAMPLE_ENCODED_WORDS: [usize; 3] = [0x0C, 0x14, 0x1C];
+/// Words of a sample record that hold the start and the end of its audio in `SDRAM`. For a plain
+/// sample the span is the WAV's `data` chunk plus about 150 bytes (measured on the real OS).
+const SAMPLE_START_AT: usize = 0x18;
+const SAMPLE_END_AT: usize = 0x24;
 /// The SH-4 P1 addresses of `SDRAM`.
 const SDRAM_P1: std::ops::Range<u32> = 0x8C00_0000..0x9000_0000;
 
@@ -933,13 +939,17 @@ pub struct UserSample {
     /// The OS's "edited" mark (the `*` before the number in its sample list): set on an imported
     /// or sampled take until the project is saved, clear on one loaded from the disk.
     pub edited: bool,
+    /// Bytes of audio the OS holds for it (0 when the record's pointers do not say): about the
+    /// size of the WAV file Save Project writes for a plain sample, less its header.
+    pub bytes: u64,
 }
 
 /// The samples the OS holds in sample RAM (`SDRAM`), by wave number: imported, sampled, or loaded
 /// from the project. Preset waves are not included.
 ///
 /// The OS keeps one record per sample on its heap: a 32-bit id (`2999 + number`), zero words and
-/// `SDRAM` pointers at fixed places, the edited flag at `+0x30` and the name at `+0x34`. No table of
+/// `SDRAM` pointers at fixed places (three more pointers for an encoded sample, zero for a plain
+/// one), the edited flag at `+0x30` and the name at `+0x34`. No table of
 /// the records was found, so this scans `SDRAM` for that shape. On the real OS it found exactly
 /// the imported and the loaded samples and nothing else; the shape (an id in a narrow range, six
 /// zero words, two pointers, a 0/1 flag and a printable name) does not occur in audio data by
@@ -957,7 +967,10 @@ pub fn user_samples(sdram: &[u8]) -> Vec<UserSample> {
             1 => true,
             _ => continue,
         };
-        if SAMPLE_ZERO_WORDS.iter().any(|&o| word(o) != 0) || SAMPLE_POINTER_WORDS.iter().any(|&o| !SDRAM_P1.contains(&word(o))) {
+        if SAMPLE_ZERO_WORDS.iter().any(|&o| word(o) != 0)
+            || SAMPLE_POINTER_WORDS.iter().any(|&o| !SDRAM_P1.contains(&word(o)))
+            || SAMPLE_ENCODED_WORDS.iter().any(|&o| word(o) != 0 && !SDRAM_P1.contains(&word(o)))
+        {
             continue;
         }
         let raw = &sdram[at + SAMPLE_NAME_AT..at + SAMPLE_NAME_AT + SAMPLE_NAME_LEN];
@@ -966,9 +979,25 @@ pub fn user_samples(sdram: &[u8]) -> Vec<UserSample> {
             continue;
         }
         let name = String::from_utf8_lossy(&raw[..len]).trim_end().to_owned();
-        found.entry(number as u16).or_insert(UserSample { number: number as u16, name, edited });
+        let (start, end) = (word(SAMPLE_START_AT), word(SAMPLE_END_AT));
+        let bytes = if SDRAM_P1.contains(&start) && SDRAM_P1.contains(&end) { u64::from(end.saturating_sub(start)) } else { 0 };
+        found.entry(number as u16).or_insert(UserSample { number: number as u16, name, edited, bytes });
     }
     found.into_values().collect()
+}
+
+/// Where the OS 2.02 keeps its count of free sample RAM in bytes (its Sampling screen shows it as
+/// REMAIN TIME, at 88 200 bytes a second). Found by diffing memory around an import: it drops by
+/// the sample's frames plus about 1.3 KB of the OS's own per sample.
+const SAMPLE_FREE_VA: u32 = 0x89CE_87F4;
+
+/// Free sample RAM in bytes, as the OS counts it. `None` when the word does not hold a plausible
+/// count (another OS, or the OS still starting).
+#[must_use]
+pub fn sample_memory_free(xt_ram: &[u8]) -> Option<u64> {
+    let at = (SAMPLE_FREE_VA - XT_RAM_BASE) as usize;
+    let word = u32::from_le_bytes(xt_ram.get(at..at + 4)?.try_into().ok()?);
+    (u64::from(word) <= crate::disk::SAMPLE_MEMORY_BYTES).then_some(u64::from(word))
 }
 
 /// Copy the `.p00` body `body` into user patch `slot` of `xt_ram`. Returns `false` and writes nothing
@@ -1461,6 +1490,8 @@ mod tests {
             for o in SAMPLE_POINTER_WORDS {
                 sdram[at + o..at + o + 4].copy_from_slice(&0x8E90_F000u32.to_le_bytes());
             }
+            sdram[at + SAMPLE_START_AT..at + SAMPLE_START_AT + 4].copy_from_slice(&0x8E90_F600u32.to_le_bytes());
+            sdram[at + SAMPLE_END_AT..at + SAMPLE_END_AT + 4].copy_from_slice(&0x8E91_0000u32.to_le_bytes());
             sdram[at + 0x30..at + 0x34].copy_from_slice(&edited.to_le_bytes());
             sdram[at + 0x34..at + 0x34 + name.len()].copy_from_slice(name);
         };
@@ -1470,15 +1501,23 @@ mod tests {
         record(0x400, 5000, 0, b"OutOfRange\0");
         record(0x500, 3226, 2, b"BadFlag\0");
         record(0x600, 3224, 0, b"Later Copy\0");
+        // An encoded sample has three more pointers; anything else there is not a record.
+        record(0x800, 3000, 0, b"Garage2_B\0");
+        record(0x900, 3001, 0, b"NotPointer\0");
         sdram[0x700..0x704].copy_from_slice(&3227u32.to_le_bytes());
         sdram[0x730..0x734].copy_from_slice(&0u32.to_le_bytes());
         sdram[0x734..0x738].copy_from_slice(b"NoP\0");
+        for o in SAMPLE_ENCODED_WORDS {
+            sdram[0x800 + o..0x804 + o].copy_from_slice(&0x8E4E_B058u32.to_le_bytes());
+            sdram[0x900 + o..0x904 + o].copy_from_slice(&0x0000_1234u32.to_le_bytes());
+        }
         let found = user_samples(&sdram);
         assert_eq!(
             found,
             [
-                UserSample { number: 9, name: "Grand C4".into(), edited: false },
-                UserSample { number: 225, name: "SawA".into(), edited: true },
+                UserSample { number: 1, name: "Garage2_B".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 9, name: "Grand C4".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 225, name: "SawA".into(), edited: true, bytes: 0xA00 },
             ]
         );
         assert!(user_samples(&[0; 10]).is_empty());

@@ -13,6 +13,7 @@ pub use machine::panel::Switch;
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
 use crate::disk::{DiskRequest, DiskResult, DiskTarget};
+use crate::flow::{FlowRequest, FlowResult};
 use crate::p00::{PatchFile, PatchLoadResult};
 use crate::port::AudioPort;
 use crate::shared::Shared;
@@ -278,6 +279,9 @@ pub enum PanelInput {
     /// A disk operation on a project folder (see [`crate::disk`]). It runs once the OS leaves the
     /// disk alone, and its outcome is read back with [`EngineHandle::take_disk_result`].
     Disk { target: DiskTarget, request: DiskRequest },
+    /// A flow through the OS's Disk screens on a project folder (see [`crate::flow`]). Its outcome
+    /// is read back with [`EngineHandle::take_flow_result`].
+    Flow { target: DiskTarget, request: FlowRequest },
 }
 
 /// Entry point: `Engine::start(config)` returns a running engine.
@@ -514,6 +518,31 @@ impl EngineHandle {
     #[must_use]
     pub fn take_disk_result(&self) -> Option<DiskResult> {
         self.shared.disk_results.lock().ok()?.pop_front()
+    }
+
+    /// Queue a flow through the OS's Disk screens on the internal project. Each request gives one
+    /// result, in order, through [`EngineHandle::take_flow_result`]. While it runs, panel input
+    /// sent to the engine is dropped (see [`crate::flow`]). Returns `false` if the worker has stopped.
+    pub fn run_flow(&self, request: FlowRequest) -> bool {
+        self.run_flow_on(DiskTarget::internal(), request)
+    }
+
+    /// Queue a flow on the project folder at `target` (see [`EngineHandle::run_flow`]).
+    pub fn run_flow_on(&self, target: DiskTarget, request: FlowRequest) -> bool {
+        self.shared.flow_busy.store(true, Ordering::Relaxed);
+        self.panel.send(PanelInput::Flow { target, request }).is_ok()
+    }
+
+    /// Whether a flow is queued or running: the synth's screen and panel are the flow's then.
+    #[must_use]
+    pub fn flow_busy(&self) -> bool {
+        self.shared.flow_busy.load(Ordering::Relaxed)
+    }
+
+    /// The outcome of the oldest finished flow, or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_flow_result(&self) -> Option<FlowResult> {
+        self.shared.flow_results.lock().ok()?.pop_front()
     }
 
     /// File messages not yet sent: those still in the channel from `send_sysex_file`, plus those waiting

@@ -1,0 +1,1046 @@
+//! Flows that drive the V-Synth OS's own Disk screens: import samples, load and save the project.
+//!
+//! The disk operations of [`crate::disk`] put files on the disk; the OS only takes them in through
+//! its own screens (DISK → Import Files, Load Project, Save Project). A flow presses the panel
+//! buttons and touches the screen as a user would, and after each input waits until the OS draws
+//! what the next step needs, read from its text draw calls ([`ScreenText`]): a screen title, a
+//! dialog, a list row. Each wait has a timeout in emulated time; a wait that runs out, or an error
+//! dialog of the OS, stops the flow with an error, and the flow then backs out to the play screen
+//! (CANCEL/ACCEPT on a dialog, EXIT) and removes the files it staged, so the disk is as before.
+//!
+//! [`FlowRunner`] runs one flow at a time on the engine's worker, between chunks. While a flow
+//! runs, the user's panel input (touches, switches, the dial, the knobs) is dropped, so a tap on
+//! the synth cannot send the flow to another screen; switch releases are applied when the flow
+//! ends, so no switch stays held. MIDI and sliders pass. A flow always ends on the PATCH PLAY
+//! screen (the screen a user was on is not known while the screen reader is off).
+//!
+//! Timings below are the OS 2.02's on the emulator, in emulated time.
+
+use std::collections::{BTreeSet, VecDeque};
+
+use machine::Machine;
+use machine::panel::Switch;
+
+use crate::disk::{
+    self, AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, Export, PatchSource,
+    ProjectFile, SAMPLE_OVERHEAD_BYTES, StagedProject, StagedWave, WaveNumbers,
+};
+use crate::engine::PanelInput;
+use crate::p00::BODY_LEN;
+use crate::patch_waves::PatchLayout;
+use crate::screen::{ScreenText, row_number};
+use crate::synth_state::{self, UserSample};
+
+const CYCLES_PER_MS: u64 = machine::dsp::CPU_HZ / 1000;
+
+/// How long a touch is held, and how long the OS gets after a touch, tap or dial before the next
+/// input (the spike's timings).
+const HOLD_MS: u64 = 100;
+const SETTLE_MS: u64 = 150;
+/// A screen change: the OS redraws within a few hundred ms; opening a file browser reads the
+/// folder first ("Please Wait a Minute.", 1.5 s for the 224 files of a stock `WAVE`).
+const SCREEN_MS: u64 = 3_000;
+const BROWSER_MS: u64 = 15_000;
+/// Import Files took under 3 s for 3 small files; Load Project 7–8 s for the stock project; Save
+/// Project about 1.4 s plus the samples it writes. Generous, since an import of many megabytes
+/// takes longer.
+const IMPORT_MS: u64 = 120_000;
+const PROJECT_MS: u64 = 300_000;
+
+/// The OS's device for a backing: which of its Disk screens' sources (`Int`, `Card`) holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    /// The internal disk (`Int:\` in the OS's browsers).
+    Int,
+}
+
+impl Device {
+    /// The device that holds `backing`.
+    #[must_use]
+    pub const fn of(backing: Backing) -> Self {
+        match backing {
+            Backing::InternalNand => Self::Int,
+        }
+    }
+
+    /// How the OS's browsers start a path on this device.
+    #[must_use]
+    pub const fn path_prefix(self) -> &'static str {
+        match self {
+            Self::Int => "Int:\\",
+        }
+    }
+}
+
+/// A flow, run on a project folder ([`DiskTarget`]) by [`FlowRunner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowRequest {
+    /// Put audio files on the disk (into `WAVE`, at the next free numbers), import each with DISK →
+    /// Import Files (Mark, OK, EXECUTE), and report the numbers the OS gave them
+    /// ([`FlowReply::Imported`]). The staged copies are removed again afterwards: the OS keeps its
+    /// own copy in sample RAM (marked unsaved) and writes it on its next Save Project; a staged copy
+    /// left behind would come back as a second sample on the next Load Project. Refused before the
+    /// OS sees anything when the samples do not fit sample RAM or the disk.
+    ImportSamples(Vec<AudioFile>),
+    /// A preset folder (as [`DiskRequest::ExportPatch`] writes) into user slot `slot` (0-based):
+    /// its samples are imported as by [`FlowRequest::ImportSamples`], the patch's oscillators are
+    /// pointed at the numbers the OS gave them, and the patch is written into the slot (RAM only,
+    /// like the `.p00` loader) and selected ([`FlowReply::PresetLoaded`]).
+    LoadPreset { files: Vec<ProjectFile>, slot: u16 },
+    /// A `.prj` project folder: staged into the project as [`DiskRequest::StageProject`] does (its
+    /// samples keep their numbers), then DISK → Load Project of the project
+    /// ([`FlowReply::ProjectLoaded`]). Every RAM-only patch edit is lost, as on the unit. Samples
+    /// in sample RAM that were never saved would be lost too: the flow refuses with
+    /// [`DiskError::UnsavedWaves`] unless `discard_unsaved`.
+    LoadProject { files: Vec<ProjectFile>, discard_unsaved: bool },
+    /// DISK → Save Project onto the project, overwriting it ([`FlowReply::Saved`]).
+    SaveProject,
+    /// [`DiskRequest::ExportPatch`]; with `save_first`, a refusal for unsaved samples runs Save
+    /// Project and exports again ([`FlowReply::Exported`]).
+    ExportPatch { source: PatchSource, name: Option<String>, save_first: bool },
+    /// [`DiskRequest::ExportProject`], with `save_first` as for `ExportPatch`.
+    ExportProject { save_first: bool },
+}
+
+/// A sample [`FlowRequest::ImportSamples`] imported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedWave {
+    /// The audio file's name, as given.
+    pub file: String,
+    /// The number it was staged at on the disk.
+    pub staged: u16,
+    /// The number the OS gave it: the one patches must use.
+    pub number: u16,
+    /// The name the OS shows for it.
+    pub name: String,
+    /// The number a preset folder gave it ([`FlowRequest::LoadPreset`] only).
+    pub from: Option<u16>,
+}
+
+/// What [`FlowRequest::LoadProject`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectLoad {
+    pub staged: StagedProject,
+    /// The staged samples the OS now holds, by number.
+    pub loaded_waves: Vec<u16>,
+    /// The staged samples it does not hold.
+    pub missing_waves: Vec<u16>,
+}
+
+/// The outcome of a [`FlowRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowReply {
+    Imported(Vec<ImportedWave>),
+    PresetLoaded { slot: u16, waves: Vec<ImportedWave>, remapped: usize },
+    ProjectLoaded(ProjectLoad),
+    Saved,
+    Exported { export: Export, saved_first: bool },
+}
+
+pub type FlowResult = Result<FlowReply, DiskError>;
+
+/// A finished flow, for the worker to publish.
+#[derive(Debug)]
+pub struct FlowFinished {
+    pub result: FlowResult,
+    /// A slot the flow wrote, to be selected so the OS plays it.
+    pub select: Option<u16>,
+    /// User panel inputs dropped while the flow ran.
+    pub ignored_input: u32,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------------------------
+
+/// Everything a flow carries between its steps.
+struct Ctx {
+    target: DiskTarget,
+    device: Device,
+    /// [`ScreenText::seq`] just before the last panel input: "drawn since" counts from here.
+    mark: u64,
+    /// The result of the last [`Step::Disk`] that keeps its error.
+    disk: Option<DiskResult>,
+    /// Samples in sample RAM before the import.
+    before: Vec<UserSample>,
+    /// Audio file names, staged waves (in list order) and the import's outcome.
+    files: Vec<String>,
+    staged: Vec<StagedWave>,
+    imported: Vec<ImportedWave>,
+    /// The wave folder as sorted by number, for the browser's positions.
+    listing: Vec<u16>,
+    /// Staged files to remove if the flow fails.
+    cleanup: Vec<String>,
+    reply: Option<FlowReply>,
+    select: Option<u16>,
+    saved_first: bool,
+    staged_project: Option<StagedProject>,
+    /// [`FlowRequest::LoadPreset`]: the patch and the numbers its folder gave the samples.
+    preset: Option<([u8; BODY_LEN], Vec<u16>)>,
+}
+
+type Then = Box<dyn FnOnce(&mut Ctx, &mut Machine, &ScreenText) -> Result<Vec<Step>, DiskError>>;
+type Check = Box<dyn Fn(&Ctx, &Machine, &ScreenText) -> bool>;
+
+/// What a wait waits for.
+enum Until {
+    /// The screen's title contains this.
+    Title(&'static str),
+    /// A dialog (or the MODE menu) whose title contains this is up.
+    Dialog(&'static str),
+    /// A text containing this was drawn since the last input.
+    Drawn(&'static str),
+    /// A check of the machine, made at most every given ms (it may be costly).
+    Every(u64, Check),
+}
+
+enum Step {
+    Tap(Switch),
+    Touch(u16, u16),
+    /// Touch the middle of the newest text on screen containing this (a button's label).
+    TouchText(&'static str),
+    /// Let the OS run this many ms.
+    Sleep(u64),
+    Wait { until: Until, ms: u64, what: String, soft: bool },
+    Disk { request: DiskRequest, keep_error: bool },
+    Then(Then),
+    /// Open the MODE menu from wherever the OS is (tries so far).
+    ModeMenu(u8),
+    /// Back to PATCH PLAY, through dialogs and menus (tries so far). Never fails.
+    Home(u8),
+    /// Move the browser's cursor to item `index` (1-based), which should be wave `number`.
+    SelectRow { index: usize, number: u16 },
+    /// Mark the browser's row under the cursor, which is wave `number` (the OS then moves the
+    /// cursor to the next row).
+    Mark(u16),
+    /// Open the folder `WAVE` of the project in the Import Files browser (tries so far).
+    WaveFolder(u8),
+    /// Select the project's row in a Load/Save Project browser (tries so far).
+    PickProject(u8),
+}
+
+impl Step {
+    /// A short description, for traces.
+    fn label(&self, screen: &ScreenText) -> String {
+        match self {
+            Self::Tap(s) => format!("tap {s:?}"),
+            Self::Touch(x, y) => format!("touch {x},{y}"),
+            Self::TouchText(t) => format!("touch {t:?}"),
+            Self::Sleep(ms) => format!("sleep {ms} ms"),
+            Self::Wait { what, until, .. } => match until {
+                Until::Title(t) => format!("wait title {t:?}"),
+                Until::Dialog(t) => format!("wait dialog {t:?}"),
+                Until::Drawn(t) => format!("wait drawn {t:?}"),
+                Until::Every(..) => format!("wait {what:?}"),
+            },
+            Self::Disk { request, .. } => format!("disk {}", request_name(request)),
+            Self::Then(_) => "then".into(),
+            Self::ModeMenu(n) => format!("mode menu ({n})"),
+            Self::Home(n) => format!("home ({n}) [title {:?}, dialog {:?}]", screen.title(), screen.dialog_title()),
+            Self::SelectRow { index, number } => format!("select row {index} = {number:03} [counter {:?}]", screen.counter()),
+            Self::Mark(n) => format!("mark {n:03}"),
+            Self::WaveFolder(n) => format!("wave folder ({n}) [path {:?}]", screen.path()),
+            Self::PickProject(n) => format!("pick project ({n})"),
+        }
+    }
+}
+
+fn request_name(r: &DiskRequest) -> &'static str {
+    match r {
+        DiskRequest::Info => "Info",
+        DiskRequest::StageWaves { .. } => "StageWaves",
+        DiskRequest::StagePatches(_) => "StagePatches",
+        DiskRequest::ExportPatch { .. } => "ExportPatch",
+        DiskRequest::ExportProject => "ExportProject",
+        DiskRequest::LoadPreset { .. } => "LoadPreset",
+        DiskRequest::RemoveWaves(_) => "RemoveWaves",
+        DiskRequest::StageProject(_) => "StageProject",
+    }
+}
+
+fn wait(until: Until, ms: u64, what: impl Into<String>) -> Step {
+    Step::Wait { until, ms, what: what.into(), soft: false }
+}
+
+fn then(f: impl FnOnce(&mut Ctx, &mut Machine, &ScreenText) -> Result<Vec<Step>, DiskError> + 'static) -> Step {
+    Step::Then(Box::new(f))
+}
+
+/// A step's progress.
+enum Poll {
+    Pending,
+    /// Done; these steps run next.
+    Done(Vec<Step>),
+    Fail(DiskError),
+}
+
+/// The state of the step being run.
+#[derive(Default)]
+enum Active {
+    #[default]
+    Start,
+    /// Waiting until a cycle; `release` is a touch to lift then.
+    Until { cycle: u64, release: Option<(u16, u16)> },
+    Waiting { deadline: u64, next_check: u64 },
+    Disk,
+    /// [`Step::SelectRow`]: dial turns tried, and the cycle the counter must be right by.
+    Seeking { tries: u8, deadline: u64 },
+}
+
+fn after(m: &Machine, ms: u64) -> u64 {
+    m.cycles + ms * CYCLES_PER_MS
+}
+
+/// The project folder's name as the OS's browsers show it (`[Internal        .prj ]`).
+fn project_stem(target: &DiskTarget) -> String {
+    let name = target.project.rsplit('/').next().unwrap_or(&target.project);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_ascii_lowercase()
+}
+
+/// A dialog's text in one line.
+fn dialog_text(screen: &ScreenText) -> String {
+    let lines = screen.dialog_lines();
+    if lines.is_empty() { screen.dialog_title().unwrap_or("").to_owned() } else { lines.join(" ") }
+}
+
+/// Run one poll of `step`.
+#[allow(clippy::too_many_lines, reason = "one arm per step kind")]
+fn poll_step(
+    step: &mut Step,
+    active: &mut Active,
+    ctx: &mut Ctx,
+    m: &mut Machine,
+    screen: &ScreenText,
+    disk: &mut DiskWorker,
+) -> Poll {
+    let now = m.cycles;
+    match step {
+        Step::Tap(_) | Step::Touch(..) | Step::TouchText(_) | Step::Sleep(_) => {
+            if let Active::Until { cycle, release } = active {
+                if now < *cycle {
+                    return Poll::Pending;
+                }
+                if let Some((x, y)) = release.take() {
+                    m.set_touch(f64::from(x), f64::from(y), false);
+                    *active = Active::Until { cycle: after(m, SETTLE_MS), release: None };
+                    return Poll::Pending;
+                }
+                return Poll::Done(Vec::new());
+            }
+            if let Step::Sleep(wait_ms) = step {
+                *active = Active::Until { cycle: after(m, *wait_ms), release: None };
+                return Poll::Pending;
+            }
+            ctx.mark = screen.seq();
+            let (x, y) = match step {
+                Step::Tap(s) => {
+                    m.tap_switch(*s);
+                    *active = Active::Until { cycle: after(m, SETTLE_MS), release: None };
+                    return Poll::Pending;
+                }
+                Step::Touch(x, y) => (*x, *y),
+                Step::TouchText(label) => match screen.find(label) {
+                    Some(t) => t.center(),
+                    None => return Poll::Fail(DiskError::Screen(format!("the {label} button"))),
+                },
+                _ => return Poll::Fail(DiskError::Internal),
+            };
+            m.set_touch(f64::from(x), f64::from(y), true);
+            *active = Active::Until { cycle: after(m, HOLD_MS), release: Some((x, y)) };
+            Poll::Pending
+        }
+        Step::Wait { until, ms: wait_ms, what, soft } => {
+            if !matches!(active, Active::Waiting { .. }) {
+                *active = Active::Waiting { deadline: after(m, *wait_ms), next_check: now };
+            }
+            let Active::Waiting { deadline, next_check } = active else { return Poll::Fail(DiskError::Internal) };
+            let deadline = *deadline;
+            if screen.dialog_title() == Some("ERROR") && !matches!(until, Until::Dialog("ERROR")) {
+                return Poll::Fail(DiskError::Os(dialog_text(screen)));
+            }
+            let met = match until {
+                Until::Title(t) => screen.title().is_some_and(|title| title.contains(*t)) && screen.dialog_title().is_none(),
+                Until::Dialog(t) => screen.dialog_title().is_some_and(|title| title.contains(*t)),
+                Until::Drawn(t) => screen.drawn_since(ctx.mark, t),
+                Until::Every(every, check) => {
+                    if now >= *next_check {
+                        *next_check = now + *every * CYCLES_PER_MS;
+                        check(ctx, m, screen)
+                    } else {
+                        false
+                    }
+                }
+            };
+            if met {
+                Poll::Done(Vec::new())
+            } else if now >= deadline {
+                if *soft { Poll::Done(Vec::new()) } else { Poll::Fail(DiskError::Screen(what.clone())) }
+            } else {
+                Poll::Pending
+            }
+        }
+        Step::Disk { request, keep_error } => {
+            if matches!(active, Active::Start) {
+                disk.submit(ctx.target.clone(), request.clone());
+                *active = Active::Disk;
+            }
+            let Some(done) = disk.poll(m) else { return Poll::Pending };
+            match done.result {
+                Err(e) if !*keep_error => Poll::Fail(e),
+                result => {
+                    ctx.disk = Some(result);
+                    Poll::Done(Vec::new())
+                }
+            }
+        }
+        Step::Then(_) => {
+            let Step::Then(f) = std::mem::replace(step, Step::Home(0)) else { return Poll::Fail(DiskError::Internal) };
+            match f(ctx, m, screen) {
+                Ok(next) => Poll::Done(next),
+                Err(e) => Poll::Fail(e),
+            }
+        }
+        Step::ModeMenu(tries) => {
+            if screen.dialog_title().is_some_and(|t| t.contains("MODE MENU")) {
+                return Poll::Done(Vec::new());
+            }
+            let menu = || wait(Until::Dialog("MODE MENU"), 1_500, "the MODE menu");
+            match *tries {
+                0 => Poll::Done(vec![Step::Tap(Switch::Mode), Step::Wait { until: Until::Dialog("MODE MENU"), ms: 1_500, what: String::new(), soft: true }, Step::ModeMenu(1)]),
+                // The MODE menu did not open: a dialog or another screen holds the panel.
+                _ => Poll::Done(vec![Step::Home(0), Step::Tap(Switch::Mode), menu()]),
+            }
+        }
+        Step::Home(tries) => {
+            let dialog = screen.dialog_title();
+            if dialog.is_none() && screen.title().is_some_and(|t| t.contains("PATCH PLAY")) {
+                return Poll::Done(Vec::new());
+            }
+            if *tries >= 8 {
+                // Give up quietly: the flow's own result stands.
+                return Poll::Done(Vec::new());
+            }
+            let action = match dialog {
+                Some(t) if t.contains("MODE MENU") => Step::Touch(75, 50),
+                Some("ERROR") => button(screen, "ACCEPT", (160, 204)),
+                Some(_) if screen.shows("CANCEL") => button(screen, "CANCEL", (50, 204)),
+                Some(_) => button(screen, "ACCEPT", (160, 204)),
+                None => Step::Tap(Switch::Exit),
+            };
+            Poll::Done(vec![action, Step::Sleep(700), Step::Home(*tries + 1)])
+        }
+        Step::SelectRow { index, number } => {
+            let (tries, deadline) = match active {
+                Active::Seeking { tries, deadline } => (*tries, *deadline),
+                _ => (0, 0),
+            };
+            let Some((cursor, _)) = screen.counter() else {
+                return if now >= deadline && tries > 0 {
+                    Poll::Fail(DiskError::Screen("the Import Files list".into()))
+                } else {
+                    if tries == 0 {
+                        *active = Active::Seeking { tries: 1, deadline: after(m, SCREEN_MS) };
+                    }
+                    Poll::Pending
+                };
+            };
+            let row = screen.cursor_row().and_then(|r| row_number(&r.text)).map(|(n, _)| n);
+            if cursor == *index && row == Some(*number) {
+                return Poll::Done(Vec::new());
+            }
+            if tries > 0 && now < deadline && cursor != *index {
+                return Poll::Pending;
+            }
+            if tries >= 24 {
+                return Poll::Fail(DiskError::Screen(format!("file {number:03} in the Import Files list")));
+            }
+            // Dial toward the index; once there, toward the number if the row is another file.
+            let delta: i64 = if cursor == *index {
+                match row {
+                    Some(r) if r < *number => 1,
+                    Some(_) => -1,
+                    None => 1,
+                }
+            } else {
+                *index as i64 - cursor as i64
+            };
+            let step = delta.clamp(-120, 120) as i8;
+            m.turn_dial(step);
+            if cursor == *index {
+                // Off by one or more: search from here and stop expecting the index.
+                *index = (cursor as i64 + i64::from(step)).max(1) as usize;
+            }
+            // The OS moves the cursor about one row per 11 ms; allow 30 ms a row.
+            *active = Active::Seeking { tries: tries + 1, deadline: after(m, 1_000 + 30 * u64::from(step.unsigned_abs())) };
+            Poll::Pending
+        }
+        Step::Mark(number) => {
+            let number = *number;
+            if row_marked(screen, number) {
+                return Poll::Done(Vec::new());
+            }
+            Poll::Done(vec![
+                Step::Touch(140, 224),
+                wait(Until::Every(10, Box::new(move |_, _, s| row_marked(s, number))), SCREEN_MS, format!("file {number:03} marked in the Import Files list")),
+            ])
+        }
+        Step::WaveFolder(tries) => {
+            let Some(path) = screen.path() else {
+                return Poll::Fail(DiskError::Screen("the Import Files path".into()));
+            };
+            let lower = path.to_ascii_lowercase();
+            let project_name = project_stem(&ctx.target);
+            if !path.starts_with(ctx.device.path_prefix()) {
+                return Poll::Fail(DiskError::Screen(format!("the {} device in Import Files", ctx.device.path_prefix())));
+            }
+            if lower.ends_with(&format!("{project_name}.prj\\wave\\")) {
+                return Poll::Done(Vec::new());
+            }
+            if *tries >= 4 {
+                return Poll::Fail(DiskError::Screen("the project's Wave folder in Import Files".into()));
+            }
+            let row = screen.items().iter().rev().find(|t| (40..190).contains(&t.y) && t.text.to_ascii_lowercase().contains("[wave"));
+            let next = match row {
+                Some(row) if lower.ends_with(&format!("{project_name}.prj\\")) => {
+                    // The project's folder: select [Wave] and Open it.
+                    let (x, y) = row.center();
+                    vec![Step::Touch(x, y), Step::Touch(180, 224), wait(Until::Drawn("Wave\\"), BROWSER_MS, "the Wave folder in Import Files")]
+                }
+                // Elsewhere: Close goes up a folder.
+                _ => vec![Step::Touch(220, 224), wait(Until::Drawn(":\\"), BROWSER_MS, "the folder above in Import Files")],
+            };
+            Poll::Done(next.into_iter().chain([Step::Sleep(200), Step::WaveFolder(*tries + 1)]).collect())
+        }
+        Step::PickProject(tries) => {
+            let Some(path) = screen.path() else {
+                return Poll::Fail(DiskError::Screen("the project browser's path".into()));
+            };
+            if !path.starts_with(ctx.device.path_prefix()) {
+                return Poll::Fail(DiskError::Screen(format!("the {} device in the project browser", ctx.device.path_prefix())));
+            }
+            let project_name = project_stem(&ctx.target);
+            let row = screen.items().iter().rev().find(|t| {
+                let lower = t.text.to_ascii_lowercase();
+                (40..190).contains(&t.y) && lower.contains(&format!("[{project_name}")) && lower.contains(".prj")
+            });
+            match row {
+                Some(row) if row.highlighted => Poll::Done(Vec::new()),
+                Some(row) if *tries < 3 => {
+                    let (x, y) = row.center();
+                    Poll::Done(vec![Step::Touch(x, y), Step::Sleep(300), Step::PickProject(*tries + 1)])
+                }
+                _ => Poll::Fail(DiskError::Screen(format!("the project {} in the project browser", ctx.target.project))),
+            }
+        }
+    }
+}
+
+/// Whether the browser shows the row of wave `number` marked.
+fn row_marked(screen: &ScreenText, number: u16) -> bool {
+    screen
+        .items()
+        .iter()
+        .filter(|t| (40..190).contains(&t.y))
+        .filter_map(|t| row_number(&t.text))
+        .any(|(n, marked)| n == number && marked)
+}
+
+/// Touch the button labelled `label`, or `fallback` when the label is not on screen.
+fn button(screen: &ScreenText, label: &str, fallback: (u16, u16)) -> Step {
+    let (x, y) = screen.find(label).map_or(fallback, crate::screen::TextItem::center);
+    Step::Touch(x, y)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------------------------
+
+/// MODE → DISK → the menu button at `at`, then wait for the screen titled `title`.
+fn disk_screen(at: (u16, u16), title: &'static str) -> Vec<Step> {
+    vec![
+        Step::ModeMenu(0),
+        Step::Touch(75, 115),
+        wait(Until::Title("DISK UTILITY MENU"), SCREEN_MS, "the DISK menu"),
+        Step::Touch(at.0, at.1),
+        wait(Until::Title(title), BROWSER_MS, format!("the {title} screen")),
+    ]
+}
+
+/// Leave a DISK browser (Cancel) and go back to PATCH PLAY.
+fn leave_disk() -> Vec<Step> {
+    vec![
+        Step::Touch(260, 224),
+        Step::Wait { until: Until::Title("DISK UTILITY MENU"), ms: SCREEN_MS, what: String::new(), soft: true },
+        Step::Home(0),
+    ]
+}
+
+/// The sample name the OS gives a staged file (`225 Kick.wav` → `Kick`).
+fn staged_name(file_name: &str) -> &str {
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
+    stem.get(4..).unwrap_or(stem)
+}
+
+fn vsynth_running(m: &Machine) -> Result<(), DiskError> {
+    if synth_state::is_vsynth_os_active(m) { Ok(()) } else { Err(DiskError::NotVSynth) }
+}
+
+/// Stage `files`, check sample RAM, and import them with DISK → Import Files. Leaves the outcome
+/// in `ctx.imported` (in file order) and the staged copies removed.
+fn import(files: Vec<AudioFile>) -> Vec<Step> {
+    vec![
+        then(move |ctx, m, _| {
+            vsynth_running(m)?;
+            ctx.before = synth_state::user_samples(&m.board.sdram);
+            ctx.files = files.iter().map(|f| f.name.clone()).collect();
+            Ok(vec![Step::Disk { request: DiskRequest::StageWaves { files, numbers: WaveNumbers::NextFree }, keep_error: false }])
+        }),
+        then(|ctx, m, _| {
+            let Some(Ok(DiskReply::WavesStaged(staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+            ctx.cleanup = staged.iter().map(|s| s.file_name.clone()).collect();
+            ctx.staged = staged;
+            let needed: u64 = ctx.staged.iter().map(|s| s.ram_bytes + SAMPLE_OVERHEAD_BYTES).sum();
+            if let Some(free) = synth_state::sample_memory_free(&m.board.xt_ram)
+                && needed > free
+            {
+                return Err(DiskError::NoSampleMemory { needed, free });
+            }
+            Ok(vec![Step::Disk { request: DiskRequest::Info, keep_error: false }])
+        }),
+        then(|ctx, _, _| {
+            let Some(Ok(DiskReply::Info(info))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+            // The browser lists the folder by name, which for `NNN Name` files is by number.
+            let mut listing: Vec<u16> = info.links.iter().copied().chain(info.user_waves.iter().map(|w| w.number)).collect();
+            listing.sort_unstable();
+            ctx.listing = listing;
+            let mut order: Vec<&StagedWave> = ctx.staged.iter().collect();
+            order.sort_by_key(|s| s.number);
+            let mut steps = disk_screen((75, 160), "DISK Import Files");
+            steps.push(Step::Touch(18, 68));
+            steps.push(Step::Sleep(300));
+            steps.push(Step::WaveFolder(0));
+            for s in order {
+                let index = ctx.listing.iter().position(|&n| n == s.number).map_or(ctx.listing.len(), |i| i + 1);
+                steps.push(Step::SelectRow { index, number: s.number });
+                steps.push(Step::Mark(s.number));
+            }
+            steps.extend([
+                Step::Touch(300, 224),
+                wait(Until::Dialog("WARNING"), SCREEN_MS, "the IMPORT FILE confirmation"),
+                Step::TouchText("EXECUTE"),
+                wait(
+                    Until::Every(
+                        500,
+                        Box::new(|ctx, m, s| {
+                            s.drawn_since(ctx.mark, "DISK Import Files")
+                                && s.dialog_title().is_none()
+                                && new_samples(&ctx.before, &synth_state::user_samples(&m.board.sdram)).len() >= ctx.staged.len()
+                        }),
+                    ),
+                    IMPORT_MS,
+                    "the imported samples in sample RAM",
+                ),
+            ]);
+            steps.extend(leave_disk());
+            steps.push(then(|ctx, m, _| {
+                ctx.imported = match_imports(ctx, &synth_state::user_samples(&m.board.sdram))?;
+                let names = std::mem::take(&mut ctx.cleanup);
+                Ok(vec![Step::Disk { request: DiskRequest::RemoveWaves(names), keep_error: false }])
+            }));
+            Ok(steps)
+        }),
+    ]
+}
+
+/// Samples in `after` that were not in `before` (by number, name and unsaved mark).
+fn new_samples<'a>(before: &[UserSample], after: &'a [UserSample]) -> Vec<&'a UserSample> {
+    after.iter().filter(|s| !before.contains(s)).collect()
+}
+
+/// Pair the staged files with the samples the OS added: by name first, then in number order.
+fn match_imports(ctx: &Ctx, after: &[UserSample]) -> Result<Vec<ImportedWave>, DiskError> {
+    let mut new = new_samples(&ctx.before, after);
+    new.sort_by_key(|s| s.number);
+    let mut taken = BTreeSet::new();
+    let mut found: Vec<Option<&UserSample>> = ctx
+        .staged
+        .iter()
+        .map(|st| {
+            let s = new.iter().find(|s| !taken.contains(&s.number) && s.name == staged_name(&st.file_name))?;
+            taken.insert(s.number);
+            Some(*s)
+        })
+        .collect();
+    let mut rest = new.iter().filter(|s| !taken.contains(&s.number));
+    for slot in found.iter_mut().filter(|f| f.is_none()) {
+        *slot = rest.next().copied();
+    }
+    let missing: Vec<String> =
+        ctx.staged.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(st, _)| st.file_name.clone()).collect();
+    if !missing.is_empty() {
+        return Err(DiskError::NotImported(missing));
+    }
+    Ok(ctx
+        .staged
+        .iter()
+        .zip(found.into_iter().flatten())
+        .enumerate()
+        .map(|(i, (st, s))| ImportedWave {
+            file: ctx.files.get(i).cloned().unwrap_or_default(),
+            staged: st.number,
+            number: s.number,
+            name: s.name.clone(),
+            from: None,
+        })
+        .collect())
+}
+
+/// DISK → Save Project onto the project.
+/// Room [`save_project`] allows a sample's WAV header beyond its audio.
+const SAVE_HEADER_BYTES: u64 = 512;
+
+/// The steps of Save Project. First checks that the unsaved samples fit the disk: the OS's own
+/// "Disk Full !" after a failed save leaves its view of the disk out of step with the disk, so
+/// a later save can strand clusters (seen on the real OS), and the flow does not let it get there.
+fn save_project() -> Vec<Step> {
+    let mut steps = vec![
+        Step::Disk { request: DiskRequest::Info, keep_error: false },
+        then(|ctx, m, _| {
+            let Some(Ok(DiskReply::Info(info))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+            let cluster = (info.cluster_bytes as u64).max(1);
+            let needed: u64 = synth_state::user_samples(&m.board.sdram)
+                .iter()
+                .filter(|s| s.edited)
+                .map(|s| (s.bytes + SAVE_HEADER_BYTES).div_ceil(cluster) * cluster)
+                .sum();
+            if needed > info.free_bytes {
+                return Err(DiskError::NoSpace { needed, free: info.free_bytes });
+            }
+            Ok(Vec::new())
+        }),
+    ];
+    steps.extend(disk_screen((165, 80), "DISK Save Project"));
+    steps.extend([
+        Step::PickProject(0),
+        Step::Touch(300, 224),
+        wait(Until::Drawn("SAVE PROJECT"), SCREEN_MS, "the SAVE PROJECT confirmation"),
+        Step::TouchText("EXECUTE"),
+        wait(Until::Drawn("Completed!"), PROJECT_MS, "the end of Save Project"),
+        Step::Wait { until: Until::Title("DISK Save Project"), ms: SCREEN_MS, what: String::new(), soft: true },
+    ]);
+    steps.extend(leave_disk());
+    steps
+}
+
+/// The steps of `request`.
+#[allow(clippy::too_many_lines, reason = "one arm per request, each a short recipe")]
+fn steps(request: FlowRequest) -> Vec<Step> {
+    match request {
+        FlowRequest::ImportSamples(files) => {
+            if files.is_empty() {
+                return vec![then(|ctx, _, _| {
+                    ctx.reply = Some(FlowReply::Imported(Vec::new()));
+                    Ok(Vec::new())
+                })];
+            }
+            let mut steps = import(files);
+            steps.push(then(|ctx, _, _| {
+                ctx.reply = Some(FlowReply::Imported(std::mem::take(&mut ctx.imported)));
+                Ok(Vec::new())
+            }));
+            steps
+        }
+        FlowRequest::LoadPreset { files, slot } => vec![then(move |ctx, m, _| {
+            vsynth_running(m)?;
+            if usize::from(slot) >= 512 {
+                return Err(DiskError::BadSlot(slot));
+            }
+            let layout = PatchLayout::from_xt_ram(&m.board.xt_ram).ok_or(DiskError::NotVSynth)?;
+            let (body, waves) = disk::preset_parts(&layout, &files)?;
+            ctx.preset = Some((body, waves.iter().map(|w| w.0).collect()));
+            let mut steps = if waves.is_empty() { Vec::new() } else { import(waves.into_iter().map(|w| w.1).collect()) };
+            steps.push(then(move |ctx, m, _| {
+                let (mut body, from) = ctx.preset.take().ok_or(DiskError::Internal)?;
+                let mut map = std::collections::BTreeMap::new();
+                for (w, f) in ctx.imported.iter_mut().zip(&from) {
+                    w.from = Some(*f);
+                    map.insert(*f, w.number);
+                }
+                let remapped = layout.remap_waves(&mut body, &map);
+                if !synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(slot), &body) {
+                    return Err(DiskError::BadSlot(slot));
+                }
+                ctx.select = Some(slot);
+                ctx.reply = Some(FlowReply::PresetLoaded { slot, waves: std::mem::take(&mut ctx.imported), remapped });
+                Ok(Vec::new())
+            }));
+            Ok(steps)
+        })],
+        FlowRequest::LoadProject { files, discard_unsaved } => {
+            let mut steps = vec![
+                then(move |_, m, _| {
+                    vsynth_running(m)?;
+                    let unsaved: Vec<u16> =
+                        synth_state::user_samples(&m.board.sdram).iter().filter(|s| s.edited).map(|s| s.number).collect();
+                    if !unsaved.is_empty() && !discard_unsaved {
+                        return Err(DiskError::UnsavedWaves(unsaved));
+                    }
+                    Ok(vec![Step::Disk { request: DiskRequest::StageProject(files), keep_error: false }])
+                }),
+                then(|ctx, _, _| {
+                    let Some(Ok(DiskReply::ProjectStaged(staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+                    ctx.staged_project = Some(staged);
+                    Ok(Vec::new())
+                }),
+                Step::ModeMenu(0),
+                Step::Touch(75, 115),
+                wait(Until::Title("DISK UTILITY MENU"), SCREEN_MS, "the DISK menu"),
+                Step::Touch(75, 80),
+                // With unsaved samples the OS first warns that they will be lost.
+                wait(
+                    Until::Every(10, Box::new(|_, _, s| s.dialog_title().is_some() || s.title().is_some_and(|t| t.contains("DISK Load Project")))),
+                    BROWSER_MS,
+                    "the DISK Load Project screen",
+                ),
+                then(|_, _, s| {
+                    Ok(if s.dialog_title().is_some() {
+                        vec![button(s, "ACCEPT", (162, 204)), wait(Until::Title("DISK Load Project"), BROWSER_MS, "the DISK Load Project screen")]
+                    } else {
+                        Vec::new()
+                    })
+                }),
+                Step::PickProject(0),
+                Step::Touch(300, 224),
+                wait(Until::Drawn("LOAD PROJECT"), SCREEN_MS, "the LOAD PROJECT confirmation"),
+                Step::TouchText("EXECUTE"),
+                wait(Until::Drawn("Completed!"), PROJECT_MS, "the end of Load Project"),
+                Step::Sleep(1_000),
+                Step::Home(0),
+            ];
+            steps.push(then(|ctx, m, _| {
+                let staged = ctx.staged_project.take().ok_or(DiskError::Internal)?;
+                let held: BTreeSet<u16> = synth_state::user_samples(&m.board.sdram).iter().map(|s| s.number).collect();
+                let (loaded_waves, missing_waves) = staged.waves.iter().map(|w| w.number).partition(|n| held.contains(n));
+                ctx.reply = Some(FlowReply::ProjectLoaded(ProjectLoad { staged, loaded_waves, missing_waves }));
+                Ok(Vec::new())
+            }));
+            steps
+        }
+        FlowRequest::SaveProject => {
+            let mut steps = vec![then(|_, m, _| vsynth_running(m).map(|()| Vec::new()))];
+            steps.extend(save_project());
+            steps.push(then(|ctx, _, _| {
+                ctx.reply = Some(FlowReply::Saved);
+                Ok(Vec::new())
+            }));
+            steps
+        }
+        FlowRequest::ExportPatch { source, name, save_first } => export(DiskRequest::ExportPatch { source, name }, save_first),
+        FlowRequest::ExportProject { save_first } => export(DiskRequest::ExportProject, save_first),
+    }
+}
+
+/// Export; on a refusal for unsaved samples, with `save_first`, save the project and export again.
+fn export(request: DiskRequest, save_first: bool) -> Vec<Step> {
+    vec![
+        Step::Disk { request: request.clone(), keep_error: true },
+        then(move |ctx, _, _| match ctx.disk.take() {
+            Some(Ok(DiskReply::Exported(export))) => {
+                ctx.reply = Some(FlowReply::Exported { export, saved_first: ctx.saved_first });
+                Ok(Vec::new())
+            }
+            Some(Err(DiskError::UnsavedWaves(_))) if save_first && !ctx.saved_first => {
+                ctx.saved_first = true;
+                let mut steps = save_project();
+                steps.extend(export(request, true));
+                Ok(steps)
+            }
+            Some(Err(e)) => Err(e),
+            _ => Err(DiskError::Internal),
+        }),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// The runner
+// ---------------------------------------------------------------------------------------------
+
+/// A flow being run.
+struct Run {
+    steps: VecDeque<Step>,
+    active: Active,
+    ctx: Ctx,
+    /// The error that stopped the flow; the steps left are then the way back.
+    failure: Option<DiskError>,
+    ignored: u32,
+    /// Switches the user released while the flow ran, released again at its end.
+    released: Vec<Switch>,
+}
+
+/// Runs [`FlowRequest`]s against a machine, one at a time, between chunks (see the module docs).
+pub struct FlowRunner {
+    queue: VecDeque<(DiskTarget, FlowRequest)>,
+    run: Option<Run>,
+    /// The flows' own disk worker: a request of the plugin's waits while a flow runs.
+    disk: DiskWorker,
+    screen: ScreenText,
+    /// Finished steps with their emulated end times, when tracing.
+    trace: Option<Vec<String>>,
+    started: u64,
+}
+
+impl Default for FlowRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Steps a poll runs at most: a flow never loops without an input or a wait, but a bound keeps a
+/// bug from stalling the worker.
+const STEPS_PER_POLL: usize = 64;
+
+impl FlowRunner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { queue: VecDeque::new(), run: None, disk: DiskWorker::new(), screen: ScreenText::new(), trace: None, started: 0 }
+    }
+
+    /// Record each finished step (for tests and diagnosis); [`FlowRunner::take_trace`] reads it.
+    pub fn set_trace(&mut self, on: bool) {
+        self.trace = on.then(Vec::new);
+    }
+
+    /// The steps finished since the last call, each with the emulated ms since its flow started.
+    pub fn take_trace(&mut self) -> Vec<String> {
+        self.trace.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Queue a flow on the project at `target`; it runs after those before it.
+    pub fn submit(&mut self, target: DiskTarget, request: FlowRequest) {
+        self.queue.push_back((target, request));
+    }
+
+    /// Whether a flow is running (it owns the panel and the disk).
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Whether a flow is queued or running.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.run.is_some() || !self.queue.is_empty()
+    }
+
+    /// The screen as the running flow sees it.
+    #[must_use]
+    pub fn screen(&self) -> &ScreenText {
+        &self.screen
+    }
+
+    /// Whether to drop the user's `input` because a flow runs (see the module docs).
+    pub fn intercept(&mut self, input: &PanelInput) -> bool {
+        let Some(run) = self.run.as_mut() else { return false };
+        match input {
+            PanelInput::Touch { .. } | PanelInput::Tap { .. } | PanelInput::Dial { .. } | PanelInput::Knob { .. } => {}
+            PanelInput::Switch { switch, down } => {
+                if !*down {
+                    run.released.push(*switch);
+                }
+            }
+            _ => return false,
+        }
+        run.ignored += 1;
+        true
+    }
+
+    /// Advance the running flow (or start the next) and return one that finished. Call between
+    /// chunks. Cheap when no flow is queued.
+    pub fn poll(&mut self, m: &mut Machine) -> Option<FlowFinished> {
+        if self.run.is_none() {
+            // Keep the disk worker's quiet gate current, so a flow's first disk step need not wait.
+            let _ = self.disk.poll(m);
+            let (target, request) = self.queue.pop_front()?;
+            self.screen.attach(m);
+            self.started = m.cycles;
+            let ctx = Ctx {
+                device: Device::of(target.backing),
+                target,
+                mark: 0,
+                disk: None,
+                before: Vec::new(),
+                files: Vec::new(),
+                staged: Vec::new(),
+                imported: Vec::new(),
+                listing: Vec::new(),
+                cleanup: Vec::new(),
+                reply: None,
+                select: None,
+                saved_first: false,
+                staged_project: None,
+                preset: None,
+            };
+            self.run = Some(Run { steps: steps(request).into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new() });
+        }
+        self.screen.update(m);
+        let run = self.run.as_mut()?;
+        for _ in 0..STEPS_PER_POLL {
+            let Some(step) = run.steps.front_mut() else { return self.finish(m) };
+            let label = self.trace.is_some().then(|| step.label(&self.screen));
+            let polled = poll_step(step, &mut run.active, &mut run.ctx, m, &self.screen, &mut self.disk);
+            if let (Some(trace), Some(label)) = (self.trace.as_mut(), label) {
+                let t = (m.cycles - self.started) / CYCLES_PER_MS;
+                match &polled {
+                    Poll::Pending => {}
+                    Poll::Done(_) => trace.push(format!("{t:>7} ms  {label}")),
+                    Poll::Fail(e) => {
+                        trace.push(format!("{t:>7} ms  {label}: FAILED {e}"));
+                        for item in self.screen.items() {
+                            trace.push(format!("            screen ({},{}){} {:?}", item.x, item.y, if item.highlighted { " [cursor]" } else { "" }, item.text));
+                        }
+                    }
+                }
+            }
+            match polled {
+                Poll::Pending => return None,
+                Poll::Done(next) => {
+                    run.steps.pop_front();
+                    run.active = Active::Start;
+                    for s in next.into_iter().rev() {
+                        run.steps.push_front(s);
+                    }
+                }
+                Poll::Fail(e) => {
+                    run.active = Active::Start;
+                    if run.failure.is_none() {
+                        run.failure = Some(e);
+                        run.steps.clear();
+                        run.steps.push_back(Step::Home(0));
+                        let names = std::mem::take(&mut run.ctx.cleanup);
+                        if !names.is_empty() {
+                            run.steps.push_back(Step::Disk { request: DiskRequest::RemoveWaves(names), keep_error: true });
+                        }
+                    } else {
+                        // Backing out: skip what fails.
+                        run.steps.pop_front();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn finish(&mut self, m: &mut Machine) -> Option<FlowFinished> {
+        let run = self.run.take()?;
+        self.screen.detach(m);
+        for s in run.released {
+            m.set_switch(s, false);
+        }
+        let result = match run.failure {
+            Some(e) => Err(e),
+            None => run.ctx.reply.ok_or(DiskError::Internal),
+        };
+        let select = if result.is_ok() { run.ctx.select } else { None };
+        Some(FlowFinished { result, select, ignored_input: run.ignored })
+    }
+}

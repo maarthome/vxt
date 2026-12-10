@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::Status;
 use crate::card_sysex::{CardImage, PatchNames};
 use crate::disk::DiskResult;
+use crate::flow::FlowResult;
 use crate::p00::PatchLoadResult;
 use crate::state::{DeltaThreads, RestoreReport};
 use crate::synth_state::{SynthCatalog, SynthState};
@@ -116,6 +117,10 @@ pub(crate) struct Shared {
     pub patch_load: Mutex<Option<PatchLoadResult>>,
     /// Outcomes of finished `Disk` inputs, oldest first, taken by the handle.
     pub disk_results: Mutex<VecDeque<DiskResult>>,
+    /// Outcomes of finished `Flow` inputs, oldest first, taken by the handle.
+    pub flow_results: Mutex<VecDeque<FlowResult>>,
+    /// A flow is queued or running (it holds the synth's panel).
+    pub flow_busy: AtomicBool,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
 }
@@ -160,6 +165,8 @@ impl Shared {
             file_queued: AtomicU64::new(0),
             patch_load: Mutex::new(None),
             disk_results: Mutex::new(VecDeque::new()),
+            flow_results: Mutex::new(VecDeque::new()),
+            flow_busy: AtomicBool::new(false),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             state_buffer: Mutex::new(None),

@@ -89,6 +89,18 @@ pub fn to_os_wav(file: &[u8]) -> Result<Vec<u8>, AudioFileError> {
     Ok(encode_wav(&audio))
 }
 
+/// Bytes of sample RAM the OS takes for the frames of `wav`, a file [`to_os_wav`] made: it holds
+/// every sample at 16 bits. `None` when `wav` is not such a WAV.
+#[must_use]
+pub fn os_sample_bytes(wav: &[u8]) -> Option<u64> {
+    let info = wav_info(wav).ok()?;
+    let block = u64::from(info.channels) * u64::from(info.container_bits).div_ceil(8);
+    if block == 0 {
+        return None;
+    }
+    Some(info.data.len() as u64 / block * u64::from(info.channels) * 2)
+}
+
 /// Read a WAV or AIFF/AIFC file.
 ///
 /// # Errors

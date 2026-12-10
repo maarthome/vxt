@@ -11,6 +11,7 @@
 pub mod card_sysex;
 pub mod controllers;
 pub mod disk;
+pub mod flow;
 pub mod cache;
 pub mod hd_render;
 pub mod p00;
@@ -25,6 +26,7 @@ pub mod qos;
 pub mod usage;
 pub mod wavefile;
 pub mod resample;
+pub mod screen;
 mod shared;
 mod state;
 mod warm;

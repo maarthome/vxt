@@ -14,6 +14,7 @@ use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::disk::DiskWorker;
+use crate::flow::FlowRunner;
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -603,6 +604,8 @@ fn play(
     let mut clock_sent: Option<bool> = None;
     // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
     let mut disk = DiskWorker::new();
+    // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
+    let mut flows = FlowRunner::new();
     while !stop.load(Ordering::Relaxed) {
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
@@ -639,6 +642,12 @@ fn play(
                     disk.submit(target, request);
                     continue;
                 }
+                PanelInput::Flow { target, request } => {
+                    flows.submit(target, request);
+                    continue;
+                }
+                // A running flow owns the panel: the user's touches, switches and dial wait out.
+                other if flows.intercept(&other) => continue,
                 other => other,
             };
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
@@ -657,7 +666,9 @@ fn play(
                 shared.file_pending_in.fetch_sub(file_count, Ordering::Release);
             }
         }
-        if let Some(done) = disk.poll(m) {
+        // A flow and a disk operation never overlap: each waits for the other to finish.
+        let flow_running = flows.is_running();
+        if !flow_running && let Some(done) = disk.poll(m) {
             if let Some(slot) = done.select {
                 // Queued like any host message, so it goes out after SysEx already waiting.
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
@@ -666,6 +677,18 @@ fn play(
             if let Ok(mut results) = shared.disk_results.lock() {
                 results.push_back(done.result);
             }
+        }
+        if (flow_running || !disk.is_busy())
+            && let Some(done) = flows.poll(m)
+        {
+            if let Some(slot) = done.select {
+                card.midi_raw(m, synth_state::midi_select_patch(slot));
+                SynthSync::refresh_catalog(m, shared);
+            }
+            if let Ok(mut results) = shared.flow_results.lock() {
+                results.push_back(done.result);
+            }
+            shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
         }
         if card.catalog_at.is_some_and(|at| m.cycles >= at) {
             card.catalog_at = None;
@@ -689,7 +712,8 @@ fn play(
                 shared.ready.store(true, Ordering::Release);
             }
             let since = *full_since.get_or_insert_with(Instant::now);
-            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && card.wants_time(m.cycles) {
+            // A flow needs emulated time too: the OS draws and reads its disk only while it runs.
+            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && (card.wants_time(m.cycles) || flows.is_busy()) {
                 // The host has stopped pulling audio, so the ring stays full and no audio is
                 // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
                 // one chunk here instead of sleeping. Its audio is discarded, and the MIDI origin is
@@ -797,7 +821,7 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::SysexFile(messages) => card.load_file(messages),
         PanelInput::CancelSysexFile => card.outbox.clear_file(),
         // Handled in the panel loop, before this is reached.
-        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } => {}
+        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } => {}
     }
 }
 

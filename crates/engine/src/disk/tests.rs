@@ -291,7 +291,7 @@ fn a_loaded_preset_moves_its_waves_to_free_numbers_and_follows_them() {
     // The preset plays its own wave 17 and preset link 2; it also carries an unused wave 30.
     let files = preset([17, 2], &[17, 30]);
     let (ram, staged, remapped) = load_preset(&mut vol, PRJ, &l, &files, &BTreeSet::from([226])).expect("loaded");
-    assert_eq!(staged, [StagedWave { from: Some(17), number: 227, file_name: "227 S17.wav".into() }]);
+    assert_eq!(staged, [StagedWave { from: Some(17), number: 227, file_name: "227 S17.wav".into(), ram_bytes: 8 }]);
     assert_eq!(remapped, 1);
     assert_eq!(l.used_waves(&ram), BTreeSet::from([2, 227]));
     assert_eq!(l.name(&ram), "Moved");
@@ -333,4 +333,51 @@ fn an_export_writes_its_files_under_the_folder_and_refuses_escapes() {
 fn assert_unchanged(img: &[u8], before: &[u8]) {
     let first = img.iter().zip(before).position(|(a, b)| a != b);
     assert!(first.is_none() && img.len() == before.len(), "the image changed (first at byte {first:?})");
+}
+
+#[test]
+fn a_staged_project_keeps_its_numbers_and_replaces_files_of_the_same_number() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let mut files = preset([17, 2], &[17]);
+    files.push(ProjectFile { path: "Wave/225 New Pad.wav".into(), bytes: wav16(1, 44_100, &[5; 4]) });
+    files.push(ProjectFile { path: "V-Synth System.s00".into(), bytes: b"new system".to_vec() });
+    files.push(ProjectFile { path: "Notes.txt".into(), bytes: b"hi".to_vec() });
+    let staged = stage_project(&mut vol, PRJ, &layout(), &files).expect("staged");
+    assert_eq!(staged.waves.iter().map(|w| (w.number, w.file_name.as_str())).collect::<Vec<_>>(), [(17, "017 S17.wav"), (225, "225 New Pad.wav")]);
+    assert_eq!(staged.patches, ["001 Moved.p00"]);
+    assert_eq!(staged.system_files, ["V-Synth System.s00"]);
+    assert_eq!(staged.skipped, ["Notes.txt"]);
+    // Two 4-frame mono samples; the old 225 is replaced, so it does not count.
+    assert_eq!(staged.ram_needed, 2 * (8 + SAMPLE_OVERHEAD_BYTES));
+    assert!(!names(&mut img, &wave_dir(PRJ)).contains(&"225 Old Pad.wav".to_owned()));
+    assert_eq!(read(&mut img, &format!("{PRJ}/WAVE/225 New Pad.wav")), wav16(1, 44_100, &[5; 4]));
+    assert_eq!(read(&mut img, &format!("{PRJ}/V-Synth System.s00")), b"new system");
+}
+
+#[test]
+fn a_project_that_does_not_fit_or_repeats_a_number_changes_nothing() {
+    let mut img = stock_disk();
+    let before = img.clone();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    // 2 × 5 MB: fits sample RAM, not the 9 MB disk.
+    let big = |n: u16| ProjectFile { path: format!("Wave/{n:03} Big.wav"), bytes: wav16(1, 44_100, &vec![1; 2_500_000]) };
+    let err = stage_project(&mut vol, PRJ, &layout(), &[big(17), big(18)]).unwrap_err();
+    assert!(matches!(err, DiskError::NoSpace { .. }), "{err:?}");
+    // 5 × 5 MB: more than sample RAM holds, refused before the disk is looked at.
+    let err = stage_project(&mut vol, PRJ, &layout(), &(17..22).map(big).collect::<Vec<_>>()).unwrap_err();
+    assert!(matches!(err, DiskError::NoSampleMemory { .. }), "{err:?}");
+    let twice = [preset([17, 2], &[17]), preset([17, 2], &[17])[1..].to_vec()].concat();
+    let err = stage_project(&mut vol, PRJ, &layout(), &twice).unwrap_err();
+    assert!(matches!(err, DiskError::BadProject(_)), "{err:?}");
+    assert_unchanged(&img, &before);
+}
+
+#[test]
+fn removing_waves_removes_only_the_named_files_present() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let removed = remove_waves(&mut vol, PRJ, &["225 Old Pad.wav".into(), "226 Gone.wav".into(), "225 Old Pad.wav".into()]).expect("removed");
+    assert_eq!(removed, ["225 Old Pad.wav"]);
+    assert_eq!(names(&mut img, &wave_dir(PRJ)), ["001 DLP-Crenshaw.w00", "002 DLP-Sheryl.w00", "003 DLP-Flutterz.w00"]);
 }
