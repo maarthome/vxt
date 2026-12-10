@@ -811,7 +811,7 @@ fn exported_note(dir: &Path, export: &vxt_engine::disk::Export, saved_first: boo
 /// After a save that first wrote the current patch's edits into its slot (`written`, 0-based):
 /// the patch's number as the OS shows it; empty when nothing was written.
 fn written_note(written: Option<u16>) -> String {
-    written.map(|n| format!(" \u{b7} patch {:03}'s edits written", n + 1)).unwrap_or_default()
+    written.map(|n| format!(" Patch {:03}'s edits were written first.", n + 1)).unwrap_or_default()
 }
 
 /// After LOAD PRESET… with samples.

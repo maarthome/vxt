@@ -250,7 +250,7 @@ fn a_project_load_and_an_export_write_run_off_the_ui_thread() {
     let job = Job::SaveProject { dir: dir.join("Edited.prj") };
     flow_result(&mut s, job, Ok(FlowReply::Exported { export, saved_first: false, written: Some(16) }));
     let note = finish(&mut s, &ctx, Duration::from_secs(10));
-    assert_eq!(note.text, "Saved Edited.prj (1 patch and no samples). \u{b7} patch 017's edits written", "{note:?}");
+    assert_eq!(note.text, "Saved Edited.prj (1 patch and no samples). Patch 017's edits were written first.", "{note:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
