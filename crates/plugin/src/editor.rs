@@ -1550,13 +1550,26 @@ fn load_p00(state: &mut State, paths: &[&Path]) {
 /// Read one `.p00` file and parse it. The error text is `"{file name}: {error}"`. A file larger than a
 /// patch is refused without being read whole.
 fn read_p00(path: &Path) -> Result<PatchFile, String> {
+    let (name, bytes) = read_p00_bytes(path)?;
+    p00::parse(&name, &bytes).map_err(|error| format!("{name}: {error}"))
+}
+
+/// Read one `.p00` file's body whatever its name (for a load into a slot the user picks), with the
+/// errors of [`read_p00`].
+fn read_p00_body(path: &Path) -> Result<Vec<u8>, String> {
+    let (name, bytes) = read_p00_bytes(path)?;
+    p00::parse_body(&bytes).map_err(|error| format!("{name}: {error}"))
+}
+
+/// A `.p00` file's name and bytes; a file larger than a patch is refused without being read whole.
+fn read_p00_bytes(path: &Path) -> Result<(String, Vec<u8>), String> {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > 2 * FILE_LEN as u64);
     if oversized {
         return Err(format!("{name}: {}", P00Error::WrongSize));
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
-    p00::parse(&name, &bytes).map_err(|error| format!("{name}: {error}"))
+    Ok((name, bytes))
 }
 
 /// The `.wav` files in the project's `Wave` folder, when `first` sits in a project's `Patch` folder. Zero

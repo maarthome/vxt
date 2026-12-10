@@ -138,14 +138,24 @@ pub enum PatchLoadResult {
 /// [`P00Error::WrongSize`] unless `bytes` is `FILE_LEN` long, [`P00Error::NotPatch`] when the header
 /// magic does not match, [`P00Error::NoNumber`] when the name does not start with a number from 001 to 512.
 pub fn parse(file_name: &str, bytes: &[u8]) -> Result<PatchFile, P00Error> {
+    let body = parse_body(bytes)?;
+    let (slot, _) = synth_state::parse_patch_filename(file_name).ok_or(P00Error::NoNumber)?;
+    Ok(PatchFile { slot, body })
+}
+
+/// The body of one `.p00` file whatever its name: for a load into a slot the caller picks.
+///
+/// # Errors
+/// [`P00Error::WrongSize`] unless `bytes` is `FILE_LEN` long, [`P00Error::NotPatch`] when the header
+/// magic does not match.
+pub fn parse_body(bytes: &[u8]) -> Result<Vec<u8>, P00Error> {
     if bytes.len() != FILE_LEN {
         return Err(P00Error::WrongSize);
     }
     if bytes[2..6] != *b"SVD0" || bytes[16..24] != *b"PATaKATE" || bytes[28..32] != [0x00, 0x00, 0x14, 0xFA] {
         return Err(P00Error::NotPatch);
     }
-    let (slot, _) = synth_state::parse_patch_filename(file_name).ok_or(P00Error::NoNumber)?;
-    Ok(PatchFile { slot, body: bytes[0x20..].to_vec() })
+    Ok(bytes[0x20..].to_vec())
 }
 
 #[cfg(test)]

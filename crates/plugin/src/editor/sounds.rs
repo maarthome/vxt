@@ -22,7 +22,7 @@ use vxt_engine::pc_card::{DEFAULT_CARD_BYTES, MAX_CARD_BYTES, MIN_CARD_BYTES};
 use vxt_engine::{CardFileReply, CardFileResult, CardMode, CardStatus, Status};
 
 use super::{
-    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, outline_width, read_p00, readout, row,
+    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, outline_width, read_p00_body, readout, row,
     rule, segment_row,
 };
 use crate::hub::Snapshot;
@@ -526,9 +526,9 @@ fn read_audio(path: &Path) -> Result<AudioFile, String> {
 /// LOAD PRESET…: the `.p00` with the samples of its project folder through the OS, or alone
 /// through the `.p00` loader when the folder has no samples.
 fn load_preset(state: &mut State, path: &Path, slot: u16) -> Result<(), String> {
-    let parsed = read_p00(path)?;
+    let body = read_p00_body(path)?;
     let path = path.to_path_buf();
-    start_io(state, Io::ReadPreset { slot, body: parsed.body }, move || {
+    start_io(state, Io::ReadPreset { slot, body }, move || {
         IoDone::Preset(preset_files(&path).map_err(|e| format!("{}: {e}", file_name(&path))))
     })
 }
@@ -876,9 +876,10 @@ fn patch_file_note(path: &Path, waves: &[u16]) -> String {
     let mut text = format!("Saved {}.", file_name(path));
     let user: Vec<u16> = waves.iter().copied().filter(|n| *n >= vxt_engine::disk::FIRST_USER_WAVE).collect();
     if !user.is_empty() {
+        let (noun, object) = if user.len() == 1 { ("sample", "it") } else { ("samples", "them") };
         let _ = write!(
             text,
-            " It plays samples {}, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep them.",
+            " It plays {noun} {}, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep {object}.",
             numbers(&user)
         );
     }
@@ -1226,6 +1227,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
             let items = [("PRESET FOLDER (.PRJ)\u{2026}", SaveChoice::Folder), (".P00 FILE\u{2026}", SaveChoice::File)];
             if let Some(choice) = menu(ui.ctx(), "sounds_save_menu", &mut state.sounds.save_menu, &items) {
                 let name = safe_file_name(patch_name.as_deref().unwrap_or("Preset"));
+                let numbered = current.filter(|n| *n < 512).map_or_else(|| name.clone(), |n| format!("{:03} {name}", n + 1));
                 match choice {
                     SaveChoice::Folder => state.sounds.open(Dialog::SavePreset, move || {
                         Box::pin(async move {
@@ -1241,7 +1243,7 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
                         Box::pin(async move {
                             rfd::AsyncFileDialog::new()
                                 .set_title("Save the preset as a .p00 file (the patch only, no samples)")
-                                .set_file_name(format!("{name}.p00"))
+                                .set_file_name(format!("{numbered}.p00"))
                                 .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
                                 .save_file()
                                 .await

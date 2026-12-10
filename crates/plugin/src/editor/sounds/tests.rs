@@ -284,10 +284,32 @@ fn a_p00_save_writes_the_patch_bytes_to_the_chosen_file() {
 }
 
 #[test]
+fn a_p00_without_a_number_in_its_name_loads_into_the_into_slot() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    let dir = temp("p00-unnumbered");
+    let path = dir.join("Unsaved Pad.p00");
+    std::fs::write(&path, p00_bytes(FILE_LEN)).expect("write");
+    picked_files(&mut s, &Dialog::LoadPreset { slot: 9 }, &[path]);
+    // It is read (no refusal for the name) and goes on to the load, which needs a synth.
+    let note = finish(&mut s, &ctx, Duration::from_secs(10));
+    assert_eq!(note, Note { place: Place::Preset, text: "The synth is not running.".into(), error: true });
+    let short = dir.join("Short.p00");
+    std::fs::write(&short, p00_bytes(FILE_LEN - 1)).expect("write");
+    picked_files(&mut s, &Dialog::LoadPreset { slot: 9 }, &[short]);
+    assert!(s.sounds.note.as_ref().is_some_and(|n| n.error && n.text.starts_with("Short.p00: ")), "{:?}", s.sounds.note);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn the_p00_note_names_the_user_samples_it_leaves_out() {
     let path = Path::new("/x/Pad.p00");
     assert_eq!(patch_file_note(path, &[]), "Saved Pad.p00.");
     assert_eq!(patch_file_note(path, &[3, 120]), "Saved Pad.p00.", "preset waves are in every synth");
+    assert_eq!(
+        patch_file_note(path, &[3, 225]),
+        "Saved Pad.p00. It plays sample 225, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep it."
+    );
     assert_eq!(
         patch_file_note(path, &[3, 225, 300]),
         "Saved Pad.p00. It plays samples 225, 300, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep them."
@@ -661,8 +683,8 @@ fn sounds_against_the_os() {
 
     // SAVE PRESET… → .P00 FILE… of a patch that plays a sample imported just now and not saved:
     // the patch alone is written (no Save Project runs, the sample stays unsaved), it loads back
-    // into another slot, and that slot plays the same wave number. (The loader wants a file name
-    // that starts with a patch number, which the save dialog's default name does not have.)
+    // into another slot, and that slot plays the same wave number. The file's name has no patch
+    // number: LOAD PRESET… does not need one.
     let tone_2 = dir.join("Second Tone.wav");
     let samples = (0..22_050).map(|i| (((f64::from(i) * 220.0 * std::f64::consts::TAU / 44_100.0).sin() * 9_000.0) as i32) << 16).collect();
     std::fs::write(&tone_2, vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples }))
@@ -677,23 +699,23 @@ fn sounds_against_the_os() {
     let pick = vxt_engine::synth_state::dt1_nib4_u16(vxt_engine::synth_state::addr_zone(0, 0x28), unsaved);
     assert!(s.hub.send_midi_raw(pick));
     std::thread::sleep(Duration::from_secs(2));
-    picked_files(&mut s, &Dialog::SavePatchFile, &[dir.join("001 Unsaved Pad")]);
+    picked_files(&mut s, &Dialog::SavePatchFile, &[dir.join("Unsaved Pad")]);
     let note = finish(&mut s, &ctx, Duration::from_mins(1));
     eprintln!("save preset as a .p00 file: {note:?}");
     assert_eq!(
         note.text,
-        format!("Saved 001 Unsaved Pad.p00. It plays samples {unsaved:03}, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep them."),
+        format!("Saved Unsaved Pad.p00. It plays sample {unsaved:03}, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep it."),
         "{note:?}"
     );
     assert!(!note.error);
-    let file = std::fs::read(dir.join("001 Unsaved Pad.p00")).expect("the .p00");
+    let file = std::fs::read(dir.join("Unsaved Pad.p00")).expect("the .p00");
     assert_eq!(file.len(), FILE_LEN);
     assert!(s.hub.run_flow(FlowRequest::ExportPatchFile { source: PatchSource::EditBuffer }));
     let Ok(vxt_engine::flow::FlowReply::PatchFile { bytes, waves }) = hub_flow(&s, Duration::from_mins(1)) else { panic!("no patch file") };
     assert_eq!(bytes, file, "the file holds the edit buffer's patch");
     assert!(waves.contains(&unsaved), "{waves:?}");
     assert!(!on_disk(&fresh_info(&mut s, &ctx)), "the save did not run Save Project: the sample is still unsaved");
-    picked_files(&mut s, &Dialog::LoadPreset { slot: 9 }, &[dir.join("001 Unsaved Pad.p00")]);
+    picked_files(&mut s, &Dialog::LoadPreset { slot: 9 }, &[dir.join("Unsaved Pad.p00")]);
     let note = finish(&mut s, &ctx, Duration::from_mins(1));
     eprintln!("load the .p00 into 009: {note:?}");
     assert!(!note.error && note.text.contains("009"), "{note:?}");
