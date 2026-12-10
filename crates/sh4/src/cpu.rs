@@ -124,6 +124,9 @@ pub enum Flow {
     Delayed(u32),
 }
 
+/// P4 address of PTEA, the CCN register whose writes also reach the bus (see [`crate::Bus`]).
+pub const PTEA: u32 = 0xFF00_0034;
+
 /// Result type for executors and memory helpers.
 pub type ExResult<T> = Result<T, Exception>;
 
@@ -407,6 +410,16 @@ impl Cpu {
         }
     }
 
+    /// After an on-chip write to the word at `p4_word`: a PTEA write is also passed to the bus as
+    /// a 32-bit write of the register's new value at [`PTEA`] (see [`crate::Bus`]). PTEA.SA selects
+    /// the PCMCIA space of area 5, which the board decodes; nothing else on chip goes out.
+    #[inline]
+    fn after_internal_write<B: Bus>(&self, bus: &mut B, p4_word: u32) {
+        if p4_word == PTEA {
+            bus.write32(PTEA, self.ccn.ptea);
+        }
+    }
+
     fn ccn_index(p4: u32) -> Option<usize> {
         (0xFF00_0000..0xFF00_0040)
             .contains(&p4)
@@ -579,6 +592,7 @@ impl Cpu {
                     let sh = (p4 & 3) * 8;
                     let merged = (old & !(0xFF << sh)) | (u32::from(v) << sh);
                     self.internal_write(p4 & !3, merged);
+                    self.after_internal_write(bus, p4 & !3);
                 } else {
                     bus.write8(p4, v);
                 }
@@ -604,6 +618,7 @@ impl Cpu {
                     let sh = (p4 & 2) * 8;
                     let merged = (old & !(0xFFFF << sh)) | (u32::from(v) << sh);
                     self.internal_write(p4 & !3, merged);
+                    self.after_internal_write(bus, p4 & !3);
                 } else {
                     bus.write16(p4, v);
                 }
@@ -625,7 +640,9 @@ impl Cpu {
             None => bus.write32(va & 0x1FFF_FFFF, v),
             Some(p4) => {
                 self.store_ops.0 += 1;
-                if !self.internal_write(p4, v) {
+                if self.internal_write(p4, v) {
+                    self.after_internal_write(bus, p4);
+                } else {
                     bus.write32(p4, v);
                 }
             }
@@ -782,5 +799,32 @@ impl Cpu {
             self.step(bus);
         }
         max_steps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cpu, PTEA};
+    use crate::testutil::TestBus;
+
+    #[test]
+    fn ptea_writes_reach_the_bus_with_the_whole_register() {
+        let mut cpu = Cpu::new();
+        let mut bus = TestBus::new();
+        cpu.write32(&mut bus, PTEA, 0x0000_0003).unwrap();
+        assert_eq!(cpu.ccn.ptea, 3);
+        // A byte write merges into the register; the bus sees the merged value at PTEA.
+        cpu.write8(&mut bus, PTEA + 1, 0x12).unwrap();
+        assert_eq!(cpu.ccn.ptea, 0x1203);
+        // A word write through the area-7 mirror of P4.
+        cpu.write16(&mut bus, 0x1F00_0034, 0x0007).unwrap();
+        assert_eq!(cpu.ccn.ptea, 0x0007);
+        assert_eq!(bus.writes32, vec![(PTEA, 3), (PTEA, 0x1203), (PTEA, 7)]);
+        // Other CCN registers stay inside the CPU.
+        cpu.write32(&mut bus, 0xFF00_0038, 0x55).unwrap();
+        assert_eq!(cpu.ccn.qacr0, 0x55);
+        assert_eq!(bus.writes32.len(), 3);
+        // Reads come from the CPU's copy, not the bus.
+        assert_eq!(cpu.read32(&mut bus, PTEA).unwrap(), 7);
     }
 }

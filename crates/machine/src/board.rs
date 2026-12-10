@@ -7,7 +7,7 @@
 //! | 2    | 0x0800_0000..0x0C00_0000  | ESP DSP memories/registers (unknown → logged) |
 //! | 3    | 0x0C00_0000..0x1000_0000  | 64 MiB SDRAM                                  |
 //! | 4    | 0x1000_0000..0x1400_0000  | DSP host port at +0x0000/+0x2000; NAND ports; XT: 16550 UART at 0x1100_0000 (+ unknown) |
-//! | 5    | 0x1400_0000..0x1800_0000  | USB / IDE controller (unknown → logged)       |
+//! | 5    | 0x1400_0000..0x1800_0000  | XT: PC card slot when a card is inserted (see [`crate::pccard`]); else unknown → logged |
 //! | 6    | 0x1800_0000..0x1C00_0000  | XT: display controller (0x1800_0000..0x1802_0000); else PCMCIA (unknown → logged) |
 //! | P4   | 0xE000_0000..             | SH7750 on-chip peripherals                    |
 
@@ -22,8 +22,21 @@ use crate::flash::Flash;
 use crate::nand::Nand;
 use crate::uart16550::{self, Uart16550};
 use crate::panel::Panel;
+use crate::pccard::{PcCard, Space};
 use crate::sh7750::Sh7750;
 use crate::video::{Video, WINDOW_LEN};
+
+/// Area 5: the PC card slot (PCMCIA interface; PTEA selects the space).
+const AREA5: core::ops::Range<u32> = 0x1400_0000..0x1800_0000;
+/// Physical address of the PC card slot's power and reset latch (area 4, write-only). The OS
+/// writes it as a byte; it stays an unmodelled register as well, so its last value is in the
+/// board state.
+const CARD_LATCH: u32 = 0x1380_0000;
+/// Card latch bit: card supply on. The OS sets it before it touches the card and clears it when
+/// the card has been idle a while.
+const CARD_POWER: u8 = 0x08;
+/// Card latch bit: card reset released (the OS sets it after the supply).
+const CARD_RUN: u8 = 0x80;
 
 /// Physical base of the display controller window (area 6).
 const VIDEO_BASE: u32 = 0x1800_0000;
@@ -202,6 +215,8 @@ pub enum Region {
     Soc,
     /// Display controller window (XT only).
     Video,
+    /// Area 5 with a card in the slot.
+    PcCard,
     /// Anything else: unmodelled ports and the modelled DSP and ESP windows.
     Unmodelled,
 }
@@ -294,6 +309,15 @@ pub struct Board {
     /// Transient: a board is encoded only between run calls, with no lag.
     #[serde(skip)]
     pub(crate) lazy: crate::lazy::Lazy,
+    /// The card in the PC card slot. Not in snapshots: the caller keeps the image and inserts it
+    /// again after a restore (see [`crate::Machine::insert_card`]).
+    #[serde(skip)]
+    pub(crate) card: Option<PcCard>,
+    /// Last value written to PTEA (the CPU passes every PTEA write to the bus); its SA bits select
+    /// the card's space. Transient: the CPU keeps the register, and
+    /// [`crate::Machine::insert_card`] copies it from there.
+    #[serde(skip)]
+    pub(crate) ptea: u32,
 }
 
 impl Board {
@@ -337,6 +361,8 @@ impl Board {
             dirty_code: Vec::new(),
             flash_written: false,
             lazy: crate::lazy::Lazy::default(),
+            card: None,
+            ptea: 0,
         }
     }
 
@@ -655,6 +681,21 @@ impl Board {
         }
     }
 
+    /// Apply the card latch's last value (the low byte of the unmodelled register at
+    /// [`CARD_LATCH`]) to the card's supply and reset lines.
+    pub(crate) fn card_lines(&mut self) {
+        let latch = self.unmodelled.get(&CARD_LATCH).copied().unwrap_or(0);
+        if let Some(card) = self.card.as_mut() {
+            card.set_slot_lines(latch & CARD_POWER != 0, latch & CARD_RUN == 0);
+        }
+    }
+
+    /// Whether `addr` reaches the card: area 5 with a card in the slot.
+    #[inline]
+    fn is_card(&self, addr: u32) -> bool {
+        self.card.is_some() && AREA5.contains(&addr)
+    }
+
     /// Whether a physical address falls in the display controller window of this model.
     #[inline]
     fn is_video(&self, addr: u32) -> bool {
@@ -682,6 +723,9 @@ impl Board {
         }
         if self.is_uart(addr) {
             return Region::Uart;
+        }
+        if self.is_card(addr) {
+            return Region::PcCard;
         }
         match addr {
             0x0000_0000..0x0400_0000 => Region::Flash,
@@ -824,6 +868,10 @@ impl Board {
         if self.is_uart(addr) {
             return self.uart_read(addr, size);
         }
+        if let Some(card) = self.card.as_mut().filter(|_| AREA5.contains(&addr)) {
+            self.impure_ops += 1;
+            return card.read(Space::from_ptea(self.ptea), addr - AREA5.start, size);
+        }
         match addr {
             0x0000_0000..0x0400_0000 => match size {
                 1 => u32::from(self.flash.read8(addr)),
@@ -868,6 +916,15 @@ impl Board {
             self.uart_write(addr, size, v);
             return;
         }
+        if let Some(card) = self.card.as_mut().filter(|_| AREA5.contains(&addr)) {
+            card.write(Space::from_ptea(self.ptea), addr - AREA5.start, size, v);
+            return;
+        }
+        if addr == CARD_LATCH {
+            self.io_write(addr, size, v);
+            self.card_lines();
+            return;
+        }
         match addr {
             0x0000_0000..0x0400_0000 => {
                 self.flash_written = true;
@@ -879,6 +936,7 @@ impl Board {
                     _ => self.flash.write16(addr & !1, v as u16),
                 }
             }
+            sh4::cpu::PTEA => self.ptea = v,
             0xE000_0000.. => self.soc.write(addr, size, v),
             _ if self.is_video(addr) => {
                 let off = addr - VIDEO_BASE;

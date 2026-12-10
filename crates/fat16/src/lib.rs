@@ -7,14 +7,20 @@
 //! `001 Da 'V' Code.P00`, so it follows what that OS and Windows write: `~N` short names, long-name
 //! entries with checksums, both FAT copies kept equal.
 //!
+//! [`format`] makes a new image of that kind (an MBR and one empty FAT16 partition), for the PC
+//! card the XT's OS also reads.
+//!
 //! Every operation checks what it needs (names, paths, free space, directory room, intact cluster
 //! chains) before it changes a byte, so a failed call leaves the image as it was. The volume does
 //! not track which bytes changed: callers that mirror the image onto storage compare it with the
 //! previous copy (as `ssfdc::write_logical_in_place` does for the XT's NAND).
 
+mod format;
 mod name;
 #[cfg(test)]
 mod tests;
+
+pub use format::{FormatError, MAX_FORMAT_BYTES, MIN_FORMAT_BYTES, format};
 
 use thiserror::Error;
 

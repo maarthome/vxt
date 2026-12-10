@@ -65,6 +65,8 @@ const PDTRA: u32 = 0xFF80_0030;
 const PORTA_NAND_READY: u16 = 1 << 14;
 /// Port A bit 8 is the DSP ready input (high = ready); the firmware waits for it after DSP init.
 const PORTA_DSP_READY: u16 = 1 << 8;
+/// Port A bit 9: PC card detect, low while a card is in the slot.
+const PORTA_CARD_DETECT: u16 = 1 << 9;
 
 // Interrupt priority registers.
 const IPRA: u32 = 0xFFD0_0004;
@@ -173,6 +175,11 @@ pub struct Sh7750 {
     wdt_frac: u64,
     /// DMA controller (channels 0..=3). The board performs the copies, see [`Sh7750::dmac`].
     pub dmac: Dmac,
+    /// A card is in the PC card slot: port A bit 9 (card detect) reads low, high otherwise. It
+    /// overrides bit 9 of `porta_inputs`. Transient, like the card itself (see
+    /// [`crate::Machine::insert_card`]); a restored machine has an empty slot.
+    #[serde(skip)]
+    pub card_present: bool,
 }
 
 impl Default for Sh7750 {
@@ -226,6 +233,7 @@ impl Sh7750 {
             wdt_csr: 0,
             wdt_frac: 0,
             dmac: Dmac::default(),
+            card_present: false,
         }
     }
 
@@ -266,6 +274,11 @@ impl Sh7750 {
             inputs |= PORTA_NAND_READY;
         } else {
             inputs &= !PORTA_NAND_READY;
+        }
+        if self.card_present {
+            inputs &= !PORTA_CARD_DETECT;
+        } else {
+            inputs |= PORTA_CARD_DETECT;
         }
         (latch & out) | (inputs & !out)
     }
@@ -868,23 +881,37 @@ mod tests {
     }
 
     #[test]
-    fn porta_defaults_all_inputs_nand_and_dsp_ready() {
+    fn porta_defaults_all_inputs_nand_and_dsp_ready_slot_empty() {
         let mut s = Sh7750::new();
         assert_eq!(s.read(PCTRA, 4), 0);
-        assert_eq!(s.read(PDTRA, 2), 0x4100);
-        assert_eq!(s.read(PDTRA, 4), 0x4100);
+        assert_eq!(s.read(PDTRA, 2), 0x4300);
+        assert_eq!(s.read(PDTRA, 4), 0x4300);
         assert_eq!(s.read(PDTRA, 2) & (1 << 8), 1 << 8);
+    }
+
+    #[test]
+    fn porta_bit_nine_is_card_detect_low_when_present() {
+        let mut s = Sh7750::new();
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9, "empty slot reads high");
+        s.card_present = true;
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        // The pin follows the slot, not porta_inputs.
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.card_present = false;
+        s.set_porta_input(9, false);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9);
     }
 
     #[test]
     fn porta_input_pins_follow_external_level_not_latch() {
         let mut s = Sh7750::new();
         s.write(PDTRA, 2, 0xFFFF); // latch written, but all pins are inputs
-        assert_eq!(s.read(PDTRA, 2), 0x4100);
+        assert_eq!(s.read(PDTRA, 2), 0x4300);
         s.set_porta_input(3, true);
-        assert_eq!(s.read(PDTRA, 2), 0x4108);
+        assert_eq!(s.read(PDTRA, 2), 0x4308);
         s.set_porta_input(3, false);
-        assert_eq!(s.read(PDTRA, 2), 0x4100);
+        assert_eq!(s.read(PDTRA, 2), 0x4300);
     }
 
     #[test]
