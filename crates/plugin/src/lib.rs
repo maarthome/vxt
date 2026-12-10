@@ -130,7 +130,8 @@ pub struct VxtEmulator {
     /// The largest block the host has sent to this instance (clamped to the current maximum block);
     /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
-    /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
+    /// Mutes the output with click-free ramps while the editor writes a random patch or anything
+    /// loads (see `mute` and `Hub::mute_wanted`).
     mute: OutputMute,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
     perf: Arc<perf::Perf>,
@@ -525,8 +526,9 @@ impl Plugin for VxtEmulator {
             }
             _ => self.scratch[..n].fill([0.0; 2]),
         }
-        // The mute ramps the output (never skipping the pop above, so the engine keeps draining).
-        // The editor waits for the acknowledgement before it rewrites the patch.
+        // The mute ramps the output (never skipping the pop above, so the engine keeps draining):
+        // while anything loads, and while the editor writes a random patch. The editor waits for the
+        // acknowledgement before it rewrites the patch. With neither, the gain is exactly one.
         let fully_muted = self.mute.apply(&mut self.scratch[..n], self.hub.mute_wanted());
         self.hub.set_mute_acknowledged(fully_muted);
         for frame in &mut self.scratch[..n] {

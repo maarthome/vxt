@@ -19,6 +19,7 @@ use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexPa
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
+use crate::load_mute::{Load, LoadHold, LoadHolds};
 use crate::p00::{PatchFile, PatchLoadResult};
 use crate::pc_card::CardSlot;
 use crate::port::TimedMidi;
@@ -84,8 +85,11 @@ pub(crate) fn run(
     frames: &mut rtrb::Producer<[f32; 2]>,
     inputs: &mut Inputs<'_>,
     ring_capacity: usize,
+    boot: LoadHold,
 ) {
     let started = Instant::now();
+    // Dropped with everything else here when the worker ends, however it ends.
+    let mut holds = LoadHolds::starting(boot);
     // The card's file is read on a helper thread while the machine is loaded.
     let mut card_slot = CardSlot::new(config.pc_card.clone());
     card_slot.publish(&shared.card_status, &shared.card_results);
@@ -169,7 +173,7 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, learner);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner);
         // The card's last changes reach its file, and the file is released, before the engine ends.
         card_slot.shutdown(Some(&mut m));
         Ok(())
@@ -589,6 +593,7 @@ fn play(
     synth_sync: &mut SynthSync,
     card: &mut CardSync,
     card_slot: &mut CardSlot,
+    holds: &mut LoadHolds,
     mut learner: Option<Learner>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
@@ -618,6 +623,8 @@ fn play(
     let mut disk = DiskWorker::new();
     // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
     let mut flows = FlowRunner::new();
+    // `.p00` patches were written and their Program Change has not left the outbox yet.
+    let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
@@ -648,12 +655,15 @@ fn play(
         while let Ok(input) = panel.try_recv() {
             let input = match input {
                 PanelInput::PcCard(command) => {
+                    holds.begin(Load::Card);
                     card_slot.submit(command);
                     card_commands += 1;
                     continue;
                 }
                 PanelInput::LoadPatches(patches) => {
+                    holds.begin(Load::Patches);
                     load_patches(m, card, shared, &patches);
+                    patches_pending = true;
                     continue;
                 }
                 PanelInput::Disk { target, request } => {
@@ -661,6 +671,7 @@ fn play(
                     continue;
                 }
                 PanelInput::Flow { target, request } => {
+                    holds.begin(Load::Flow);
                     match target {
                         Some(target) => flows.submit(target, request),
                         None => flows.submit_current(request),
@@ -673,6 +684,9 @@ fn play(
             };
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
             let is_file = matches!(input, PanelInput::SysexFile(_) | PanelInput::CancelSysexFile);
+            if matches!(input, PanelInput::SysexFile(_)) {
+                holds.begin(Load::SysexFile);
+            }
             let file_count = match &input {
                 PanelInput::SysexFile(messages) => messages.len() as u64,
                 _ => 0,
@@ -724,6 +738,14 @@ fn play(
         }
         card.pump(m, shared);
         state::serve(m, &state, card_slot);
+        // The patches' Program Change has gone out once the outbox is empty.
+        patches_pending &= !card.outbox.is_empty();
+        note_loads(holds, m.cycles, shared, ring.capacity - frames.slots(), [
+            (Load::Flow, flows.is_busy()),
+            (Load::Patches, patches_pending),
+            (Load::SysexFile, card.file_loading || shared.file_pending_in.load(Ordering::Acquire) > 0),
+            (Load::Card, card_slot.is_busy() || shared.card_pending_in.load(Ordering::Acquire) > 0),
+        ]);
         fill.set_base(shared.fill_setting.load(Ordering::Relaxed));
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
         let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
@@ -738,6 +760,8 @@ fn play(
                 // buffers are not silence while the JIT is still compiling.
                 prerolled = true;
                 shared.ready.store(true, Ordering::Release);
+                // After `ready`: the audio side unmutes onto the OS's first audio, never onto silence.
+                holds.started();
             }
             let since = *full_since.get_or_insert_with(Instant::now);
             // A flow needs emulated time too: the OS draws and reads its disk only while it runs.
@@ -858,6 +882,16 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         // Handled in the panel loop, before this is reached.
         PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } | PanelInput::PcCard(_) => {}
     }
+}
+
+/// Bring the load holds up to date at machine cycle `now` with whether each load is under way (see
+/// [`crate::load_mute`]), with `in_ring` frames still queued for the audio side.
+fn note_loads(holds: &mut LoadHolds, now: u64, shared: &Shared, in_ring: usize, loads: [(Load, bool); 4]) {
+    let queued = shared.produced_frames.load(Ordering::Relaxed);
+    for (load, busy) in loads {
+        holds.note(load, busy, now, queued);
+    }
+    holds.played(queued.saturating_sub(in_ring as u64));
 }
 
 /// Write `.p00` patches into their user patch slots, select the lowest so the OS loads it, and refresh

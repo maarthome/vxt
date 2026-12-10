@@ -403,22 +403,100 @@ fn render_sounds_preview() {
     }
 }
 
-/// Poll the tab until the running operation ends (or `limit` passes); returns its note.
+/// Watches the hub's output mute on a thread of its own, every 100 µs: a load's mute can begin and
+/// end between two polls of the tab.
+struct MuteWatch {
+    /// Mutes begun since the watch started.
+    begun: Arc<std::sync::atomic::AtomicU64>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MuteWatch {
+    fn start(hub: &Arc<crate::hub::Hub>) -> Self {
+        use std::sync::atomic::Ordering;
+        let begun = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let (hub, begun, stop) = (Arc::clone(hub), Arc::clone(&begun), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut was = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let now = hub.mute_wanted();
+                    if now && !was {
+                        begun.fetch_add(1, Ordering::Relaxed);
+                    }
+                    was = now;
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            })
+        };
+        Self { begun, stop, thread: Some(thread) }
+    }
+
+    fn begun(&self) -> u64 {
+        self.begun.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for MuteWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+thread_local! {
+    /// The mutes begun so far, while a test against the real OS watches them: each operation
+    /// [`finish`] waits for is a load, and must mute the output while it runs.
+    static WATCH: std::cell::RefCell<Option<MuteWatch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The mutes the watch has seen begin, if a watch runs on this thread.
+fn mutes_begun() -> Option<u64> {
+    WATCH.with(|w| w.borrow().as_ref().map(MuteWatch::begun))
+}
+
+/// Wait for the output mute to end: every load lets it go once it has ended.
+fn wait_unmuted(s: &State, what: &str) {
+    let start = Instant::now();
+    while s.hub.mute_wanted() {
+        assert!(start.elapsed() < Duration::from_secs(10), "the output stayed muted after {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Poll the tab until the running operation ends (or `limit` passes); returns its note. While a
+/// [`MuteWatch`] runs, the operation must have muted the output, and the mute must end after it.
 fn finish(s: &mut State, ctx: &egui::Context, limit: Duration) -> Note {
+    let before = mutes_begun();
     let start = Instant::now();
     while s.sounds.running.is_some() && start.elapsed() < limit {
         poll(ctx, s);
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(s.sounds.running.is_none(), "still running after {limit:?}: {:?}", s.sounds.running);
-    s.sounds.note.clone().expect("a note")
+    let note = s.sounds.note.clone().expect("a note");
+    if let Some(before) = before {
+        // The worker drops the mute only after a settle and the playing of the load's audio, so the
+        // watch has seen it begin by the time the tab has the result.
+        assert!(mutes_begun().is_some_and(|now| now > before) || s.hub.mute_wanted(), "the output was not muted while it ran: {note:?}");
+        wait_unmuted(s, &note.text);
+    }
+    note
 }
 
-/// Wait for a flow sent straight to the hub (not through the tab).
+/// Wait for a flow sent straight to the hub (not through the tab). While a [`MuteWatch`] runs, the
+/// flow's mute must end after it too, so the next operation's mute is seen to begin.
 fn hub_flow(s: &State, limit: Duration) -> vxt_engine::flow::FlowResult {
     let start = Instant::now();
     loop {
         if let Some(result) = s.hub.take_flow_result() {
+            if mutes_begun().is_some() {
+                wait_unmuted(s, "a flow");
+            }
             return result;
         }
         assert!(start.elapsed() < limit, "no flow result after {limit:?}");
@@ -578,7 +656,11 @@ fn sounds_against_the_os() {
             let mut block = [[0.0f32; 2]; 512];
             while !stop.load(Ordering::Relaxed) {
                 hub.exchange_audio(&mut port);
-                if let Some(port) = port.as_mut() {
+                // As the plugin's audio thread: nothing is taken before the engine reports ready, so
+                // the worker can queue its first audio (and let the start's mute go).
+                if let Some(port) = port.as_mut()
+                    && port.is_ready()
+                {
                     let _ = port.pop_frames(&mut block);
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -586,6 +668,9 @@ fn sounds_against_the_os() {
         })
     };
     wait_ready(&s, before);
+    assert!(!s.hub.mute_wanted(), "the engine is ready and nothing loads: the output plays");
+    // From here every operation `finish` waits for must mute the output while it runs.
+    WATCH.with(|w| *w.borrow_mut() = Some(MuteWatch::start(&s.hub)));
     let factory = s.hub.synth_catalog().expect("catalog");
     let factory_5 = factory.patches[4].name.clone();
 
@@ -616,6 +701,16 @@ fn sounds_against_the_os() {
     assert!(held.waves.windows(2).all(|p| p[0].index < p[1].index), "sorted, no duplicates");
     let items = crate::native_ui::pcm_wave_items(Some(&held));
     assert!(items.contains(&(225, "225: Test Tone".to_owned())), "the picker lists the sample: {:?}", &items[items.len().saturating_sub(3)..]);
+
+    // A flow that fails (a file that is not audio) mutes the output while it runs, and lets it go.
+    let begun = mutes_begun().expect("watched");
+    let broken = vxt_engine::disk::AudioFile { name: "Broken.wav".into(), bytes: vec![0; 64] };
+    assert!(s.hub.run_flow(FlowRequest::ImportSamples(vec![broken])));
+    let failed = hub_flow(&s, Duration::from_mins(1));
+    eprintln!("a failing import: {failed:?}");
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(mutes_begun().is_some_and(|now| now > begun) || s.hub.mute_wanted(), "the failing flow muted the output");
+    wait_unmuted(&s, "a failed flow");
 
     // SAVE TO DISK.
     s.sounds.begin();
@@ -743,7 +838,9 @@ fn sounds_against_the_os() {
     let generation = s.hub.generation();
     confirmed_reset(&mut s);
     assert_eq!(s.sounds.note.as_ref().map(|n| n.error), Some(false));
+    assert!(s.hub.mute_wanted(), "the output is muted from the reset until the new engine is ready");
     wait_ready(&s, generation);
+    assert!(!s.hub.mute_wanted(), "and plays again once it is");
     let start = Instant::now();
     while s.hub.pc_card_status().path.is_none() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(100));
@@ -822,8 +919,10 @@ fn sounds_against_the_os() {
     assert_eq!(s.sounds.note.as_ref().map(|n| n.text.as_str()), Some("Gone.img is no longer this project's card."));
     assert_eq!(s.hub.pc_card_path(), None);
 
+    WATCH.with(|w| *w.borrow_mut() = None);
     stop.store(true, Ordering::Relaxed);
     puller.join().expect("puller");
     s.hub.stop();
+    assert!(!s.hub.mute_wanted(), "a stopped hub holds no mute");
     std::fs::remove_dir_all(&dir).ok();
 }

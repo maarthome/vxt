@@ -12,6 +12,7 @@ pub use machine::panel::Switch;
 
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
+use crate::load_mute::LoadMute;
 use crate::disk::{DiskRequest, DiskResult, DiskTarget};
 use crate::flow::{FlowRequest, FlowResult};
 use crate::p00::{PatchFile, PatchLoadResult};
@@ -170,6 +171,9 @@ pub struct Config {
     /// again. A file that is gone (or held by another instance) leaves the slot empty, and
     /// [`EngineHandle::card_status`] and [`EngineHandle::take_card_result`] say why.
     pub pc_card: Option<PathBuf>,
+    /// The output mute the engine holds while it starts and while a load runs (see
+    /// [`crate::load_mute`]). The plugin passes its own, so the mute outlives an engine restart.
+    pub load_mute: LoadMute,
 }
 
 impl Config {
@@ -183,6 +187,7 @@ impl Config {
             framebuffer: Framebuffer::default(),
             restore: None,
             pc_card: None,
+            load_mute: LoadMute::new(),
         }
     }
 }
@@ -330,6 +335,9 @@ impl Engine {
             // The card given at start shows as under way until the worker reports on it.
             shared.card_pending_in.fetch_add(1, Ordering::AcqRel);
         }
+        // Held from here, so the mute starts before the worker does; the worker lets it go once
+        // the OS runs and its first audio is queued (dropped with the closure if no thread starts).
+        let boot = config.load_mute.hold();
         let thread = std::thread::Builder::new().name("vxt-engine".into()).spawn(move || {
             if worker_qos {
                 // User-interactive: in VCV Rack a user-initiated worker ran at about 0.6x the speed
@@ -343,7 +351,7 @@ impl Engine {
                 panel: &panel_rx,
                 state: &state_rx,
             };
-            worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity);
+            worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity, boot);
         })?;
         let audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
         Ok(EngineHandle {

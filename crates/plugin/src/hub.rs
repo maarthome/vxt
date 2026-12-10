@@ -26,8 +26,8 @@ use vxt_engine::disk::{DiskRequest, DiskResult};
 use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
-    AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, Options, PanelInput,
-    RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
+    AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, LoadHold, LoadMute, Options,
+    PanelInput, RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
 };
 
 use crate::config;
@@ -140,6 +140,11 @@ pub struct Hub {
     mute_begin_ns: AtomicU64,
     /// Set by the audio thread while the output is fully muted.
     mute_acknowledged: AtomicBool,
+    /// Held while anything loads: an engine start, a flow, a `.p00` or `.syx` load, a PC card
+    /// operation (see `vxt_engine::load_mute`). Every engine this hub starts shares it. Unlike the
+    /// random-patch mute it has no cap: it ends when the load ends, and every hold is dropped with
+    /// the engine or thread that keeps it.
+    load_mute: LoadMute,
     /// Every helper thread this instance starts (refresher, park, flush, perf log, engine stops),
     /// joined by [`Hub::stop`]. See `helpers`.
     pub(crate) helpers: Helpers,
@@ -174,6 +179,7 @@ impl Hub {
             mute_deadline_ns: AtomicU64::new(0),
             mute_begin_ns: AtomicU64::new(0),
             mute_acknowledged: AtomicBool::new(false),
+            load_mute: LoadMute::new(),
             helpers: Helpers::default(),
         }
     }
@@ -241,6 +247,9 @@ impl Hub {
         if self.saved.is_stopping() {
             return;
         }
+        // The output fades out before the old engine goes, and stays muted until the new engine's
+        // own start hold (taken in `Engine::start`) has taken over.
+        let _restart = self.hold_load_mute();
         self.unpark();
         let (old, pc_card) = {
             let mut slot = self.lock_slot();
@@ -261,7 +270,7 @@ impl Hub {
 
         let pending = self.saved.take_pending();
         let restore = if discard_pending_restore { None } else { pending };
-        match Self::start(package, card, restore, self.fill_frames(), pc_card) {
+        match Self::start(package, card, restore, self.fill_frames(), pc_card, self.load_mute.clone()) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -352,10 +361,11 @@ impl Hub {
         restore: Option<Vec<u8>>,
         fill: usize,
         pc_card: Option<PathBuf>,
+        load_mute: LoadMute,
     ) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
         let options = Options { target_fill_frames: fill, ..Options::default() };
-        let config = Config { card, options, restore, pc_card, ..Config::new(package, cache) };
+        let config = Config { card, options, restore, pc_card, load_mute, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }
 
@@ -580,15 +590,27 @@ impl Hub {
         self.mute_deadline_ns.store(self.mute_ns(now), Ordering::Release);
     }
 
-    /// Whether the output should be muted now: a request is still within its hold.
+    /// Whether the output should be muted now: something loads, or a random-patch request is still
+    /// within its hold. Called by the audio thread: atomics and the clock only, no lock.
     #[must_use]
     pub fn mute_wanted(&self) -> bool {
-        self.mute_wanted_at(Instant::now())
+        self.load_mute.is_held() || self.mute_wanted_at(Instant::now())
     }
 
-    /// [`Hub::mute_wanted`] at the clock time `now`.
+    /// Whether the random-patch request is still within its hold at the clock time `now`.
     fn mute_wanted_at(&self, now: Instant) -> bool {
         self.mute_ns(now) < self.mute_deadline_ns.load(Ordering::Acquire)
+    }
+
+    /// Mute the output until the returned hold is dropped (see `load_mute`).
+    pub(crate) fn hold_load_mute(&self) -> LoadHold {
+        self.load_mute.hold()
+    }
+
+    /// Whether anything that loads holds the mute now.
+    #[must_use]
+    pub fn loading(&self) -> bool {
+        self.load_mute.is_held()
     }
 
     /// Set by the audio thread: `true` once the output is fully muted, `false` while it is not.
@@ -1313,6 +1335,54 @@ pub(crate) mod tests {
         assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(101)));
         hub.extend_mute_at(t0 + Duration::from_millis(200), Duration::from_millis(500));
         assert!(hub.mute_wanted_at(t0 + Duration::from_millis(201)), "a later request starts a new mute");
+    }
+
+    /// A load mutes the output from its start to its end, with no cap; overlapping loads keep it
+    /// until the last one ends.
+    #[test]
+    fn a_load_holds_the_mute_until_it_ends() {
+        let hub = Hub::new();
+        assert!(!hub.mute_wanted(), "nothing loads, no random patch: no mute");
+        let first = hub.hold_load_mute();
+        assert!(hub.mute_wanted() && hub.loading());
+        let second = hub.hold_load_mute();
+        drop(first);
+        assert!(hub.mute_wanted(), "the second load still runs");
+        drop(second);
+        assert!(!hub.mute_wanted() && !hub.loading(), "both loads ended");
+    }
+
+    /// The random-patch mute and a load mute add up: either keeps the output muted, and releasing
+    /// one leaves the other.
+    #[test]
+    fn the_random_patch_mute_and_a_load_mute_combine() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.extend_mute_at(t0, Duration::from_mins(1));
+        let load = hub.hold_load_mute();
+        hub.release_mute();
+        assert!(hub.mute_wanted(), "the load keeps the output muted after the random patch is written");
+        hub.extend_mute(Duration::from_mins(1));
+        drop(load);
+        assert!(hub.mute_wanted(), "the random patch keeps it muted after the load");
+        hub.release_mute();
+        assert!(!hub.mute_wanted());
+        // The 30 s cap is the random patch's alone: a load lasts as long as it runs.
+        let load = hub.hold_load_mute();
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_mins(10)) && hub.mute_wanted());
+        drop(load);
+    }
+
+    /// An engine start holds the mute until the engine is ready; one that fails (here its package
+    /// is missing) lets it go when its worker ends, and so does a stop.
+    #[test]
+    fn a_failed_engine_start_does_not_keep_the_mute() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        wait_until("the failed start to release the mute", || !hub.mute_wanted());
+        hub.set_package(Path::new(MISSING));
+        hub.stop();
+        assert!(!hub.mute_wanted(), "a stopped hub holds no mute");
     }
 
     #[test]
