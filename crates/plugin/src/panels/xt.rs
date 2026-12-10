@@ -278,6 +278,7 @@ mod tests {
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new("lcd".into()),
+            setup_tab: Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: Mutex::new(String::new()),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),

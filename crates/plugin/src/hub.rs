@@ -810,6 +810,7 @@ pub(crate) mod tests {
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new(String::new()),
+            setup_tab: Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             daw_sync: Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(hub)),

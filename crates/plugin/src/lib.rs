@@ -168,6 +168,9 @@ pub struct VxtParams {
     /// Visual skin: `hd` (default: the graphite face with the native editor) or `lcd` (the hardware-copy panel around the original 320×240 LCD).
     #[persist = "skin"]
     pub skin: Mutex<String>,
+    /// The SETUP page's selected tab: `general` (default, also when empty), `sounds`, `display` or `engine`.
+    #[persist = "setup-tab"]
+    pub setup_tab: Mutex<String>,
     /// Latency: `normal` (default), `low` or `lowest`. See `buffer`.
     #[persist = "buffer"]
     pub buffer: buffer::BufferField,
@@ -214,6 +217,7 @@ impl Default for VxtEmulator {
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
+                setup_tab: Mutex::new(String::new()),
                 buffer: buffer::BufferField::new(Arc::clone(&hub)),
                 daw_sync: Mutex::new(String::new()),
                 card: state::CardField::new(Arc::clone(&hub)),

@@ -75,6 +75,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),

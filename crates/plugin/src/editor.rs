@@ -909,8 +909,60 @@ fn readout(ui: &mut egui::Ui, caption: &str, value: &str, hover: Option<String>)
     }
 }
 
-/// The SETUP popover: the package, the V-Card, skin and backlight, the engine's numbers and the
-/// analog channels.
+/// The tabs of the SETUP page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SetupTab {
+    #[default]
+    General,
+    Sounds,
+    Display,
+    Engine,
+}
+
+impl SetupTab {
+    /// The tabs in the order the tab bar shows them.
+    const ALL: [Self; 4] = [Self::General, Self::Sounds, Self::Display, Self::Engine];
+
+    /// The caption on the tab bar.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::General => "GENERAL",
+            Self::Sounds => "SOUNDS",
+            Self::Display => "DISPLAY",
+            Self::Engine => "ENGINE",
+        }
+    }
+
+    /// The name saved in the plugin state.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Sounds => "sounds",
+            Self::Display => "display",
+            Self::Engine => "engine",
+        }
+    }
+
+    /// The tab a saved name stands for; none for a name this build doesn't know.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.name() == name)
+    }
+
+    /// The saved tab, GENERAL when the state has none (an older save) or an unknown one. Read from
+    /// the params each time, so the choice outlives closing SETUP and the editor.
+    fn read(params: &VxtParams) -> Self {
+        params.setup_tab.lock().ok().and_then(|name| Self::from_name(&name)).unwrap_or_default()
+    }
+
+    /// Save this tab as the chosen one.
+    fn save(self, params: &VxtParams) {
+        if let Ok(mut saved) = params.setup_tab.lock() {
+            self.name().clone_into(&mut saved);
+        }
+    }
+}
+
+/// The SETUP popover: a status header over four tabs (GENERAL, SOUNDS, DISPLAY, ENGINE).
 fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
     let mut open = state.setup_open;
     egui::Window::new("Setup")
@@ -1037,83 +1089,107 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         }
         rule(ui);
 
-        package_section(ui, state, snap);
+        let labels: Vec<String> = SetupTab::ALL.iter().map(|tab| tab.label().to_owned()).collect();
+        if let Some(i) = segment_row(ui, "setup_tab", &labels, SetupTab::read(&state.params) as usize) {
+            SetupTab::ALL[i].save(&state.params);
+        }
+        ui.add_space(10.0);
         rule(ui);
 
-        row(ui, "V-CARD", |ui| {
-            let before = state.card;
-            let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
-            let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "card", &labels, selected) {
-                state.card = CardMode::ALL[i];
-            }
-            if state.card != before {
-                if let Ok(mut saved) = state.params.card.lock() {
-                    state.card.name().clone_into(&mut saved);
-                }
-                state.native_ui.reset();
-                state.card_ui.reset();
-                state.lcd_shown.clear();
-                state.hub.set_card(state.card);
-            }
-        });
-        ui.add_space(10.0);
-
-        patches_row(ui, state);
-        ui.add_space(10.0);
-
-        row(ui, "SKIN", |ui| {
-            let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
-            let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "skin", &labels, selected) {
-                set_skin_mode(state, SkinMode::ALL[i]);
-            }
-        });
-        ui.add_space(10.0);
-
-        row(ui, "BACKLIGHT", |ui| {
-            const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
-            let before = state.backlight;
-            let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
-            let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
-                state.backlight = COLOURS[i];
-            }
-            if state.backlight != before
-                && let Ok(mut saved) = state.params.backlight.lock()
-            {
-                state.backlight.name().clone_into(&mut saved);
-            }
-        });
-        ui.add_space(10.0);
-
-        row(ui, "DAW SYNC", |ui| {
-            let on = daw_sync_on(&state.params);
-            let labels = ["ON".to_owned(), "OFF".to_owned()];
-            if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
-                && let Ok(mut saved) = state.params.daw_sync.lock()
-            {
-                (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
-            }
-        });
-        ui.add_space(10.0);
-
-        update_section(ui);
-        rule(ui);
-
-        row(ui, "BUFFER", |ui| {
-            let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
-            let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
-                state.params.buffer.choose(Buffer::ALL[i]);
-            }
-        });
-        ui.add_space(10.0);
-
-        engine_section(ui, state, snap);
-        rule(ui);
-        adc_section(ui, state);
+        match SetupTab::read(&state.params) {
+            SetupTab::General => general_tab(ui, state, snap),
+            SetupTab::Sounds => sounds_tab(ui, state, snap),
+            SetupTab::Display => display_tab(ui, state),
+            SetupTab::Engine => engine_tab(ui, state, snap),
+        }
     });
+}
+
+/// GENERAL: the package, the V-Card, DAW sync and the update check.
+fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    package_section(ui, state, snap);
+    rule(ui);
+
+    row(ui, "V-CARD", |ui| {
+        let before = state.card;
+        let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
+        let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "card", &labels, selected) {
+            state.card = CardMode::ALL[i];
+        }
+        if state.card != before {
+            if let Ok(mut saved) = state.params.card.lock() {
+                state.card.name().clone_into(&mut saved);
+            }
+            state.native_ui.reset();
+            state.card_ui.reset();
+            state.lcd_shown.clear();
+            state.hub.set_card(state.card);
+        }
+    });
+    ui.add_space(10.0);
+
+    row(ui, "DAW SYNC", |ui| {
+        let on = daw_sync_on(&state.params);
+        let labels = ["ON".to_owned(), "OFF".to_owned()];
+        if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
+            && let Ok(mut saved) = state.params.daw_sync.lock()
+        {
+            (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
+        }
+    });
+    ui.add_space(10.0);
+
+    update_section(ui);
+}
+
+/// SOUNDS: the patches. The sample, preset, project, PC card, memory and reset rows go here too.
+fn sounds_tab(ui: &mut egui::Ui, state: &mut State, _snap: &Snapshot) {
+    patches_row(ui, state);
+}
+
+/// DISPLAY: the skin and the backlight.
+fn display_tab(ui: &mut egui::Ui, state: &mut State) {
+    row(ui, "SKIN", |ui| {
+        let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
+        let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "skin", &labels, selected) {
+            set_skin_mode(state, SkinMode::ALL[i]);
+        }
+    });
+    ui.add_space(10.0);
+
+    row(ui, "BACKLIGHT", |ui| {
+        const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
+        let before = state.backlight;
+        let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
+        let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
+            state.backlight = COLOURS[i];
+        }
+        if state.backlight != before
+            && let Ok(mut saved) = state.params.backlight.lock()
+        {
+            state.backlight.name().clone_into(&mut saved);
+        }
+    });
+    ui.add_space(10.0);
+}
+
+/// ENGINE: the buffer, the engine's numbers and the analog channels.
+fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    row(ui, "BUFFER", |ui| {
+        let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
+        let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
+            state.params.buffer.choose(Buffer::ALL[i]);
+        }
+    });
+    ui.add_space(10.0);
+
+    engine_section(ui, state, snap);
+    rule(ui);
+    adc_section(ui, state);
 }
 
 /// Whether DAW SYNC is on: the saved setting, on unless it says `off`.
@@ -1745,6 +1821,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
@@ -1823,6 +1900,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
@@ -1886,6 +1964,31 @@ mod tests {
     }
 
     #[test]
+    fn setup_tabs_are_named_in_order() {
+        let labels: Vec<_> = SetupTab::ALL.iter().map(|tab| tab.label()).collect();
+        assert_eq!(labels, ["GENERAL", "SOUNDS", "DISPLAY", "ENGINE"]);
+    }
+
+    #[test]
+    fn setup_tab_saved_name_parses_back() {
+        for tab in SetupTab::ALL {
+            assert_eq!(SetupTab::from_name(tab.name()), Some(tab));
+        }
+        assert_eq!(SetupTab::from_name("bogus"), None);
+        assert_eq!(SetupTab::from_name(""), None);
+    }
+
+    #[test]
+    fn setup_tab_defaults_to_general_and_is_remembered() {
+        let params = state().params;
+        assert_eq!(SetupTab::read(&params), SetupTab::General, "an old save has no tab");
+        "bogus".clone_into(&mut params.setup_tab.lock().expect("not poisoned"));
+        assert_eq!(SetupTab::read(&params), SetupTab::General, "an unknown name opens GENERAL");
+        SetupTab::Engine.save(&params);
+        assert_eq!(SetupTab::read(&params), SetupTab::Engine);
+    }
+
+    #[test]
     fn backlight_is_restored_from_the_saved_setting() {
         let hub = Arc::new(Hub::new());
         let card = crate::state::CardField::new(Arc::clone(&hub));
@@ -1901,6 +2004,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card,
