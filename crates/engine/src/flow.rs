@@ -863,7 +863,7 @@ fn save_project() -> Vec<Step> {
                 .map(|s| (s.bytes + SAVE_HEADER_BYTES).div_ceil(cluster) * cluster)
                 .sum();
             if needed > info.free_bytes {
-                return Err(DiskError::NoSpace { needed, free: info.free_bytes });
+                return Err(DiskError::NoSpace { needed, free: info.free_bytes, disk: ctx.target.backing });
             }
             Ok(Vec::new())
         }),

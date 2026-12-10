@@ -148,7 +148,7 @@ fn a_full_disk_refuses_the_whole_batch_and_changes_nothing() {
     let small = file("Small.wav", wav16(1, 44_100, &[1; 100]));
     let big = file("Big.wav", wav16(1, 44_100, &vec![3; free / 2]));
     let err = stage_waves(&mut vol, PRJ, &[small, big], &WaveNumbers::NextFree, &BTreeSet::new()).unwrap_err();
-    let DiskError::NoSpace { needed, free: reported } = err else { panic!("expected NoSpace, got {err:?}") };
+    let DiskError::NoSpace { needed, free: reported, disk: Backing::InternalNand } = err else { panic!("expected NoSpace, got {err:?}") };
     assert!(needed > reported && reported == free as u64);
     assert!(err.to_string().contains("not enough space"), "{err}");
     assert_unchanged(&img, &before);
@@ -384,7 +384,7 @@ fn removing_waves_removes_only_the_named_files_present() {
 
 /// What a card job sees in RAM: no samples, the given current project.
 fn card_view(current: Option<DiskTarget>) -> RamView {
-    RamView { layout: layout(), ram: SampleRam::default(), patch: None, slots: Vec::new(), current }
+    RamView { layout: layout(), ram: SampleRam::default(), patch: None, slots: Vec::new(), current, sample_free: Some(1_234_567) }
 }
 
 #[test]
@@ -410,6 +410,34 @@ fn a_card_edit_comes_back_as_the_changed_blocks_only() {
     assert!(out.change.is_none());
     let Ok(DiskReply::Info(info)) = out.result else { panic!("expected info") };
     assert_eq!(info.current, current);
+    assert_eq!(info.sample_free, Some(1_234_567), "the OS's free sample memory comes with the info");
+}
+
+#[test]
+fn a_full_card_is_named_in_the_no_space_error() {
+    let img = stock_disk();
+    let free = Volume::open(&mut img.clone()).expect("volume").free_bytes() as usize;
+    let big = file("Big.wav", wav16(1, 44_100, &vec![3; free / 2 + 1000]));
+    let request = DiskRequest::StageWaves { files: vec![big], numbers: WaveNumbers::NextFree };
+    let out = run(PRJ, &request, VolumeCopy::Card { image: img }, &card_view(None));
+    let Err(err) = out.result else { panic!("expected NoSpace") };
+    assert!(matches!(err, DiskError::NoSpace { disk: Backing::Card, .. }), "{err:?}");
+    assert!(err.to_string().starts_with("not enough space on the PC card: "), "{err}");
+    assert!(out.change.is_none());
+}
+
+#[test]
+fn the_no_space_message_names_the_disk() {
+    let internal = DiskError::NoSpace { needed: 5 << 19, free: 1 << 20, disk: Backing::InternalNand };
+    assert_eq!(internal.to_string(), "not enough space on the synth's internal disk: 2.5 MB needed, 1.0 MB free");
+    let card = internal.clone().on(Backing::Card);
+    assert_eq!(card.to_string(), "not enough space on the PC card: 2.5 MB needed, 1.0 MB free");
+    assert_eq!(DiskError::Busy.on(Backing::Card), DiskError::Busy, "other errors stay as they are");
+    // Megabytes as the OS's Disk screens count them (MiB): a fresh internal disk shows 18.7 MB free.
+    let full = DiskError::NoSpace { needed: 20_000_000, free: 19_562_496, disk: Backing::InternalNand };
+    assert!(full.to_string().ends_with("19.1 MB needed, 18.7 MB free"), "{full}");
+    let ram = DiskError::NoSampleMemory { needed: 30_000_000, free: SAMPLE_MEMORY_BYTES };
+    assert!(ram.to_string().contains("28.6 MB needed, 22.9 MB free (272.7 s of mono audio at 44.1 kHz)"), "{ram}");
 }
 
 #[test]

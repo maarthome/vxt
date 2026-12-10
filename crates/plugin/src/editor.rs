@@ -43,6 +43,8 @@ use crate::skin::layout::{self, Area, Backlight, SkinMode};
 use crate::skin::{self, Readouts};
 use crate::VxtParams;
 
+mod sounds;
+
 /// LCD size in pixels, as the engine's default framebuffer.
 pub const LCD_WIDTH: usize = 320;
 pub const LCD_HEIGHT: usize = 240;
@@ -184,6 +186,8 @@ pub struct State {
     pending_p00_pick: Arc<Mutex<Option<PickManyFuture>>>,
     /// The `.p00` load waiting for the engine's answer, if any.
     p00_load: Option<P00Load>,
+    /// The SOUNDS tab's samples, presets, projects, PC card and reset.
+    sounds: sounds::Sounds,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
@@ -228,6 +232,7 @@ impl State {
             syx: SyxLoad::default(),
             pending_p00_pick: Arc::new(Mutex::new(None)),
             p00_load: None,
+            sounds: sounds::Sounds::default(),
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
         }
@@ -324,6 +329,7 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
     poll_syx_load(ctx, state);
     poll_p00_pick(ctx, state);
     poll_p00_load(ctx, state);
+    sounds::poll(ctx, state);
     refresh_lcd(ctx, state);
     sample_rates(state);
     let snap = state.hub.snapshot();
@@ -1143,9 +1149,10 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     update_section(ui);
 }
 
-/// SOUNDS: the patches. The sample, preset, project, PC card, memory and reset rows go here too.
-fn sounds_tab(ui: &mut egui::Ui, state: &mut State, _snap: &Snapshot) {
+/// SOUNDS: the patches, then the samples, presets, projects, PC card, memory and reset.
+fn sounds_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     patches_row(ui, state);
+    sounds::rows(ui, state, snap);
 }
 
 /// DISPLAY: the skin and the backlight.
@@ -1423,7 +1430,7 @@ fn patches_row(ui: &mut egui::Ui, state: &mut State) {
             ui.horizontal(|ui| {
                 let picking = lock_syx_pick(state).is_some();
                 let label = if picking { "CHOOSING\u{2026}" } else { "LOAD .SYX" };
-                if outline_button(ui, label, !picking) {
+                if outline_button(ui, label, !picking && !sounds::holds_engine(state)) {
                     start_load_syx(state);
                 }
                 if state.card == CardMode::VSynth {
@@ -1455,7 +1462,7 @@ fn start_load_syx(state: &mut State) {
 fn patch_p00_button(ui: &mut egui::Ui, state: &mut State) {
     let choosing = lock_p00_pick(state).is_some();
     let label = if choosing { "CHOOSING\u{2026}" } else { "LOAD .P00" };
-    if outline_button(ui, label, !choosing && state.p00_load.is_none()) {
+    if outline_button(ui, label, !choosing && state.p00_load.is_none() && !sounds::holds_engine(state)) {
         start_load_p00(state);
     }
 }
@@ -1808,7 +1815,7 @@ impl Drop for OpenWindow {
 mod tests {
     use super::*;
 
-    fn state() -> State {
+    pub(super) fn state() -> State {
         let hub = Arc::new(Hub::new());
         let params = VxtParams {
             input_gain: crate::gain::input_param(),
@@ -2077,7 +2084,7 @@ mod tests {
     }
 
     /// A `.p00`-shaped file of `len` bytes with the header fields `p00::parse` checks.
-    fn p00_bytes(len: usize) -> Vec<u8> {
+    pub(super) fn p00_bytes(len: usize) -> Vec<u8> {
         let mut bytes = vec![0x5A; len];
         bytes[2..6].copy_from_slice(b"SVD0");
         bytes[16..24].copy_from_slice(b"PATaKATE");

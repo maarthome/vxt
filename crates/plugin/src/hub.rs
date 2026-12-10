@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use vxt_engine::disk::{DiskRequest, DiskResult};
+use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
     AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, Options, PanelInput,
@@ -638,6 +640,48 @@ impl Hub {
     /// The outcome of the last [`Hub::load_patches`], once. `None` with no engine running or none waiting.
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.lock_slot().engine.as_ref()?.take_patch_load()
+    }
+
+    /// Run a flow through the OS's Disk screens on the project the OS has open (see
+    /// [`EngineHandle::run_flow`]). `false` with no engine running.
+    pub fn run_flow(&self, request: FlowRequest) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow(request))
+    }
+
+    /// Run a flow on the project folder at `target`, for tests that set up a card project the
+    /// way the OS's own Save Project does. `false` with no engine running.
+    #[cfg(test)]
+    pub fn run_flow_on(&self, target: vxt_engine::disk::DiskTarget, request: FlowRequest) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow_on(target, request))
+    }
+
+    /// Whether a flow is queued or running (false with no engine).
+    pub fn flow_busy(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(EngineHandle::flow_busy)
+    }
+
+    /// The outcome of the oldest finished flow, once. The machine changed, so the saved state is
+    /// refreshed once it settles.
+    pub fn take_flow_result(&self) -> Option<FlowResult> {
+        let result = self.lock_slot().engine.as_ref()?.take_flow_result();
+        if result.is_some() {
+            self.saved.note_input();
+        }
+        result
+    }
+
+    /// Ask for the internal disk's free space, the OS's open project and its free sample memory
+    /// ([`DiskRequest::Info`], read-only). The answer comes from [`Hub::take_disk_result`]. `false`
+    /// with no engine running.
+    pub fn request_disk_info(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::Info))
+    }
+
+    /// The outcome of the oldest finished disk request, once.
+    pub fn take_disk_result(&self) -> Option<DiskResult> {
+        self.lock_slot().engine.as_ref()?.take_disk_result()
     }
 
     /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.

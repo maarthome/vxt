@@ -168,6 +168,9 @@ pub struct DiskInfo {
     /// The project the OS has current (its Disk screens' `Current:`), read from its RAM: where
     /// "Load samples" imports to. `None` when the OS's RAM does not show one.
     pub current: Option<DiskTarget>,
+    /// Free sample RAM in bytes as the OS counts it (its Sampling screen's REMAIN TIME, at 88 200
+    /// bytes a second of mono 44.1 kHz audio). `None` when the OS's counter cannot be read.
+    pub sample_free: Option<u64>,
 }
 
 /// A sample written by [`DiskRequest::StageWaves`] or [`DiskRequest::LoadPreset`].
@@ -269,8 +272,8 @@ pub enum DiskError {
     Volume(String),
     /// An audio file cannot be imported.
     Audio { file: String, error: wavefile::AudioFileError },
-    /// The files need more space than the disk has free.
-    NoSpace { needed: u64, free: u64 },
+    /// The files need more space than the disk (`disk`: the internal disk or the card) has free.
+    NoSpace { needed: u64, free: u64, disk: Backing },
     /// No free wave number is left for this many files.
     NoFreeNumber { files: usize },
     /// A wave number outside 1–999, or a list that does not match the files.
@@ -307,10 +310,11 @@ pub enum DiskError {
     BadProjectName(String),
 }
 
-/// Bytes as decimal megabytes, for messages.
+/// Bytes as megabytes for messages, counted as the OS's Disk screens count them (MiB, shown as
+/// "MB"), so a message matches the synth's screen.
 #[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
 fn megabytes(bytes: u64) -> f64 {
-    bytes as f64 / 1e6
+    bytes as f64 / f64::from(1u32 << 20)
 }
 
 impl fmt::Display for DiskError {
@@ -326,9 +330,13 @@ impl fmt::Display for DiskError {
             Self::Nand(e) => write!(f, "the internal disk could not be read: {e}"),
             Self::Volume(e) => write!(f, "disk: {e}"),
             Self::Audio { file, error } => write!(f, "{file}: {error}"),
-            Self::NoSpace { needed, free } => write!(
+            Self::NoSpace { needed, free, disk } => write!(
                 f,
-                "not enough space on the synth's disk: {:.1} MB needed, {:.1} MB free",
+                "not enough space on {}: {:.1} MB needed, {:.1} MB free",
+                match disk {
+                    Backing::InternalNand => "the synth's internal disk",
+                    Backing::Card => "the PC card",
+                },
                 megabytes(*needed),
                 megabytes(*free)
             ),
@@ -367,6 +375,18 @@ impl fmt::Display for DiskError {
 }
 
 impl std::error::Error for DiskError {}
+
+impl DiskError {
+    /// This error as it applies to the volume of `backing`: a [`DiskError::NoSpace`] names that
+    /// disk. The FAT16 code below does not know which volume it edits; [`run`] does.
+    #[must_use]
+    pub fn on(self, backing: Backing) -> Self {
+        match self {
+            Self::NoSpace { needed, free, .. } => Self::NoSpace { needed, free, disk: backing },
+            other => other,
+        }
+    }
+}
 
 impl From<fat16::Error> for DiskError {
     fn from(e: fat16::Error) -> Self {
@@ -497,7 +517,7 @@ fn disk_info(vol: &Volume<'_>, project: &str) -> Result<DiskInfo, DiskError> {
         .filter(|e| !e.link)
         .map(|e| DiskWave { number: e.number, name: e.name, file_name: e.file_name, size: e.size })
         .collect();
-    Ok(DiskInfo { free_bytes: vol.free_bytes(), cluster_bytes: vol.cluster_bytes(), user_waves, links, current: None })
+    Ok(DiskInfo { free_bytes: vol.free_bytes(), cluster_bytes: vol.cluster_bytes(), user_waves, links, current: None, sample_free: None })
 }
 
 /// Bytes `len` takes on the disk, in whole clusters.
@@ -512,7 +532,7 @@ fn check_space(vol: &Volume<'_>, new: &[usize], freed: &[u32]) -> Result<(), Dis
     let cluster = vol.cluster_bytes() as u64;
     let needed = new.iter().map(|&n| on_disk(n as u64, cluster)).sum::<u64>() + cluster * (new.len() as u64).div_ceil(32);
     let free = vol.free_bytes() + freed.iter().map(|&n| on_disk(u64::from(n), cluster)).sum::<u64>();
-    if needed > free { Err(DiskError::NoSpace { needed, free }) } else { Ok(()) }
+    if needed > free { Err(DiskError::NoSpace { needed, free, disk: Backing::InternalNand }) } else { Ok(()) }
 }
 
 /// Convert and write samples into `WAVE`. `in_ram` are the numbers sample RAM uses (they are not
@@ -1221,6 +1241,8 @@ struct RamView {
     slots: Vec<[u8; BODY_LEN]>,
     /// The project the OS has current.
     current: Option<DiskTarget>,
+    /// The OS's count of free sample RAM.
+    sample_free: Option<u64>,
 }
 
 /// What a helper thread returns.
@@ -1412,7 +1434,8 @@ fn start(m: &Machine, target: &DiskTarget, request: &DiskRequest, card: Option<C
         numbers: samples.iter().map(|s| s.number).collect(),
         edited: samples.iter().filter(|s| s.edited).map(|s| s.number).collect(),
     };
-    let view = RamView { layout, ram, patch, slots, current: current_project(m) };
+    let sample_free = synth_state::sample_memory_free(xt);
+    let view = RamView { layout, ram, patch, slots, current: current_project(m), sample_free };
     let (copy, activity) = match card {
         Some(card) => (VolumeCopy::Card { image: card.image }, card.activity),
         None => (VolumeCopy::take(m, target.backing)?, activity(m)),
@@ -1445,7 +1468,8 @@ fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -
         let result = match Volume::open(&mut image) {
             Ok(mut vol) => apply(&mut vol, project, request, view, &mut slot),
             Err(e) => Err(e.into()),
-        };
+        }
+        .map_err(|e| e.on(Backing::Card));
         if result.is_err() || !writes {
             return Outcome { result, change: None, slot: None };
         }
@@ -1480,7 +1504,7 @@ fn apply(
     slot_out: &mut Option<(u16, [u8; BODY_LEN])>,
 ) -> DiskResult {
     match request {
-        DiskRequest::Info => disk_info(vol, project).map(|info| DiskReply::Info(DiskInfo { current: view.current.clone(), ..info })),
+        DiskRequest::Info => disk_info(vol, project).map(|info| DiskReply::Info(DiskInfo { current: view.current.clone(), sample_free: view.sample_free, ..info })),
         DiskRequest::StageWaves { files, numbers } => {
             stage_waves(vol, project, files, numbers, &view.ram.numbers).map(DiskReply::WavesStaged)
         }

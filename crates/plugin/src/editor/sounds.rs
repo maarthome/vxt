@@ -1,0 +1,1295 @@
+//! The SOUNDS tab's sample, preset, project, PC card, memory and reset rows.
+//!
+//! Every engine request is sent and its result polled once per frame ([`poll`]); file dialogs use
+//! the page's asynchronous [`open_dialog`]. One operation runs at a time: while it (or its dialog)
+//! runs, a progress line stands under its row and the other buttons of the tab are disabled. Its
+//! outcome stays under the row until the next action.
+//!
+//! The flows drive the synth's own Disk screens (see `vxt_engine::flow`), on the project the OS has
+//! open: the internal one, or a project on the PC card.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nih_plug_egui::egui::{self, Align2, RichText, Sense, Vec2};
+use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskTarget, PatchSource, ProjectFile};
+use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave, ProjectLoad};
+use vxt_engine::p00::{PatchFile, PatchLoadResult};
+use vxt_engine::pc_card::{DEFAULT_CARD_BYTES, MAX_CARD_BYTES, MIN_CARD_BYTES};
+use vxt_engine::{CardFileReply, CardFileResult, CardMode, CardStatus, Status};
+
+use super::{
+    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, read_p00, readout, row, rule,
+    segment_row,
+};
+use crate::hub::Snapshot;
+use crate::native_ui::{kit, theme};
+
+/// The sizes NEW CARD… offers, and their captions. The second is the default.
+const CARD_SIZES: [(u64, &str); 5] =
+    [(128 << 20, "128 MB"), (256 << 20, "256 MB"), (512 << 20, "512 MB"), (1 << 30, "1 GB"), (2 << 30, "2 GB")];
+const DEFAULT_CARD_SIZE: usize = 1;
+/// The disk info is asked for again after this long while the tab shows.
+const INFO_EVERY: Duration = Duration::from_secs(10);
+/// An info request with no answer after this long is given up (the next one is sent).
+const INFO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a lone `.p00` load waits for the engine (as the PATCHES row's LOAD .P00).
+const PATCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Files larger than this are refused before they are read: the synth's sample memory holds about
+/// 24 MB, so no sample file this large can fit, even at 24 bits.
+const MAX_AUDIO_FILE: u64 = 128 << 20;
+/// Bytes of 16-bit mono audio a second at 44.1 kHz, as the OS counts its sample memory.
+const MONO_BYTES_PER_SECOND: f64 = 88_200.0;
+/// A project folder's subfolders, as the OS writes them.
+const PATCH_DIR: &str = "Patch";
+const WAVE_DIR: &str = "Wave";
+
+/// The row an operation belongs to: its progress line and its outcome show under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Samples,
+    Preset,
+    Project,
+    Card,
+    Reset,
+}
+
+/// A file dialog of the tab. Only one is open at a time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Dialog {
+    LoadSamples,
+    SavePreset,
+    LoadPreset { slot: u16 },
+    SaveProject,
+    LoadProject,
+    NewCard { size_bytes: u64 },
+    ChooseCard,
+}
+
+impl Dialog {
+    const fn place(&self) -> Place {
+        match self {
+            Self::LoadSamples => Place::Samples,
+            Self::SavePreset | Self::LoadPreset { .. } => Place::Preset,
+            Self::SaveProject | Self::LoadProject => Place::Project,
+            Self::NewCard { .. } | Self::ChooseCard => Place::Card,
+        }
+    }
+}
+
+/// A card operation, and what it waits for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CardJob {
+    New,
+    Choose,
+    Eject,
+}
+
+/// An operation waiting for the engine.
+#[derive(Debug)]
+enum Job {
+    /// Import Files of this many files.
+    Import { files: usize },
+    /// Save Project after an import.
+    SaveToDisk,
+    /// A patch exported, to be written to the new folder `dir`.
+    SavePreset { dir: PathBuf },
+    LoadPreset,
+    /// A `.p00` with no samples, through the `.p00` loader, into this slot (1-based).
+    LoadPatch { slot: u16, since: Instant },
+    SaveProject { dir: PathBuf },
+    LoadProject { name: String },
+    /// Card operations: the results still to come, and the first error among them.
+    Card { job: CardJob, results_left: u8, first_error: Option<String> },
+    /// File work on a helper thread (reading samples or a folder, writing an export).
+    Io { io: Io, handle: JoinHandle<IoDone> },
+}
+
+/// File work done on a helper thread, so a project's worth of reading or writing never holds up
+/// a frame, and what follows it.
+#[derive(Debug)]
+enum Io {
+    /// The audio files of LOAD SAMPLES…, `files` of them.
+    ReadSamples { files: usize },
+    /// The folder of the preset LOAD PRESET… loads into `slot` (1-based); `body` is its patch,
+    /// loaded alone when the folder has no samples.
+    ReadPreset { slot: u16, body: Vec<u8> },
+    /// The folder LOAD PROJECT… loads.
+    ReadProject { name: String },
+    /// An export being written into its new folder `name`; `text` is the note once it is.
+    Write { place: Place, name: String, text: String },
+}
+
+/// What a helper thread's file work gave.
+#[derive(Debug)]
+enum IoDone {
+    Samples(Result<Vec<AudioFile>, String>),
+    Preset(Result<Option<Vec<ProjectFile>>, String>),
+    Project(Result<Vec<ProjectFile>, String>),
+    Written(Result<(), String>),
+}
+
+impl Job {
+    fn place(&self) -> Place {
+        match self {
+            Self::Import { .. } | Self::SaveToDisk => Place::Samples,
+            Self::SavePreset { .. } | Self::LoadPreset | Self::LoadPatch { .. } => Place::Preset,
+            Self::SaveProject { .. } | Self::LoadProject { .. } => Place::Project,
+            Self::Card { .. } => Place::Card,
+            Self::Io { io, .. } => match io {
+                Io::ReadSamples { .. } => Place::Samples,
+                Io::ReadPreset { .. } => Place::Preset,
+                Io::ReadProject { .. } => Place::Project,
+                Io::Write { place, .. } => *place,
+            },
+        }
+    }
+
+    /// The progress line.
+    fn progress(&self) -> String {
+        const LOCKED: &str = "the synth's panel is locked until it finishes";
+        match self {
+            Self::Import { files } => format!("Importing {}\u{2026} {LOCKED}", plural(*files, "file", "files")),
+            Self::SaveToDisk => format!("Saving the project on the synth\u{2026} {LOCKED}"),
+            Self::SavePreset { .. } => format!("Saving the preset\u{2026} {LOCKED}"),
+            Self::LoadPreset => format!("Loading the preset\u{2026} {LOCKED}"),
+            Self::LoadPatch { .. } => "Loading the patch\u{2026}".to_owned(),
+            Self::SaveProject { .. } => format!("Saving the project\u{2026} {LOCKED}"),
+            Self::LoadProject { .. } => format!("Loading the project\u{2026} {LOCKED}"),
+            Self::Card { job: CardJob::New, .. } => "Creating the card\u{2026}".to_owned(),
+            Self::Card { job: CardJob::Choose, .. } => "Inserting the card\u{2026}".to_owned(),
+            Self::Card { job: CardJob::Eject, .. } => "Ejecting the card\u{2026}".to_owned(),
+            Self::Io { io: Io::ReadSamples { files }, .. } => format!("Reading {}\u{2026}", plural(*files, "file", "files")),
+            Self::Io { io: Io::ReadPreset { .. }, .. } => "Reading the preset's folder\u{2026}".to_owned(),
+            Self::Io { io: Io::ReadProject { name }, .. } => format!("Reading {name}\u{2026}"),
+            Self::Io { io: Io::Write { name, .. }, .. } => format!("Writing {name}\u{2026}"),
+        }
+    }
+}
+
+/// The running operation and the engine it was sent to: a new engine (package change, reset) has
+/// no result for it.
+#[derive(Debug)]
+struct Running {
+    job: Job,
+    generation: u64,
+}
+
+/// An outcome, under the row of the operation that gave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Note {
+    place: Place,
+    text: String,
+    error: bool,
+}
+
+/// An action that waits for CONFIRM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Confirm {
+    LoadProject(PathBuf),
+    Reset,
+}
+
+/// The SOUNDS tab's state, kept with the editor's.
+pub(super) struct Sounds {
+    /// The open file dialog and what it is for.
+    dialog: Arc<Mutex<Option<(Dialog, PickManyFuture)>>>,
+    running: Option<Running>,
+    note: Option<Note>,
+    /// SAVE TO DISK is offered after an import.
+    offer_save: bool,
+    confirm: Option<Confirm>,
+    /// The size picked while NEW CARD… is open (an index into [`CARD_SIZES`]).
+    new_card: Option<usize>,
+    /// The PRESET slot field (1-based), once the user has set it.
+    slot: Option<u16>,
+    /// The last disk info, when it came, the engine it came from, and a request in flight.
+    info: Option<DiskInfo>,
+    info_at: Option<Instant>,
+    info_generation: u64,
+    info_asked: Option<Instant>,
+}
+
+impl Default for Sounds {
+    fn default() -> Self {
+        Self {
+            dialog: Arc::new(Mutex::new(None)),
+            running: None,
+            note: None,
+            offer_save: false,
+            confirm: None,
+            new_card: None,
+            slot: None,
+            info: None,
+            info_at: None,
+            info_generation: 0,
+            info_asked: None,
+        }
+    }
+}
+
+impl Drop for Sounds {
+    /// File work still running is waited for, so no thread of the plugin outlives it.
+    fn drop(&mut self) {
+        if let Some(Running { job: Job::Io { handle, .. }, .. }) = self.running.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Sounds {
+    fn lock_dialog(&self) -> std::sync::MutexGuard<'_, Option<(Dialog, PickManyFuture)>> {
+        self.dialog.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The row whose dialog is open, if one is.
+    fn dialog_place(&self) -> Option<Place> {
+        self.lock_dialog().as_ref().map(|(dialog, _)| dialog.place())
+    }
+
+    /// Start an action: the last outcome, the offer and any confirm go.
+    fn begin(&mut self) {
+        self.note = None;
+        self.offer_save = false;
+        self.confirm = None;
+        self.new_card = None;
+    }
+
+    fn set_note(&mut self, place: Place, text: impl Into<String>, error: bool) {
+        self.note = Some(Note { place, text: text.into(), error });
+    }
+
+    /// Open `dialog`, made by `make`.
+    fn open(&mut self, dialog: Dialog, make: impl FnOnce() -> PickManyFuture + Send + 'static) {
+        self.begin();
+        open_dialog(&self.dialog, move || (dialog, make()));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Polling, once per frame
+// ---------------------------------------------------------------------------------------------
+
+/// Poll the open dialog and the running operation. Runs every frame, whichever tab shows.
+pub(super) fn poll(ctx: &egui::Context, state: &mut State) {
+    poll_dialog(ctx, state);
+    poll_running(ctx, state);
+    poll_info(state);
+}
+
+fn poll_dialog(ctx: &egui::Context, state: &mut State) {
+    let mut slot = state.sounds.lock_dialog();
+    let Some((_, future)) = slot.as_mut() else {
+        return;
+    };
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(picked) => {
+            let (dialog, _) = slot.take().expect("the slot held the dialog just polled");
+            drop(slot);
+            if let Some(paths) = picked.filter(|files| !files.is_empty()) {
+                let paths: Vec<PathBuf> = paths.iter().map(|h| h.path().to_path_buf()).collect();
+                picked_files(state, &dialog, &paths);
+            }
+        }
+        std::task::Poll::Pending => {
+            drop(slot);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+fn poll_running(ctx: &egui::Context, state: &mut State) {
+    let Some(running) = state.sounds.running.as_ref() else {
+        // A card result with nothing waiting (a card re-inserted with a restored project): its
+        // error is worth showing.
+        if let Some(Err(e)) = state.hub.take_pc_card_result() {
+            state.sounds.set_note(Place::Card, capitalise(&e.to_string()), true);
+        }
+        return;
+    };
+    if let Job::Io { handle, .. } = &running.job {
+        if handle.is_finished()
+            && let Some(Running { job: Job::Io { io, handle }, .. }) = state.sounds.running.take()
+        {
+            let done = handle.join().unwrap_or_else(|_| IoDone::Written(Err("The file work stopped unexpectedly.".to_owned())));
+            io_done(state, io, done);
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return;
+    }
+    let place = running.job.place();
+    if running.generation != state.hub.generation() {
+        state.sounds.running = None;
+        state.sounds.set_note(place, "The synth restarted before this finished. Nothing more will happen.", true);
+        return;
+    }
+    ctx.request_repaint_after(Duration::from_millis(100));
+    match &running.job {
+        Job::Card { .. } => {
+            if let Some(result) = state.hub.take_pc_card_result() {
+                card_result(state, &result);
+            }
+        }
+        Job::LoadPatch { slot, since } => {
+            let (slot, since) = (*slot, *since);
+            if let Some(result) = state.hub.take_patch_load() {
+                state.sounds.running = None;
+                let (text, error) = patch_note(slot, result);
+                state.sounds.set_note(Place::Preset, text, error);
+                state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
+            } else if since.elapsed() >= PATCH_TIMEOUT {
+                state.sounds.running = None;
+                state.sounds.set_note(Place::Preset, "The synth did not answer.", true);
+            }
+        }
+        _ => {
+            if let Some(result) = state.hub.take_flow_result() {
+                let Some(Running { job, .. }) = state.sounds.running.take() else { return };
+                flow_result(state, job, result);
+                // The disk and the samples changed: read them again.
+                state.sounds.info_at = None;
+            }
+        }
+    }
+}
+
+/// Take the disk info's answer, if one came.
+fn poll_info(state: &mut State) {
+    let Some(asked) = state.sounds.info_asked else { return };
+    match state.hub.take_disk_result() {
+        Some(result) => {
+            state.sounds.info_asked = None;
+            state.sounds.info_at = Some(Instant::now());
+            state.sounds.info_generation = state.hub.generation();
+            if let Ok(DiskReply::Info(info)) = result {
+                state.sounds.info = Some(info);
+            }
+        }
+        None if asked.elapsed() >= INFO_TIMEOUT => state.sounds.info_asked = None,
+        None => {}
+    }
+}
+
+/// Ask for the disk info when the tab shows and the last one is old or from another engine.
+fn want_info(state: &mut State, snap: &Snapshot, busy: bool) {
+    let tab = &state.sounds;
+    let ready = matches!(snap.status, Some(Status::Ready { .. })) && state.card == CardMode::VSynth;
+    let outdated = tab.info_generation != state.hub.generation() || tab.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY);
+    if ready && !busy && tab.info_asked.is_none() && outdated && state.hub.request_disk_info() {
+        state.sounds.info_asked = Some(Instant::now());
+    }
+    if state.sounds.info_generation != state.hub.generation() && state.sounds.info_asked.is_none() {
+        state.sounds.info = None;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting operations
+// ---------------------------------------------------------------------------------------------
+
+/// Send `request` as `job`, or note that the synth is not running.
+fn start_flow(state: &mut State, job: Job, request: FlowRequest) {
+    let place = job.place();
+    // A result nobody waits for any more must not be read as this flow's.
+    while state.hub.take_flow_result().is_some() {}
+    if state.hub.run_flow(request) {
+        state.sounds.running = Some(Running { job, generation: state.hub.generation() });
+    } else {
+        state.sounds.set_note(place, "The synth is not running.", true);
+    }
+}
+
+/// The files a dialog returned.
+fn picked_files(state: &mut State, dialog: &Dialog, paths: &[PathBuf]) {
+    let place = dialog.place();
+    let result = match *dialog {
+        Dialog::LoadSamples => load_samples(state, paths),
+        Dialog::SavePreset => save_folder(&paths[0]).map(|(dir, name)| {
+            let request = FlowRequest::ExportPatch { source: PatchSource::EditBuffer, name: Some(name), save_first: true };
+            start_flow(state, Job::SavePreset { dir }, request);
+        }),
+        Dialog::LoadPreset { slot } => load_preset(state, &paths[0], slot),
+        Dialog::SaveProject => save_folder(&paths[0]).map(|(dir, _)| {
+            start_flow(state, Job::SaveProject { dir }, FlowRequest::ExportProject { save_first: true });
+        }),
+        Dialog::LoadProject => {
+            state.sounds.confirm = Some(Confirm::LoadProject(paths[0].clone()));
+            Ok(())
+        }
+        Dialog::NewCard { size_bytes } => {
+            let path = with_extension(&paths[0], "img");
+            if path.exists() {
+                Err(format!("{} already exists; choose another name.", file_name(&path)))
+            } else {
+                card_swap(state, CardJob::New, |hub| hub.create_pc_card(&path, size_bytes));
+                Ok(())
+            }
+        }
+        Dialog::ChooseCard => {
+            let path = paths[0].clone();
+            card_swap(state, CardJob::Choose, |hub| hub.insert_pc_card(&path));
+            Ok(())
+        }
+    };
+    if let Err(text) = result {
+        state.sounds.set_note(place, text, true);
+    }
+}
+
+/// Read the chosen audio files and import them.
+fn load_samples(state: &mut State, paths: &[PathBuf]) -> Result<(), String> {
+    let paths = paths.to_vec();
+    start_io(state, Io::ReadSamples { files: paths.len() }, move || {
+        IoDone::Samples(paths.iter().map(|path| read_audio(path)).collect())
+    })
+}
+
+/// Run `work` on a helper thread as the running operation; its result is taken by [`poll`].
+fn start_io(state: &mut State, io: Io, work: impl FnOnce() -> IoDone + Send + 'static) -> Result<(), String> {
+    let handle = std::thread::Builder::new()
+        .name("vxt-sounds-io".into())
+        .spawn(work)
+        .map_err(|e| format!("Could not start the file work: {e}"))?;
+    state.sounds.running = Some(Running { job: Job::Io { io, handle }, generation: state.hub.generation() });
+    Ok(())
+}
+
+/// What follows a helper thread's file work.
+fn io_done(state: &mut State, io: Io, done: IoDone) {
+    let result = match (io, done) {
+        (Io::ReadSamples { files }, IoDone::Samples(read)) => {
+            read.map(|audio| start_flow(state, Job::Import { files }, FlowRequest::ImportSamples(audio))).map_err(|e| (Place::Samples, e))
+        }
+        (Io::ReadPreset { slot, body }, IoDone::Preset(read)) => match read {
+            Ok(Some(files)) => {
+                start_flow(state, Job::LoadPreset, FlowRequest::LoadPreset { files, slot: slot.saturating_sub(1) });
+                Ok(())
+            }
+            Ok(None) => load_patch_alone(state, slot, body).map_err(|e| (Place::Preset, e)),
+            Err(e) => Err((Place::Preset, e)),
+        },
+        (Io::ReadProject { name }, IoDone::Project(read)) => match read {
+            Ok(files) if files.is_empty() => {
+                Err((Place::Project, format!("{name} has no Patch/*.p00, Wave/*.wav or *.s00 files. Nothing was loaded.")))
+            }
+            Ok(files) => {
+                start_flow(state, Job::LoadProject { name }, FlowRequest::LoadProject { files, discard_unsaved: true });
+                Ok(())
+            }
+            Err(e) => Err((Place::Project, e)),
+        },
+        (Io::Write { place, text, .. }, IoDone::Written(written)) => match written {
+            Ok(()) => {
+                state.sounds.set_note(place, text, false);
+                Ok(())
+            }
+            Err(e) => Err((place, e)),
+        },
+        (io, done) => Err((Place::Samples, format!("Unexpected file work result: {io:?} {done:?}"))),
+    };
+    if let Err((place, text)) = result {
+        state.sounds.set_note(place, text, true);
+    }
+}
+
+/// One audio file, refused unread when it is far too large for the synth.
+fn read_audio(path: &Path) -> Result<AudioFile, String> {
+    let name = file_name(path);
+    let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
+    if size > MAX_AUDIO_FILE {
+        return Err(format!("{name} is too large for the synth's sample memory ({}).", megabytes(size)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    Ok(AudioFile { name, bytes })
+}
+
+/// LOAD PRESET…: the `.p00` with the samples of its project folder through the OS, or alone
+/// through the `.p00` loader when the folder has no samples.
+fn load_preset(state: &mut State, path: &Path, slot: u16) -> Result<(), String> {
+    let parsed = read_p00(path)?;
+    let path = path.to_path_buf();
+    start_io(state, Io::ReadPreset { slot, body: parsed.body }, move || {
+        IoDone::Preset(preset_files(&path).map_err(|e| format!("{}: {e}", file_name(&path))))
+    })
+}
+
+/// A `.p00` whose folder has no samples, through the `.p00` loader, into `slot` (1-based).
+fn load_patch_alone(state: &mut State, slot: u16, body: Vec<u8>) -> Result<(), String> {
+    // Drop a result an earlier load left, so it is not read as this one's.
+    let _ = state.hub.take_patch_load();
+    if !state.hub.load_patches(vec![PatchFile { slot: slot.saturating_sub(1), body }]) {
+        return Err("The synth is not running.".to_owned());
+    }
+    let job = Job::LoadPatch { slot, since: Instant::now() };
+    state.sounds.running = Some(Running { job, generation: state.hub.generation() });
+    Ok(())
+}
+
+/// The preset folder of `p00`, when it sits in a project's `Patch` folder whose `Wave` folder has
+/// audio files: the patch and every sample, by their paths in the folder. `None` otherwise.
+fn preset_files(p00: &Path) -> std::io::Result<Option<Vec<ProjectFile>>> {
+    let Some(patch_dir) = p00.parent().filter(|dir| is_named(dir, PATCH_DIR)) else { return Ok(None) };
+    let Some(wave_dir) = patch_dir.parent().and_then(|project| sub_dir(project, WAVE_DIR)) else { return Ok(None) };
+    let waves = read_folder(&wave_dir, WAVE_DIR, is_audio)?;
+    if waves.is_empty() {
+        return Ok(None);
+    }
+    let mut files = vec![ProjectFile { path: format!("{PATCH_DIR}/{}", file_name(p00)), bytes: std::fs::read(p00)? }];
+    files.extend(waves);
+    Ok(Some(files))
+}
+
+/// The files of a `.prj` folder the synth reads: `Patch/*.p00`, `Wave/*.wav|aif|aiff` and the
+/// settings files (`*.s00`) at its root.
+fn project_files(dir: &Path) -> std::io::Result<Vec<ProjectFile>> {
+    let mut files = read_folder(dir, "", |name| has_extension(name, &["s00"]))?;
+    if let Some(patches) = sub_dir(dir, PATCH_DIR) {
+        files.extend(read_folder(&patches, PATCH_DIR, |name| has_extension(name, &["p00"]))?);
+    }
+    if let Some(waves) = sub_dir(dir, WAVE_DIR) {
+        files.extend(read_folder(&waves, WAVE_DIR, is_audio)?);
+    }
+    Ok(files)
+}
+
+/// The files of `dir` whose names pass `keep`, as project files under `prefix` (`""` for the root).
+fn read_folder(dir: &Path, prefix: &str, keep: fn(&str) -> bool) -> std::io::Result<Vec<ProjectFile>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_file() || !keep(&name) || name.starts_with('.') {
+            continue;
+        }
+        let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+        files.push(ProjectFile { path, bytes: std::fs::read(entry.path())? });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn is_audio(name: &str) -> bool {
+    has_extension(name, &["wav", "aif", "aiff"])
+}
+
+fn has_extension(name: &str, extensions: &[&str]) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+fn is_named(dir: &Path, name: &str) -> bool {
+    dir.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+}
+
+/// The subfolder `name` of `dir`, in any letter case.
+fn sub_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|entry| entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|entry| entry.path())
+}
+
+/// The new `.prj` folder a save dialog named, and the name without `.prj`. Refused when it exists.
+fn save_folder(path: &Path) -> Result<(PathBuf, String), String> {
+    let dir = with_extension(path, "prj");
+    let name = dir.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).unwrap_or_default();
+    if name.is_empty() {
+        return Err("Give the folder a name.".to_owned());
+    }
+    if dir.exists() {
+        return Err(format!("{} already exists; choose another name. Nothing was written.", file_name(&dir)));
+    }
+    Ok((dir, name))
+}
+
+/// `path` with the extension `ext` added unless it has it (in any case).
+fn with_extension(path: &Path, ext: &str) -> PathBuf {
+    if has_extension(&file_name(path), &[ext]) {
+        path.to_path_buf()
+    } else {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(ext);
+        PathBuf::from(name)
+    }
+}
+
+/// Write an exported folder into `dir`, which must not exist yet.
+fn write_export(dir: &Path, export: &vxt_engine::disk::Export) -> Result<(), String> {
+    let name = file_name(dir);
+    if dir.exists() {
+        return Err(format!("{name} appeared while saving; nothing was written."));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
+    export.write_to(dir).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Send a card operation; a card in the slot is ejected first, so NEW CARD… and CHOOSE… swap it.
+fn card_swap(state: &mut State, job: CardJob, send: impl FnOnce(&crate::hub::Hub) -> bool) {
+    // Results of nobody's operation must not be read as this one's.
+    while state.hub.take_pc_card_result().is_some() {}
+    let mut results_left = 0;
+    if state.hub.pc_card_status().path.is_some() {
+        if !state.hub.eject_pc_card() {
+            state.sounds.set_note(Place::Card, "The synth is not running.", true);
+            return;
+        }
+        results_left += 1;
+    }
+    if send(&state.hub) {
+        results_left += 1;
+    } else if results_left == 0 {
+        state.sounds.set_note(Place::Card, "The synth is not running.", true);
+        return;
+    }
+    let job = Job::Card { job, results_left, first_error: None };
+    state.sounds.running = Some(Running { job, generation: state.hub.generation() });
+}
+
+fn eject(state: &mut State) {
+    state.sounds.begin();
+    while state.hub.take_pc_card_result().is_some() {}
+    if state.hub.eject_pc_card() {
+        let job = Job::Card { job: CardJob::Eject, results_left: 1, first_error: None };
+        state.sounds.running = Some(Running { job, generation: state.hub.generation() });
+    } else {
+        state.sounds.set_note(Place::Card, "The synth is not running.", true);
+    }
+}
+
+fn confirmed_load_project(state: &mut State, dir: &Path) {
+    let name = file_name(dir);
+    let dir = dir.to_path_buf();
+    let label = name.clone();
+    if let Err(e) = start_io(state, Io::ReadProject { name }, move || {
+        IoDone::Project(project_files(&dir).map_err(|e| format!("{label}: {e}")))
+    }) {
+        state.sounds.set_note(Place::Project, e, true);
+    }
+}
+
+fn confirmed_reset(state: &mut State) {
+    if state.hub.reset_to_factory() {
+        state.sounds.info = None;
+        state.sounds.info_at = None;
+        // The new engine has the factory patches: names and panel state are read again.
+        state.catalog = None;
+        state.native_ui.reset();
+        state.sounds.set_note(Place::Reset, "Reset to the factory state. The synth is starting again.", false);
+    } else {
+        state.sounds.set_note(Place::Reset, "Choose the OS package first.", true);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------------------------
+
+fn card_result(state: &mut State, result: &CardFileResult) {
+    let Some(Running { job: Job::Card { results_left, first_error, .. }, .. }) = state.sounds.running.as_mut() else {
+        return;
+    };
+    *results_left = results_left.saturating_sub(1);
+    let ok_text = match result {
+        Ok(reply) => Some(card_note(reply)),
+        Err(e) => {
+            first_error.get_or_insert_with(|| capitalise(&e.to_string()));
+            None
+        }
+    };
+    if *results_left > 0 {
+        return;
+    }
+    let error = first_error.take();
+    state.sounds.running = None;
+    state.sounds.info_at = None;
+    match (error, ok_text) {
+        (Some(error), _) => state.sounds.set_note(Place::Card, error, true),
+        (None, text) => state.sounds.set_note(Place::Card, text.unwrap_or_default(), false),
+    }
+}
+
+/// What a card operation did, for the PC CARD row.
+fn card_note(reply: &CardFileReply) -> String {
+    match reply {
+        CardFileReply::Created { path, size_bytes } => {
+            format!("Created a {} card, {}, and inserted it.", card_size_label(*size_bytes), file_name(path))
+        }
+        CardFileReply::Inserted { path, size_bytes } => {
+            format!("Inserted {} ({}).", file_name(path), card_size_label(*size_bytes))
+        }
+        CardFileReply::Ejected { path } => format!("Ejected {}. The file holds all the synth wrote to it.", file_name(path)),
+    }
+}
+
+fn flow_result(state: &mut State, job: Job, result: FlowResult) {
+    let place = job.place();
+    let current = state.sounds.info.as_ref().and_then(|info| info.current.clone());
+    let reply = match result {
+        Ok(reply) => reply,
+        Err(e) => {
+            state.sounds.set_note(place, capitalise(&e.to_string()), true);
+            return;
+        }
+    };
+    let (text, error) = match (job, reply) {
+        (Job::Import { .. }, FlowReply::Imported(waves)) => {
+            state.sounds.offer_save = !waves.is_empty();
+            (imported_note(&waves, current.as_ref()), false)
+        }
+        (Job::SaveToDisk, FlowReply::Saved) => (format!("Saved the samples on {}.", disk_name(current.as_ref())), false),
+        (Job::LoadPreset, FlowReply::PresetLoaded { slot, waves, .. }) => {
+            state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
+            (preset_note(slot, &waves), false)
+        }
+        (Job::SavePreset { dir } | Job::SaveProject { dir }, FlowReply::Exported { export, saved_first }) => {
+            let text = exported_note(&dir, &export, saved_first, current.as_ref());
+            let io = Io::Write { place, name: file_name(&dir), text };
+            match start_io(state, io, move || IoDone::Written(write_export(&dir, &export))) {
+                Ok(()) => return,
+                Err(e) => (e, true),
+            }
+        }
+        (Job::LoadProject { name }, FlowReply::ProjectLoaded(load)) => {
+            state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
+            project_note(&name, &load)
+        }
+        (_, reply) => (format!("Unexpected answer from the synth: {reply:?}"), true),
+    };
+    state.sounds.set_note(place, text, error);
+}
+
+/// After an import: the numbers and names, and where the samples are kept.
+fn imported_note(waves: &[ImportedWave], current: Option<&DiskTarget>) -> String {
+    if waves.is_empty() {
+        return "No samples were imported.".to_owned();
+    }
+    let list = waves.iter().map(|w| format!("{:03} {}", w.number, w.name)).collect::<Vec<_>>().join(", ");
+    let (subject, object) = if waves.len() == 1 { ("It is", "it") } else { ("They are", "them") };
+    format!(
+        "Loaded {}: {list}. {subject} saved with the DAW project. SAVE TO DISK also keeps {object} on {}.",
+        plural(waves.len(), "sample", "samples"),
+        disk_name(current)
+    )
+}
+
+/// After SAVE PRESET… or SAVE PROJECT…: the folder and what it holds.
+fn exported_note(dir: &Path, export: &vxt_engine::disk::Export, saved_first: bool, current: Option<&DiskTarget>) -> String {
+    let patches = export.files.iter().filter(|f| f.path.starts_with(&format!("{PATCH_DIR}/"))).count();
+    let samples = export.files.iter().filter(|f| f.path.starts_with(&format!("{WAVE_DIR}/")) && is_audio(&f.path)).count();
+    let mut text = format!(
+        "Saved {} ({} and {}).",
+        file_name(dir),
+        plural(patches, "patch", "patches"),
+        plural(samples, "sample", "samples")
+    );
+    if saved_first {
+        let _ = write!(text, " New samples were saved on {} first.", disk_name(current));
+    }
+    if !export.missing_waves.is_empty() {
+        let one = export.missing_waves.len() == 1;
+        let _ = write!(
+            text,
+            " It plays {} {} this synth does not have, so {} silent there.",
+            if one { "sample" } else { "samples" },
+            numbers(&export.missing_waves),
+            if one { "that one is" } else { "those are" }
+        );
+    }
+    text
+}
+
+/// After LOAD PRESET… with samples.
+fn preset_note(slot: u16, waves: &[ImportedWave]) -> String {
+    let slot = slot + 1;
+    if waves.is_empty() {
+        return format!("Loaded the preset into patch {slot:03}.");
+    }
+    let list = waves.iter().map(|w| format!("{:03} {}", w.number, w.name)).collect::<Vec<_>>().join(", ");
+    format!(
+        "Loaded the preset into patch {slot:03} with {}: {list}. {} saved with the DAW project.",
+        plural(waves.len(), "sample", "samples"),
+        if waves.len() == 1 { "It is" } else { "They are" }
+    )
+}
+
+/// After LOAD PROJECT…, and whether it is an error (samples the synth did not take).
+fn project_note(name: &str, load: &ProjectLoad) -> (String, bool) {
+    let mut text = format!(
+        "Loaded {name} ({} and {}).",
+        plural(load.staged.patches.len(), "patch", "patches"),
+        plural(load.loaded_waves.len(), "sample", "samples")
+    );
+    if !load.missing_waves.is_empty() {
+        let _ = write!(text, " The synth did not load {}.", numbers(&load.missing_waves));
+    }
+    (text, !load.missing_waves.is_empty())
+}
+
+/// After a lone `.p00` load into `slot` (1-based).
+fn patch_note(slot: u16, result: PatchLoadResult) -> (String, bool) {
+    match result {
+        PatchLoadResult::Loaded(_) => (format!("Loaded the patch into {slot:03}. Its folder has no samples."), false),
+        PatchLoadResult::NotVSynth => ("Switch V-CARD to V-Synth to load presets.".to_owned(), true),
+        PatchLoadResult::UnknownLayout => {
+            ("This OS keeps its patches where the plugin does not expect them. Nothing was loaded.".to_owned(), true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Words and numbers
+// ---------------------------------------------------------------------------------------------
+
+/// The PRESET slot (1-based) when the user has not set one: the patch selected now if it is a user
+/// patch (0-based `current`), else 1.
+fn default_slot(current: Option<u16>) -> u16 {
+    current.filter(|&n| n < 512).map_or(1, |n| n + 1)
+}
+
+/// Where the open project lives, for messages.
+fn disk_name(current: Option<&DiskTarget>) -> String {
+    match current {
+        Some(target) if target.backing == Backing::Card => format!("the PC card ({})", target.name()),
+        _ => "the synth's internal disk".to_owned(),
+    }
+}
+
+/// Where loaded samples go, as the SAMPLES row shows it after "Into".
+fn place_name(current: Option<&DiskTarget>) -> String {
+    match current {
+        Some(target) if target.backing == Backing::Card => format!("card project {}", target.name()),
+        _ => "the internal project".to_owned(),
+    }
+}
+
+/// The SAMPLES row's text beside LOAD SAMPLES…: where samples go and that disk's free space.
+fn destination(current: Option<&DiskTarget>, free: Option<u64>) -> String {
+    match free {
+        Some(free) => format!("Into {} \u{00B7} {} free", place_name(current), megabytes(free)),
+        None => format!("Into {}", place_name(current)),
+    }
+}
+
+/// Megabytes with one decimal as the synth's Disk screens count them (MiB, shown as "MB"), like the
+/// engine's messages: a fresh internal disk shows 18.7 MB free here and on the synth.
+#[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
+}
+
+/// A card size as NEW CARD… names it (MiB and GiB, shown as "MB" and "GB").
+fn card_size_label(bytes: u64) -> String {
+    if bytes >= 1 << 30 && bytes.is_multiple_of(1 << 30) {
+        format!("{} GB", bytes >> 30)
+    } else {
+        format!("{} MB", bytes >> 20)
+    }
+}
+
+/// Free sample memory as seconds of mono 44.1 kHz audio and megabytes.
+#[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+fn sample_memory_text(bytes: u64) -> String {
+    format!("{:.1} s \u{00B7} {}", bytes as f64 / MONO_BYTES_PER_SECOND, megabytes(bytes))
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    match n {
+        0 => format!("no {many}"),
+        1 => format!("1 {one}"),
+        _ => format!("{n} {many}"),
+    }
+}
+
+fn numbers(list: &[u16]) -> String {
+    list.iter().map(|n| format!("{n:03}")).collect::<Vec<_>>().join(", ")
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The engine's lower-case messages as a sentence.
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    out.push_str(chars.as_str());
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+/// A file name that is safe to offer in a save dialog.
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name.chars().map(|c| if "/\\:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() { "Preset".to_owned() } else { cleaned.to_owned() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The rows below PATCHES on the SOUNDS tab.
+pub(super) fn rows(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    let card_status = state.hub.pc_card_status();
+    let busy = is_busy(state, &card_status);
+    want_info(state, snap, busy);
+    let vsynth = state.card == CardMode::VSynth;
+
+    rule(ui);
+    samples_row(ui, state, busy, vsynth, &card_status);
+    ui.add_space(10.0);
+    preset_row(ui, state, busy, vsynth);
+    ui.add_space(10.0);
+    project_row(ui, state, busy, vsynth);
+    rule(ui);
+    card_row(ui, state, busy, &card_status);
+    rule(ui);
+    memory_row(ui, state, &card_status);
+    rule(ui);
+    reset_row(ui, state, busy);
+}
+
+/// Whether an operation of this tab (or another load that shares the engine's answers) runs or
+/// waits for a dialog.
+fn is_busy(state: &State, card: &CardStatus) -> bool {
+    state.sounds.running.is_some()
+        || state.sounds.dialog_place().is_some()
+        || state.hub.flow_busy()
+        || card.busy
+        || state.p00_load.is_some()
+        || state.syx.loading
+}
+
+/// Whether SOUNDS holds the engine: the PATCHES row's loaders wait while it does.
+pub(super) fn holds_engine(state: &State) -> bool {
+    state.sounds.running.is_some() || state.sounds.dialog_place().is_some() || state.hub.flow_busy()
+}
+
+/// The buttons of a row, left to right, 20 pt high.
+fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), add);
+}
+
+/// Small text in the control column, wrapped.
+fn small(ui: &mut egui::Ui, text: &str, colour: egui::Color32) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).font(theme::font_ui(ui.painter(), 11.0)).color(colour));
+}
+
+/// One line of text right of a row's buttons, cut to the room left. The hover text, if any (else
+/// the whole text when it was cut), shows on it.
+fn side_text(ui: &mut egui::Ui, text: &str, hover: Option<String>) {
+    let font = theme::font_ui(ui.painter(), 11.0);
+    let room = ui.available_width().max(0.0);
+    let shown = kit::ellipsize(ui.painter(), &font, text, room);
+    let width = kit::text_width(ui.painter(), &font, &shown);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, &shown, font, theme::INK_SEC);
+    match hover {
+        Some(hover) => {
+            response.on_hover_text(hover);
+        }
+        None if shown != text => {
+            response.on_hover_text(text);
+        }
+        None => {}
+    }
+}
+
+/// The progress line or the note of `place`, under its row.
+fn status(ui: &mut egui::Ui, state: &State, place: Place) {
+    if let Some(running) = state.sounds.running.as_ref().filter(|r| r.job.place() == place) {
+        small(ui, &running.job.progress(), theme::ACCENT);
+    } else if state.sounds.dialog_place() == Some(place) {
+        small(ui, "Waiting for the file dialog\u{2026}", theme::INK_SEC);
+    } else if let Some(note) = state.sounds.note.as_ref().filter(|n| n.place == place) {
+        small(ui, &note.text, if note.error { DOT_ERROR } else { theme::INK_SEC });
+    }
+}
+
+/// CONFIRM and CANCEL under a question. Returns `Some(true)` on CONFIRM, `Some(false)` on CANCEL.
+/// CONFIRM waits while another operation runs.
+fn confirm_buttons(ui: &mut egui::Ui, question: &str, busy: bool) -> Option<bool> {
+    small(ui, question, theme::INK);
+    ui.add_space(4.0);
+    let mut answer = None;
+    buttons(ui, |ui| {
+        if outline_button(ui, "CONFIRM", !busy) {
+            answer = Some(true);
+        }
+        ui.add_space(8.0);
+        if outline_button(ui, "CANCEL", true) {
+            answer = Some(false);
+        }
+    });
+    answer
+}
+
+fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, card: &CardStatus) {
+    row(ui, "SAMPLES", |ui| {
+        buttons(ui, |ui| {
+            if outline_button(ui, "LOAD SAMPLES\u{2026}", !busy && vsynth) {
+                state.sounds.open(Dialog::LoadSamples, || {
+                    Box::pin(
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Load samples (WAV or AIFF; select several to load them all)")
+                            .add_filter("Audio (.wav, .aif, .aiff)", &["wav", "WAV", "aif", "AIF", "aiff", "AIFF"])
+                            .pick_files(),
+                    )
+                });
+            }
+            ui.add_space(10.0);
+            let current = state.sounds.info.as_ref().and_then(|info| info.current.clone());
+            let free = match &current {
+                Some(target) if target.backing == Backing::Card => card.free_bytes,
+                _ => state.sounds.info.as_ref().map(|info| info.free_bytes),
+            };
+            side_text(ui, &destination(current.as_ref(), free), None);
+        });
+        if !vsynth {
+            small(ui, "Switch V-CARD to V-Synth to load samples, presets and projects.", theme::INK_SEC);
+        }
+        status(ui, state, Place::Samples);
+        if state.sounds.offer_save && state.sounds.running.is_none() {
+            ui.add_space(4.0);
+            if outline_button(ui, "SAVE TO DISK", !busy) {
+                state.sounds.begin();
+                start_flow(state, Job::SaveToDisk, FlowRequest::SaveProject);
+            }
+        }
+    });
+}
+
+fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
+    let current = state.native_ui.has_state.then_some(state.native_ui.local.patch_num);
+    let patch_name = state.native_ui.has_state.then(|| state.native_ui.local.patch_name.clone());
+    row(ui, "PRESET", |ui| {
+        buttons(ui, |ui| {
+            if outline_button(ui, "SAVE PRESET\u{2026}", !busy && vsynth) {
+                let name = safe_file_name(patch_name.as_deref().unwrap_or("Preset"));
+                state.sounds.open(Dialog::SavePreset, move || {
+                    Box::pin(async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Save the preset as a folder (the patch and its samples)")
+                            .set_file_name(format!("{name}.prj"))
+                            .save_file()
+                            .await
+                            .map(|h| vec![h])
+                    })
+                });
+            }
+            ui.add_space(8.0);
+            let slot = state.sounds.slot.unwrap_or_else(|| default_slot(current));
+            if outline_button(ui, "LOAD PRESET\u{2026}", !busy && vsynth) {
+                state.sounds.open(Dialog::LoadPreset { slot }, || {
+                    Box::pin(async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Load a preset (.p00; the samples in its folder come with it)")
+                            .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
+                            .pick_file()
+                            .await
+                            .map(|h| vec![h])
+                    })
+                });
+            }
+            ui.add_space(8.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 20.0), Sense::hover());
+            let _ = kit::spaced_label(ui.painter(), rect.right_center(), Align2::RIGHT_CENTER, "INTO", 8.0, 1.2, theme::INK_MUTED);
+            ui.add_space(4.0);
+            let mut value = slot;
+            let field = ui.add_enabled(
+                !busy && vsynth,
+                egui::DragValue::new(&mut value).range(1..=512).speed(0.2).custom_formatter(|n, _| format!("{n:03}")),
+            );
+            if field.changed() {
+                state.sounds.slot = Some(value);
+            }
+            field.on_hover_text("The patch number LOAD PRESET\u{2026} writes into (001\u{2013}512)");
+        });
+        status(ui, state, Place::Preset);
+    });
+}
+
+fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
+    row(ui, "PROJECT", |ui| {
+        buttons(ui, |ui| {
+            if outline_button(ui, "SAVE PROJECT\u{2026}", !busy && vsynth) {
+                state.sounds.open(Dialog::SaveProject, || {
+                    Box::pin(async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Save the whole project as a folder (512 patches and the samples)")
+                            .set_file_name("Project.prj")
+                            .save_file()
+                            .await
+                            .map(|h| vec![h])
+                    })
+                });
+            }
+            ui.add_space(8.0);
+            if outline_button(ui, "LOAD PROJECT\u{2026}", !busy && vsynth) {
+                state.sounds.open(Dialog::LoadProject, || {
+                    Box::pin(async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Load a project folder (.prj)")
+                            .pick_folder()
+                            .await
+                            .map(|h| vec![h])
+                    })
+                });
+            }
+        });
+        if let Some(Confirm::LoadProject(dir)) = state.sounds.confirm.clone() {
+            let question = format!(
+                "Load {}? It replaces all 512 user patches and the samples in the synth's memory. \
+                 Unsaved edits and samples not saved on the synth's disk are lost.",
+                file_name(&dir)
+            );
+            match confirm_buttons(ui, &question, busy) {
+                Some(true) => {
+                    state.sounds.confirm = None;
+                    confirmed_load_project(state, &dir);
+                }
+                Some(false) => state.sounds.confirm = None,
+                None => {}
+            }
+        }
+        status(ui, state, Place::Project);
+    });
+}
+
+fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus) {
+    row(ui, "PC CARD", |ui| {
+        let text = match &card.path {
+            Some(path) => {
+                let free = card.free_bytes.map_or_else(String::new, |free| format!(" \u{00B7} {} free", megabytes(free)));
+                format!("{} \u{00B7} {}{free}", file_name(path), card_size_label(card.size_bytes))
+            }
+            None => "No card".to_owned(),
+        };
+        let hover = card.path.as_ref().map(|path| path.display().to_string());
+        buttons(ui, |ui| side_text(ui, &text, hover));
+        ui.add_space(4.0);
+        buttons(ui, |ui| {
+            if outline_button(ui, "NEW CARD\u{2026}", !busy) {
+                state.sounds.begin();
+                state.sounds.new_card = Some(DEFAULT_CARD_SIZE);
+            }
+            ui.add_space(8.0);
+            if outline_button(ui, "CHOOSE\u{2026}", !busy) {
+                state.sounds.open(Dialog::ChooseCard, || {
+                    Box::pin(async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose a card image file")
+                            .add_filter("Card image (.img)", &["img", "IMG"])
+                            .pick_file()
+                            .await
+                            .map(|h| vec![h])
+                    })
+                });
+            }
+            ui.add_space(8.0);
+            if outline_button(ui, "EJECT", !busy && card.path.is_some()) {
+                eject(state);
+            }
+        });
+        if let Some(index) = state.sounds.new_card {
+            ui.add_space(6.0);
+            let labels: Vec<String> = CARD_SIZES.iter().map(|(_, label)| (*label).to_owned()).collect();
+            if let Some(i) = segment_row(ui, "new_card_size", &labels, index) {
+                state.sounds.new_card = Some(i);
+            }
+            ui.add_space(4.0);
+            buttons(ui, |ui| {
+                if outline_button(ui, "SAVE AS\u{2026}", true) {
+                    let size_bytes = CARD_SIZES[state.sounds.new_card.unwrap_or(DEFAULT_CARD_SIZE)].0;
+                    state.sounds.open(Dialog::NewCard { size_bytes }, || {
+                        Box::pin(async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Save the new card image file")
+                                .set_file_name("V-Synth Card.img")
+                                .save_file()
+                                .await
+                                .map(|h| vec![h])
+                        })
+                    });
+                }
+                ui.add_space(8.0);
+                if outline_button(ui, "CANCEL", true) {
+                    state.sounds.new_card = None;
+                }
+            });
+        }
+        status(ui, state, Place::Card);
+        if let Some(error) = card.last_error.as_deref()
+            && state.sounds.note.as_ref().is_none_or(|n| n.place != Place::Card)
+            && state.sounds.running.is_none()
+        {
+            small(ui, &capitalise(error), DOT_ERROR);
+        }
+        small(
+            ui,
+            "The card is a file on this computer, not part of the DAW project: keep it with the project's files.",
+            theme::INK_MUTED,
+        );
+    });
+}
+
+fn memory_row(ui: &mut egui::Ui, state: &State, card: &CardStatus) {
+    let info = state.sounds.info.as_ref();
+    let samples = info.and_then(|i| i.sample_free).map_or_else(|| "\u{2013}".to_owned(), sample_memory_text);
+    let current = info.and_then(|i| i.current.clone());
+    let free = match &current {
+        Some(target) if target.backing == Backing::Card => card.free_bytes,
+        _ => info.map(|i| i.free_bytes),
+    };
+    let disk = free.map_or_else(|| "\u{2013}".to_owned(), megabytes);
+    row(ui, "MEMORY", |ui| {
+        ui.columns(2, |cols| {
+            readout(
+                &mut cols[0],
+                "SAMPLE MEMORY",
+                &samples,
+                Some("Free sample memory as the synth counts it: seconds of mono 44.1 kHz audio (about half that in stereo)".to_owned()),
+            );
+            readout(&mut cols[1], "DISK FREE", &disk, Some(format!("Free space on {}", disk_name(current.as_ref()))));
+        });
+    });
+}
+
+fn reset_row(ui: &mut egui::Ui, state: &mut State, busy: bool) {
+    row(ui, "RESET", |ui| {
+        buttons(ui, |ui| {
+            if outline_button(ui, "RESET TO FACTORY\u{2026}", !busy && state.sounds.confirm != Some(Confirm::Reset)) {
+                state.sounds.begin();
+                state.sounds.confirm = Some(Confirm::Reset);
+            }
+        });
+        if state.sounds.confirm == Some(Confirm::Reset) {
+            let question = "Reset this instance to the factory state? Its patches, samples and every edit in it are lost. \
+                            The PC card file is kept.";
+            match confirm_buttons(ui, question, busy) {
+                Some(true) => {
+                    state.sounds.confirm = None;
+                    confirmed_reset(state);
+                }
+                Some(false) => state.sounds.confirm = None,
+                None => {}
+            }
+        }
+        status(ui, state, Place::Reset);
+    });
+}
+
+/// Keeps the card size bounds in view of the size choices (checked in the tests).
+const _: () = assert!(CARD_SIZES[0].0 >= MIN_CARD_BYTES && CARD_SIZES[4].0 <= MAX_CARD_BYTES);
+const _: () = assert!(CARD_SIZES[DEFAULT_CARD_SIZE].0 == DEFAULT_CARD_BYTES);
+
+#[cfg(test)]
+mod tests;
