@@ -381,3 +381,66 @@ fn removing_waves_removes_only_the_named_files_present() {
     assert_eq!(removed, ["225 Old Pad.wav"]);
     assert_eq!(names(&mut img, &wave_dir(PRJ)), ["001 DLP-Crenshaw.w00", "002 DLP-Sheryl.w00", "003 DLP-Flutterz.w00"]);
 }
+
+/// What a card job sees in RAM: no samples, the given current project.
+fn card_view(current: Option<DiskTarget>) -> RamView {
+    RamView { layout: layout(), ram: SampleRam::default(), patch: None, slots: Vec::new(), current }
+}
+
+#[test]
+fn a_card_edit_comes_back_as_the_changed_blocks_only() {
+    let mut img = stock_disk();
+    let project = DiskTarget::card("INTERNAL");
+    assert_eq!(project.project, "INTERNAL.prj");
+    let request = DiskRequest::RemoveWaves(vec!["225 Old Pad.wav".into()]);
+    let out = run(&project.project, &request, VolumeCopy::Card { image: img.clone() }, &card_view(None));
+    assert_eq!(out.result, Ok(DiskReply::WavesRemoved(vec!["225 Old Pad.wav".into()])));
+    let Some(VolumeChange::Card(runs)) = out.change else { panic!("expected the card's changed blocks") };
+    let changed: usize = runs.iter().map(|r| r.data.len()).sum();
+    assert!(changed > 0 && changed <= 4 * CARD_BLOCK, "{changed} bytes changed");
+    for r in &runs {
+        assert_eq!(r.offset as usize % CARD_BLOCK, 0);
+        img[r.offset as usize..r.offset as usize + r.data.len()].copy_from_slice(&r.data);
+    }
+    assert!(!names(&mut img, &wave_dir(PRJ)).iter().any(|n| n.starts_with("225")));
+
+    // A read changes nothing and carries the current project.
+    let current = Some(DiskTarget::card("My Song"));
+    let out = run(&project.project, &DiskRequest::Info, VolumeCopy::Card { image: img }, &card_view(current.clone()));
+    assert!(out.change.is_none());
+    let Ok(DiskReply::Info(info)) = out.result else { panic!("expected info") };
+    assert_eq!(info.current, current);
+}
+
+#[test]
+fn a_card_change_lands_in_the_inserted_card_and_is_written_back() {
+    let img = stock_disk();
+    let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+    m.board.log_new_io = false;
+    m.insert_card(img.clone()).expect("insert");
+    let _ = m.take_card_writes();
+    let change = VolumeChange::Card(vec![machine::pccard::CardWrite { offset: 0x4000, data: vec![0xAB; CARD_BLOCK] }]);
+    assert!(change.apply(&mut m));
+    assert!(m.card().unwrap().image()[0x4000..0x5000].iter().all(|&b| b == 0xAB));
+    let writes = m.take_card_writes();
+    assert_eq!(writes.iter().map(|w| w.data.len()).sum::<usize>(), CARD_BLOCK);
+    // Past the end of the card: none of it.
+    let beyond = VolumeChange::Card(vec![
+        machine::pccard::CardWrite { offset: 0, data: vec![1; 512] },
+        machine::pccard::CardWrite { offset: img.len() as u64, data: vec![1; 512] },
+    ]);
+    assert!(!beyond.apply(&mut m));
+    assert_eq!(m.card().unwrap().image()[..512], img[..512]);
+}
+
+#[test]
+fn the_current_project_is_read_from_the_os_path() {
+    let parse = |s: &str| parse_current(&[s.as_bytes(), &[0]].concat());
+    assert_eq!(parse("A:\\Internal.prj\\"), Some(DiskTarget::internal()));
+    assert_eq!(parse("C:\\ab 1QZ.prj\\"), Some(DiskTarget::card("ab 1QZ")));
+    assert_eq!(DiskTarget::card("ab 1QZ").name(), "ab 1QZ");
+    for bad in ["", "B:\\X.prj\\", "C:\\X.prj", "C:\\X\\", "C:\\a\\b.prj\\", "C:\\.prj\\x"] {
+        assert_eq!(parse(bad), None, "{bad:?}");
+    }
+    assert_eq!(parse_current(b"C:\\no end.prj\\"), None);
+}

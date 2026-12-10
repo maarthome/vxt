@@ -20,6 +20,7 @@ use machine::Machine;
 use machine::delta::{self, DeltaError};
 
 use crate::engine::Options;
+use crate::pc_card::CardSlot;
 use crate::shared::Shared;
 
 
@@ -101,6 +102,8 @@ struct Captured {
     snap: PathBuf,
     /// How long the worker spent encoding the payload (its pause, apart from the chunk wait).
     encode: Duration,
+    /// With a card inserted: says when the card's file has every change made before the capture.
+    card_flushed: Option<mpsc::Receiver<Result<(), String>>>,
 }
 
 /// Where the time of one state request went. For the host's diagnostics; see
@@ -142,9 +145,15 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
 
 /// Answer every queued request with the machine's current state. Called by the worker between
 /// chunks, where the state is consistent. Does nothing when nobody asks.
-pub(crate) fn serve(m: &Machine, queue: &StateQueue<'_>) {
+///
+/// With a card inserted, the machine first runs on until the OS is not in the middle of a sector
+/// transfer (a few ms of emulated time at most; the transfer is not in the state) and the card's
+/// changes are handed to its file, so the state and the file agree. The requester, not the worker,
+/// waits for the file.
+pub(crate) fn serve(m: &mut Machine, queue: &StateQueue<'_>, card: &mut CardSlot) {
     while let Ok(request) = queue.rx.try_recv() {
         let started = std::time::Instant::now();
+        let card_flushed = card.settle_for_save(m);
         let mut payload = request.buffer;
         m.payload_into(&mut payload);
         let captured = Captured {
@@ -152,6 +161,7 @@ pub(crate) fn serve(m: &Machine, queue: &StateQueue<'_>) {
             package: queue.package.clone(),
             snap: queue.snap.clone(),
             encode: started.elapsed(),
+            card_flushed,
         };
         // The caller may have timed out and gone; that is not an error for the worker.
         let _gone = request.reply.send(captured);
@@ -254,6 +264,13 @@ impl StateRequester {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
             mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
         })?;
+        // The card's file gets the changes made before the capture; a write error is the card's
+        // status to report, not a reason to lose the state.
+        let mut captured = captured;
+        if let Some(flushed) = captured.card_flushed.take() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = flushed.recv_timeout(remaining);
+        }
         let wait = sent.elapsed();
         let encode = captured.encode;
         let payload_bytes = captured.payload.len();

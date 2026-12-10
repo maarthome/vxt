@@ -256,6 +256,67 @@ impl Geometry {
     }
 }
 
+/// The geometry of the FAT16 volume in `disk`: the first FAT16 partition of its MBR, or the whole
+/// image when it starts with a FAT16 boot sector.
+fn locate(disk: &[u8]) -> Result<Geometry, Error> {
+    if disk.len() < 512 {
+        return Err(Error::NotFat16("image smaller than one sector"));
+    }
+    // A boot sector starts with a jump instruction; an MBR starts with code or zeros.
+    if matches!(disk[0], 0xEB | 0xE9)
+        && let Ok(geo) = Geometry::read(disk, 0)
+    {
+        return Ok(geo);
+    }
+    if u16_at(disk, 510) != 0xAA55 {
+        return Err(Error::NotFat16("no boot signature in sector 0"));
+    }
+    let mut last = Error::NotFat16("no FAT16 partition in the MBR");
+    for i in 0..4 {
+        let entry = 446 + i * 16;
+        let lba = u32_at(disk, entry + 8) as usize;
+        if !FAT16_TYPES.contains(&disk[entry + 4]) || lba == 0 {
+            continue;
+        }
+        // MBR addresses are in 512-byte sectors whatever the volume's sector size.
+        match lba.checked_mul(512) {
+            Some(start) => match Geometry::read(disk, start) {
+                Ok(geo) => return Ok(geo),
+                Err(e) => last = e,
+            },
+            None => last = Error::NotFat16("partition start out of range"),
+        }
+    }
+    Err(last)
+}
+
+/// Size and free space of a FAT16 volume, read without changing or borrowing the image mutably.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    /// Bytes in data clusters.
+    pub total_bytes: u64,
+    /// Bytes in free clusters.
+    pub free_bytes: u64,
+    /// Bytes per cluster.
+    pub cluster_bytes: usize,
+}
+
+/// The size and free space of the FAT16 volume in `disk` (as [`Volume::open`] finds it), from its
+/// boot sector and first FAT only.
+///
+/// # Errors
+///
+/// [`Error::NotFat16`] as for [`Volume::open`].
+pub fn usage(disk: &[u8]) -> Result<Usage, Error> {
+    let geo = locate(disk)?;
+    let free = (2..geo.clusters + 2).filter(|&c| u16_at(disk, geo.fat + c * 2) == FAT_FREE).count();
+    Ok(Usage {
+        total_bytes: (geo.clusters * geo.cluster_bytes) as u64,
+        free_bytes: (free * geo.cluster_bytes) as u64,
+        cluster_bytes: geo.cluster_bytes,
+    })
+}
+
 impl<'a> Volume<'a> {
     /// Opens the FAT16 volume in `disk`: the first FAT16 partition of its MBR, or the whole image
     /// when it starts with a FAT16 boot sector.
@@ -265,35 +326,8 @@ impl<'a> Volume<'a> {
     /// [`Error::NotFat16`] when no partition or boot sector describes a FAT16 volume that fits in
     /// the image.
     pub fn open(disk: &'a mut [u8]) -> Result<Self, Error> {
-        if disk.len() < 512 {
-            return Err(Error::NotFat16("image smaller than one sector"));
-        }
-        // A boot sector starts with a jump instruction; an MBR starts with code or zeros.
-        if matches!(disk[0], 0xEB | 0xE9)
-            && let Ok(geo) = Geometry::read(disk, 0)
-        {
-            return Ok(Self { disk, geo });
-        }
-        if u16_at(disk, 510) != 0xAA55 {
-            return Err(Error::NotFat16("no boot signature in sector 0"));
-        }
-        let mut last = Error::NotFat16("no FAT16 partition in the MBR");
-        for i in 0..4 {
-            let entry = 446 + i * 16;
-            let lba = u32_at(disk, entry + 8) as usize;
-            if !FAT16_TYPES.contains(&disk[entry + 4]) || lba == 0 {
-                continue;
-            }
-            // MBR addresses are in 512-byte sectors whatever the volume's sector size.
-            match lba.checked_mul(512) {
-                Some(start) => match Geometry::read(disk, start) {
-                    Ok(geo) => return Ok(Self { disk, geo }),
-                    Err(e) => last = e,
-                },
-                None => last = Error::NotFat16("partition start out of range"),
-            }
-        }
-        Err(last)
+        let geo = locate(disk)?;
+        Ok(Self { disk, geo })
     }
 
     /// Bytes per cluster, the unit files are allocated in.

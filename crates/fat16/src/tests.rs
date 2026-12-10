@@ -534,3 +534,22 @@ fn nested_directories_link_back_to_their_parent() {
     assert_eq!(names(&v, "A long dir"), ["Inner"]);
     assert_eq!(v.list("A long dir/Inner").unwrap()[0].size, 4);
 }
+
+#[test]
+fn usage_reads_size_and_free_space_without_a_mutable_image() {
+    let mut img = disk();
+    let before = usage(&img).unwrap();
+    let (free, cluster) = {
+        let v = Volume::open(&mut img).unwrap();
+        (v.free_bytes(), v.cluster_bytes())
+    };
+    assert_eq!(before.free_bytes, free);
+    assert_eq!(before.cluster_bytes, cluster);
+    assert!(before.total_bytes >= before.free_bytes);
+    let mut v = Volume::open(&mut img).unwrap();
+    v.write("A.BIN", &pattern(3 * cluster + 1, 7)).unwrap();
+    let after = usage(&img).unwrap();
+    assert_eq!(after.free_bytes, before.free_bytes - 4 * cluster as u64);
+    assert_eq!(after.total_bytes, before.total_bytes);
+    assert!(usage(&[0u8; 1024]).is_err());
+}

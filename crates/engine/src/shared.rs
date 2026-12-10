@@ -9,6 +9,7 @@ use crate::card_sysex::{CardImage, PatchNames};
 use crate::disk::DiskResult;
 use crate::flow::FlowResult;
 use crate::p00::PatchLoadResult;
+use crate::pc_card::{CardFileResult, CardStatus};
 use crate::state::{DeltaThreads, RestoreReport};
 use crate::synth_state::{SynthCatalog, SynthState};
 
@@ -123,6 +124,12 @@ pub(crate) struct Shared {
     pub flow_busy: AtomicBool,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
+    /// The PC card slot as the worker last published it.
+    pub card_status: Mutex<CardStatus>,
+    /// Outcomes of finished card operations, oldest first, taken by the handle.
+    pub card_results: Mutex<VecDeque<CardFileResult>>,
+    /// Card operations sent that the worker has not yet taken and published as queued.
+    pub card_pending_in: AtomicU64,
 }
 
 impl Shared {
@@ -171,6 +178,9 @@ impl Shared {
             fill_live: AtomicUsize::new(fill),
             state_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),
+            card_status: Mutex::new(CardStatus::default()),
+            card_results: Mutex::new(VecDeque::new()),
+            card_pending_in: AtomicU64::new(0),
         }
     }
 

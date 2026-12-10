@@ -139,6 +139,37 @@ impl PersistentField<'_, String> for CardField {
     }
 }
 
+/// The persisted `card-file` field: the path of the PC card image file in the slot (empty for
+/// none). It sorts before `machine-state`, so the host restores it first and the engine started
+/// for the restore inserts the card again (see [`Hub::prefer_pc_card`]). States saved before the
+/// field existed lack it and restore with an empty slot.
+pub struct PcCardField {
+    hub: Arc<Hub>,
+}
+
+impl PcCardField {
+    #[must_use]
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self { hub }
+    }
+}
+
+impl PersistentField<'_, String> for PcCardField {
+    fn set(&self, text: String) {
+        let path = (!text.is_empty()).then(|| std::path::PathBuf::from(text));
+        self.hub.prefer_pc_card(path);
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&String) -> R,
+    {
+        // Never waits for the engine: the slot's lock is only held by quick calls.
+        let text = self.hub.pc_card_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        f(&text)
+    }
+}
+
 /// The outcome of asking the engine for a delta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
@@ -608,6 +639,22 @@ mod tests {
     use super::*;
 
     const MISSING: &str = "/nonexistent/vxt-card-restore-test.package";
+
+    /// The `card-file` field round-trips the slot's file with no engine running, an empty text is
+    /// an empty slot, and a reset with no package does nothing.
+    #[test]
+    fn the_card_file_field_remembers_the_slot_for_the_next_start() {
+        let hub = Arc::new(Hub::new());
+        let field = PcCardField::new(Arc::clone(&hub));
+        assert_eq!(field.map(String::clone), "");
+        field.set("/cards/My Card.img".into());
+        assert_eq!(hub.pc_card_path(), Some(std::path::PathBuf::from("/cards/My Card.img")));
+        assert_eq!(field.map(String::clone), "/cards/My Card.img");
+        field.set(String::new());
+        assert_eq!(hub.pc_card_path(), None);
+        assert!(!hub.reset_to_factory());
+        hub.stop();
+    }
 
     /// A project saved with `card=vc1` and no delta restores onto VC-1, not the card the instance
     /// was running, and a restore with no card to switch to starts nothing.

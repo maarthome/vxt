@@ -165,6 +165,9 @@ pub struct DiskInfo {
     pub user_waves: Vec<DiskWave>,
     /// The numbers that are still links to preset waves (`.w00`), in order.
     pub links: Vec<u16>,
+    /// The project the OS has current (its Disk screens' `Current:`), read from its RAM: where
+    /// "Load samples" imports to. `None` when the OS's RAM does not show one.
+    pub current: Option<DiskTarget>,
 }
 
 /// A sample written by [`DiskRequest::StageWaves`] or [`DiskRequest::LoadPreset`].
@@ -297,6 +300,11 @@ pub enum DiskError {
     NotImported(Vec<String>),
     /// The disk screens for this device are not driven yet.
     Unsupported(&'static str),
+    /// No card is in the PC card slot.
+    NoCard,
+    /// A project name the OS's name keyboard cannot type (letters, digits, spaces and the
+    /// keyboard's symbols, at most 16 characters).
+    BadProjectName(String),
 }
 
 /// Bytes as decimal megabytes, for messages.
@@ -312,7 +320,7 @@ impl fmt::Display for DiskError {
             Self::NoDisk => f.write_str("the synth has no internal disk the plugin can read"),
             Self::Busy => write!(
                 f,
-                "the synth's disk stayed busy for {} s (or the host is not running the plugin); try again",
+                "the synth's disk or card stayed busy for {} s (or the host is not running the plugin); try again",
                 TIMEOUT.as_secs()
             ),
             Self::Nand(e) => write!(f, "the internal disk could not be read: {e}"),
@@ -349,6 +357,11 @@ impl fmt::Display for DiskError {
             Self::Os(e) => write!(f, "the synth reported an error: {e}"),
             Self::NotImported(names) => write!(f, "the synth did not import {}", names.join(", ")),
             Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Self::NoCard => f.write_str("no card is inserted in the synth's card slot"),
+            Self::BadProjectName(name) => write!(
+                f,
+                "the synth cannot name a project {name:?}: use 1 to 16 letters, digits, spaces or the symbols !@#$%^&`()_-+=[]{{}}'"
+            ),
         }
     }
 }
@@ -473,14 +486,18 @@ fn wave_entries(vol: &Volume<'_>, project: &str) -> Result<Vec<WaveEntry>, DiskE
 
 /// Free space and samples on the disk.
 fn disk_info(vol: &Volume<'_>, project: &str) -> Result<DiskInfo, DiskError> {
-    let entries = wave_entries(vol, project)?;
+    // A project not on the disk yet (a Save Project that makes it) has no waves.
+    let entries = match vol.list(project) {
+        Err(fat16::Error::NotFound { .. }) => Vec::new(),
+        _ => wave_entries(vol, project)?,
+    };
     let links = entries.iter().filter(|e| e.link).map(|e| e.number).collect();
     let user_waves = entries
         .into_iter()
         .filter(|e| !e.link)
         .map(|e| DiskWave { number: e.number, name: e.name, file_name: e.file_name, size: e.size })
         .collect();
-    Ok(DiskInfo { free_bytes: vol.free_bytes(), cluster_bytes: vol.cluster_bytes(), user_waves, links })
+    Ok(DiskInfo { free_bytes: vol.free_bytes(), cluster_bytes: vol.cluster_bytes(), user_waves, links, current: None })
 }
 
 /// Bytes `len` takes on the disk, in whole clusters.
@@ -887,43 +904,80 @@ fn load_preset(
 // Running against the machine
 // ---------------------------------------------------------------------------------------------
 
-/// Watches the NAND's command counters, to tell when the OS has left the disk alone long enough.
+/// Watches the NAND's and the card's command counters, to tell when the OS has left a volume
+/// alone long enough.
 #[derive(Clone, Copy, Debug)]
 pub struct QuietGate {
     /// NAND data-port cycles (commands, addresses, data) seen so far.
     activity: u64,
     /// The machine cycle at which `activity` last changed.
     since: u64,
+    /// The card's ATA commands seen so far (`u64::MAX` with no card), and when that last changed.
+    card: u64,
+    card_since: u64,
 }
 
 impl QuietGate {
     /// A gate that counts the disk as busy until [`QUIET_MS`] after `m`'s current cycle.
     #[must_use]
     pub fn new(m: &Machine) -> Self {
-        Self { activity: activity(m), since: m.cycles }
+        Self { activity: activity(m), since: m.cycles, card: card_activity(m), card_since: m.cycles }
     }
 
-    /// Note the NAND's counters; call once per chunk.
+    /// Note the NAND's and the card's counters; call once per chunk.
     pub fn observe(&mut self, m: &Machine) {
         let now = activity(m);
         if now != self.activity {
             self.activity = now;
             self.since = m.cycles;
         }
+        let card = card_activity(m);
+        if card != self.card {
+            self.card = card;
+            self.card_since = m.cycles;
+        }
     }
 
-    /// Whether the chip is idle and has seen no command for [`QUIET_MS`].
+    /// Whether the internal disk is idle and has seen no command for [`QUIET_MS`].
     #[must_use]
     pub fn is_quiet(&self, m: &Machine) -> bool {
         activity(m) == self.activity
             && m.cycles.saturating_sub(self.since) >= QUIET_CYCLES
             && m.board.nand.as_ref().is_some_and(machine::nand::Nand::is_idle)
     }
+
+    /// Whether the volume of `backing` is idle and has seen no command for [`QUIET_MS`].
+    #[must_use]
+    pub fn is_quiet_on(&self, m: &Machine, backing: Backing) -> bool {
+        match backing {
+            Backing::InternalNand => self.is_quiet(m),
+            Backing::Card => {
+                card_activity(m) == self.card
+                    && m.cycles.saturating_sub(self.card_since) >= QUIET_CYCLES
+                    && m.card().is_some()
+                    && !m.card_busy()
+            }
+        }
+    }
 }
 
 /// The NAND data-port cycles so far; any command, address or data transfer changes it.
 fn activity(m: &Machine) -> u64 {
     m.board.nand_stats.reads + m.board.nand_stats.writes
+}
+
+/// The card's ATA commands so far (any read or write starts one); `u64::MAX` with no card, so an
+/// insert or eject counts as activity too.
+fn card_activity(m: &Machine) -> u64 {
+    m.card().map_or(u64::MAX, |c| c.commands)
+}
+
+/// The activity counter of `backing`'s volume.
+fn backing_activity(m: &Machine, backing: Backing) -> u64 {
+    match backing {
+        Backing::InternalNand => activity(m),
+        Backing::Card => card_activity(m),
+    }
 }
 
 /// Where a FAT16 volume lives. Each backing knows how to copy its volume out of the machine and
@@ -933,6 +987,8 @@ fn activity(m: &Machine) -> u64 {
 pub enum Backing {
     /// The internal disk: FAT16 inside the machine's NAND array, as `SmartMedia`.
     InternalNand,
+    /// The card in the PC card slot: a FAT16 image held by the machine (see [`machine::pccard`]).
+    Card,
 }
 
 /// A project folder on a volume: the volume's backing and the folder's path in it.
@@ -949,11 +1005,67 @@ impl DiskTarget {
     pub fn internal() -> Self {
         Self { backing: Backing::InternalNand, project: INTERNAL_PROJECT.to_owned() }
     }
+
+    /// The project folder `name` at the card's root (`Name.prj`; `.prj` is added when missing).
+    #[must_use]
+    pub fn card(name: &str) -> Self {
+        let project = if name.to_ascii_lowercase().ends_with(".prj") { name.to_owned() } else { format!("{name}.prj") };
+        Self { backing: Backing::Card, project }
+    }
+
+    /// The project's name without `.prj` (`Internal`, `My Song`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        let name = self.project.rsplit('/').next().unwrap_or(&self.project);
+        name.rsplit_once('.').filter(|(_, ext)| ext.eq_ignore_ascii_case("prj")).map_or(name, |(stem, _)| stem)
+    }
+}
+
+/// Where the OS 2.02 keeps the path of its current project in its RAM (`xt_ram`): a NUL-ended
+/// string such as `A:\Internal.prj\` (A: the internal disk, C: the card). Found by watching it
+/// follow Save Project onto the card and Load Project; the screens show it as `Current: Int:\...`.
+pub const CURRENT_PROJECT_ADDR: usize = 0x01CE_0348;
+
+/// The project the OS has current, read from its RAM (see [`CURRENT_PROJECT_ADDR`]). `None` when
+/// the V-Synth OS is not running or the RAM there holds no project path.
+#[must_use]
+pub fn current_project(m: &Machine) -> Option<DiskTarget> {
+    if !synth_state::is_vsynth_os_active(m) {
+        return None;
+    }
+    parse_current(m.board.xt_ram.get(CURRENT_PROJECT_ADDR..CURRENT_PROJECT_ADDR + 128)?)
+}
+
+/// The project in a NUL-ended OS path such as `C:\My Song.prj\`.
+fn parse_current(raw: &[u8]) -> Option<DiskTarget> {
+    let len = raw.iter().position(|&b| b == 0)?;
+    let path = std::str::from_utf8(&raw[..len]).ok()?;
+    let backing = match path.get(..3)? {
+        "A:\\" => Backing::InternalNand,
+        "C:\\" => Backing::Card,
+        _ => return None,
+    };
+    let project = path[3..].strip_suffix('\\')?;
+    let valid = !project.is_empty()
+        && !project.contains('\\')
+        && project.to_ascii_lowercase().ends_with(".prj")
+        && project.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    if !valid {
+        return None;
+    }
+    // The internal project under the name the disk code uses for it.
+    if backing == Backing::InternalNand && project.eq_ignore_ascii_case(INTERNAL_PROJECT) {
+        return Some(DiskTarget::internal());
+    }
+    Some(DiskTarget { backing, project: project.to_owned() })
 }
 
 /// A backing's volume as copied out of the machine (on the worker).
 enum VolumeCopy {
     Nand { raw: Vec<u8>, geometry: ssfdc::Geometry },
+    /// The card's image, copied out in slices ([`CardCopy`]), with a hash of each block taken on
+    /// the helper thread before the edit, to find what changed.
+    Card { image: Vec<u8> },
 }
 
 impl VolumeCopy {
@@ -965,6 +1077,8 @@ impl VolumeCopy {
                 let geometry = setup::nand_geometry(nand.raw().len()).ok_or(DiskError::NoDisk)?;
                 Ok(Self::Nand { raw: nand.raw().to_vec(), geometry })
             }
+            // Copied in slices by `CardCopy`, never in one go on the worker.
+            Backing::Card => Err(DiskError::Internal),
         }
     }
 
@@ -974,6 +1088,8 @@ impl VolumeCopy {
             Self::Nand { raw, geometry } => {
                 ssfdc::read_logical(raw, *geometry).map(|(image, _)| image).map_err(|e| DiskError::Nand(e.to_string()))
             }
+            // The image is edited in place (see `run`).
+            Self::Card { .. } => Err(DiskError::Internal),
         }
     }
 
@@ -986,6 +1102,7 @@ impl VolumeCopy {
                 Ok(_) => Ok(Some(VolumeChange::Nand(raw))),
                 Err(e) => Err(DiskError::Nand(e.to_string())),
             },
+            Self::Card { .. } => Err(DiskError::Internal),
         }
     }
 }
@@ -994,6 +1111,8 @@ impl VolumeCopy {
 enum VolumeChange {
     /// The whole re-encoded NAND array; only the changed blocks differ from the copy.
     Nand(Vec<u8>),
+    /// The card's changed blocks, as runs of whole sectors.
+    Card(Vec<machine::pccard::CardWrite>),
 }
 
 impl VolumeChange {
@@ -1008,7 +1127,87 @@ impl VolumeChange {
                 }
                 _ => false,
             },
+            Self::Card(runs) => {
+                // All or nothing: a card that is gone or mid-transfer takes none of it.
+                let size = m.card().map_or(0, |c| c.image().len() as u64);
+                if m.card_busy() || runs.iter().any(|r| r.offset + r.data.len() as u64 > size) {
+                    return false;
+                }
+                runs.iter().all(|r| m.write_card(r.offset, &r.data))
+            }
         }
+    }
+}
+
+/// Bytes per block the card's change is found in (and written back in).
+const CARD_BLOCK: usize = 4096;
+/// Bytes of the card's image the worker copies per poll: about 1.5 ms of copying.
+const CARD_SLICE: usize = 16 << 20;
+
+/// A 64-bit hash of each [`CARD_BLOCK`] of `image`.
+fn block_hashes(image: &[u8]) -> Vec<u64> {
+    image
+        .chunks(CARD_BLOCK)
+        .map(|block| {
+            let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ block.len() as u64;
+            for w in block.chunks(8) {
+                let mut word = [0u8; 8];
+                word[..w.len()].copy_from_slice(w);
+                h = (h ^ u64::from_le_bytes(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+            }
+            h ^ (h >> 31)
+        })
+        .collect()
+}
+
+/// The blocks of `image` whose hash differs from `before`, as runs of adjacent blocks.
+fn changed_runs(image: &[u8], before: &[u64]) -> Vec<machine::pccard::CardWrite> {
+    let after = block_hashes(image);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, (a, b)) in after.iter().zip(before).enumerate() {
+        if a != b {
+            match runs.last_mut() {
+                Some((_, end)) if *end == i => *end += 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+    }
+    runs.into_iter()
+        .map(|(a, b)| {
+            let (lo, hi) = (a * CARD_BLOCK, (b * CARD_BLOCK).min(image.len()));
+            machine::pccard::CardWrite { offset: lo as u64, data: image[lo..hi].to_vec() }
+        })
+        .collect()
+}
+
+/// The card's image being copied out of the machine, a slice per poll, while the card stays quiet.
+struct CardCopy {
+    image: Vec<u8>,
+    /// The card's size when the copy started.
+    size: usize,
+    /// The card's command count when the copy started: any command since makes it stale.
+    activity: u64,
+}
+
+impl CardCopy {
+    fn new(m: &Machine) -> Result<Self, DiskError> {
+        let card = m.card().ok_or(DiskError::NoCard)?;
+        let size = card.image().len();
+        Ok(Self { image: Vec::with_capacity(size), size, activity: card_activity(m) })
+    }
+
+    /// Copy the next slice. `Some(true)` when the copy is whole, `None` when it went stale (the OS
+    /// touched the card, or it was ejected or replaced).
+    fn step(&mut self, m: &Machine) -> Option<bool> {
+        let card = m.card()?;
+        let src = card.image();
+        if card_activity(m) != self.activity || src.len() != self.size {
+            return None;
+        }
+        let at = self.image.len();
+        let end = (at + CARD_SLICE).min(src.len());
+        self.image.extend_from_slice(&src[at..end]);
+        Some(end == src.len())
     }
 }
 
@@ -1020,6 +1219,8 @@ struct RamView {
     patch: Option<[u8; BODY_LEN]>,
     /// All 512 slots, for a project export.
     slots: Vec<[u8; BODY_LEN]>,
+    /// The project the OS has current.
+    current: Option<DiskTarget>,
 }
 
 /// What a helper thread returns.
@@ -1042,6 +1243,7 @@ struct Job {
     handle: JoinHandle<()>,
     rx: mpsc::Receiver<Outcome>,
     activity: u64,
+    backing: Backing,
 }
 
 /// A request being worked on.
@@ -1050,6 +1252,8 @@ struct Running {
     request: DiskRequest,
     deadline: Instant,
     job: Option<Job>,
+    /// The card's image being copied out, for a request on the card.
+    card: Option<CardCopy>,
 }
 
 /// A finished request, for the worker to publish.
@@ -1100,7 +1304,7 @@ impl DiskWorker {
         }
         if self.running.is_none() {
             let (target, request) = self.queue.pop_front()?;
-            self.running = Some(Running { target, request, deadline: Instant::now() + TIMEOUT, job: None });
+            self.running = Some(Running { target, request, deadline: Instant::now() + TIMEOUT, job: None, card: None });
         }
         let gate = self.gate?;
         let running = self.running.as_mut()?;
@@ -1114,7 +1318,7 @@ impl DiskWorker {
             let _ = job.handle.join();
             if let (Ok(_), Some(change)) = (&outcome.result, &outcome.change) {
                 // The copy is stale if the OS touched the NAND since: start over from a new one.
-                if activity(m) != job.activity || !gate.is_quiet(m) || !change.apply(m) {
+                if backing_activity(m, job.backing) != job.activity || !gate.is_quiet_on(m, job.backing) || !change.apply(m) {
                     return self.expire();
                 }
             }
@@ -1130,11 +1334,33 @@ impl DiskWorker {
         if let Some(done) = self.expire() {
             return Some(done);
         }
-        if !gate.is_quiet(m) {
+        let running = self.running.as_mut()?;
+        if !gate.is_quiet_on(m, running.target.backing) {
             return None;
         }
-        let running = self.running.as_mut()?;
-        match start(m, &running.target, &running.request) {
+        // The card's image comes out a slice per poll; the OS touching the card starts it over.
+        let card = if running.target.backing == Backing::Card {
+            if running.card.is_none() {
+                match CardCopy::new(m) {
+                    Ok(copy) => running.card = Some(copy),
+                    Err(e) => {
+                        self.running = None;
+                        return Some(Finished { result: Err(e), select: None });
+                    }
+                }
+            }
+            match running.card.as_mut()?.step(m) {
+                Some(true) => running.card.take(),
+                Some(false) => return None,
+                None => {
+                    running.card = None;
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        match start(m, &running.target, &running.request, card) {
             Ok(job) => {
                 running.job = Some(job);
                 None
@@ -1157,7 +1383,7 @@ impl DiskWorker {
 }
 
 /// Copy what `request` needs from the machine and start its helper thread.
-fn start(m: &Machine, target: &DiskTarget, request: &DiskRequest) -> Result<Job, DiskError> {
+fn start(m: &Machine, target: &DiskTarget, request: &DiskRequest, card: Option<CardCopy>) -> Result<Job, DiskError> {
     if !synth_state::is_vsynth_os_active(m) {
         return Err(DiskError::NotVSynth);
     }
@@ -1186,9 +1412,11 @@ fn start(m: &Machine, target: &DiskTarget, request: &DiskRequest) -> Result<Job,
         numbers: samples.iter().map(|s| s.number).collect(),
         edited: samples.iter().filter(|s| s.edited).map(|s| s.number).collect(),
     };
-    let view = RamView { layout, ram, patch, slots };
-    let copy = VolumeCopy::take(m, target.backing)?;
-    let activity = activity(m);
+    let view = RamView { layout, ram, patch, slots, current: current_project(m) };
+    let (copy, activity) = match card {
+        Some(card) => (VolumeCopy::Card { image: card.image }, card.activity),
+        None => (VolumeCopy::take(m, target.backing)?, activity(m)),
+    };
     let (project, request) = (target.project.clone(), request.clone());
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::Builder::new()
@@ -1197,11 +1425,34 @@ fn start(m: &Machine, target: &DiskTarget, request: &DiskRequest) -> Result<Job,
             let _ = tx.send(run(&project, &request, copy, &view));
         })
         .map_err(|_| DiskError::Internal)?;
-    Ok(Job { handle, rx, activity })
+    Ok(Job { handle, rx, activity, backing: target.backing })
 }
 
 /// Run `request` on a copy of the volume (on the helper thread).
 fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -> Outcome {
+    let writes = matches!(
+        request,
+        DiskRequest::StageWaves { .. }
+            | DiskRequest::StagePatches(_)
+            | DiskRequest::LoadPreset { .. }
+            | DiskRequest::RemoveWaves(_)
+            | DiskRequest::StageProject(_)
+    );
+    if let VolumeCopy::Card { mut image } = copy {
+        // Hashes of the blocks before the edit find what it changed without a second copy.
+        let before = if writes { block_hashes(&image) } else { Vec::new() };
+        let mut slot = None;
+        let result = match Volume::open(&mut image) {
+            Ok(mut vol) => apply(&mut vol, project, request, view, &mut slot),
+            Err(e) => Err(e.into()),
+        };
+        if result.is_err() || !writes {
+            return Outcome { result, change: None, slot: None };
+        }
+        let runs = changed_runs(&image, &before);
+        let change = (!runs.is_empty()).then_some(VolumeChange::Card(runs));
+        return Outcome { result, change, slot };
+    }
     let mut image = match copy.image() {
         Ok(image) => image,
         Err(e) => return Outcome::failed(e),
@@ -1211,14 +1462,6 @@ fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -
         Ok(mut vol) => apply(&mut vol, project, request, view, &mut slot),
         Err(e) => Err(e.into()),
     };
-    let writes = matches!(
-        request,
-        DiskRequest::StageWaves { .. }
-            | DiskRequest::StagePatches(_)
-            | DiskRequest::LoadPreset { .. }
-            | DiskRequest::RemoveWaves(_)
-            | DiskRequest::StageProject(_)
-    );
     if result.is_err() || !writes {
         return Outcome { result, change: None, slot: None };
     }
@@ -1237,7 +1480,7 @@ fn apply(
     slot_out: &mut Option<(u16, [u8; BODY_LEN])>,
 ) -> DiskResult {
     match request {
-        DiskRequest::Info => disk_info(vol, project).map(DiskReply::Info),
+        DiskRequest::Info => disk_info(vol, project).map(|info| DiskReply::Info(DiskInfo { current: view.current.clone(), ..info })),
         DiskRequest::StageWaves { files, numbers } => {
             stage_waves(vol, project, files, numbers, &view.ram.numbers).map(DiskReply::WavesStaged)
         }

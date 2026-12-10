@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
-    AudioPort, CardMode, Config, Engine, EngineHandle, Options, PanelInput, RestoreReport,
-    StateRequester, Stats, Status, SynthCatalog, SynthState,
+    AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, Options, PanelInput,
+    RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
 };
 
 use crate::config;
@@ -56,6 +56,25 @@ struct Slot {
     engine_card: CardMode,
     engine: Option<EngineHandle>,
     error: Option<String>,
+    /// The PC card image file in the slot, as of the last time the engine was not busy with the
+    /// card: the card the next engine start inserts (see [`Hub::pc_card_path`]).
+    pc_card: Option<PathBuf>,
+}
+
+impl Slot {
+    /// Bring `pc_card` up to date with the running engine's card slot, unless the engine is not
+    /// running yet (or failed) or a card operation is under way: then the path last asked for stands.
+    fn note_pc_card(&mut self) -> Option<PathBuf> {
+        if let Some(engine) = &self.engine
+            && matches!(engine.status(), Status::Ready { .. })
+        {
+            let status = engine.card_status();
+            if !status.busy {
+                self.pc_card = status.path;
+            }
+        }
+        self.pc_card.clone()
+    }
 }
 
 /// Ports moving between the lifecycle and the audio thread. See the module docs.
@@ -213,12 +232,14 @@ impl Hub {
             return;
         }
         self.unpark();
-        let old = {
+        let (old, pc_card) = {
             let mut slot = self.lock_slot();
             slot.package = Some(package.to_path_buf());
             slot.card = card;
             slot.error = None;
-            slot.engine.take()
+            // The new engine takes over the card; it waits for the old one to release the file.
+            let pc_card = slot.note_pc_card();
+            (slot.engine.take(), pc_card)
         };
         self.generation.fetch_add(1, Ordering::Relaxed);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
@@ -230,7 +251,7 @@ impl Hub {
 
         let pending = self.saved.take_pending();
         let restore = if discard_pending_restore { None } else { pending };
-        match Self::start(package, card, restore, self.fill_frames()) {
+        match Self::start(package, card, restore, self.fill_frames(), pc_card) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -298,6 +319,7 @@ impl Hub {
                 return;
             }
             self.saved.keep_newest_for_restart();
+            slot.note_pc_card();
             slot.engine.take()
         };
         drop(engine);
@@ -314,11 +336,93 @@ impl Hub {
         self.parked.load(Ordering::Acquire)
     }
 
-    fn start(package: &Path, card: CardMode, restore: Option<Vec<u8>>, fill: usize) -> Result<EngineHandle, String> {
+    fn start(
+        package: &Path,
+        card: CardMode,
+        restore: Option<Vec<u8>>,
+        fill: usize,
+        pc_card: Option<PathBuf>,
+    ) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
         let options = Options { target_fill_frames: fill, ..Options::default() };
-        let config = Config { card, options, restore, ..Config::new(package, cache) };
+        let config = Config { card, options, restore, pc_card, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
+    }
+
+    /// The PC card image file in the slot: the running engine's card, or while a card operation is
+    /// under way (or no engine runs) the file last asked for. Saved with the project.
+    #[must_use]
+    pub fn pc_card_path(&self) -> Option<PathBuf> {
+        self.lock_slot().note_pc_card()
+    }
+
+    /// The project's PC card file (or none), restored before its machine state. Recorded for the
+    /// next engine start; a running engine with another card swaps it now (the restore that
+    /// usually follows restarts the engine anyway, and the new engine reads the file again).
+    pub fn prefer_pc_card(&self, path: Option<PathBuf>) {
+        let mut slot = self.lock_slot();
+        let current = slot.note_pc_card();
+        slot.pc_card.clone_from(&path);
+        if current == path {
+            return;
+        }
+        if let Some(engine) = &slot.engine {
+            if current.is_some() {
+                engine.eject_card();
+            }
+            if let Some(path) = path {
+                engine.insert_card(path);
+            }
+        }
+    }
+
+    /// Format a new card image file of `size_bytes` at `path` and insert it (see
+    /// [`EngineHandle::create_card`]). `false` with no engine.
+    pub fn create_pc_card(&self, path: &Path, size_bytes: u64) -> bool {
+        let mut slot = self.lock_slot();
+        slot.pc_card = Some(path.to_path_buf());
+        slot.engine.as_ref().is_some_and(|e| e.create_card(path, size_bytes))
+    }
+
+    /// Insert the card image file at `path` (see [`EngineHandle::insert_card`]). `false` with no
+    /// engine.
+    pub fn insert_pc_card(&self, path: &Path) -> bool {
+        let mut slot = self.lock_slot();
+        slot.pc_card = Some(path.to_path_buf());
+        slot.engine.as_ref().is_some_and(|e| e.insert_card(path))
+    }
+
+    /// Eject the card (see [`EngineHandle::eject_card`]). With no engine, the slot is just emptied.
+    pub fn eject_pc_card(&self) -> bool {
+        let mut slot = self.lock_slot();
+        slot.pc_card = None;
+        slot.engine.as_ref().is_none_or(EngineHandle::eject_card)
+    }
+
+    /// The card slot as the engine shows it (empty with no engine).
+    #[must_use]
+    pub fn pc_card_status(&self) -> CardStatus {
+        self.lock_slot().engine.as_ref().map(EngineHandle::card_status).unwrap_or_default()
+    }
+
+    /// The outcome of the oldest finished card operation, if any.
+    #[must_use]
+    pub fn take_pc_card_result(&self) -> Option<CardFileResult> {
+        self.lock_slot().engine.as_ref()?.take_card_result()
+    }
+
+    /// Return the instance to the factory state: a new engine from the clean boot snapshot, with no
+    /// saved state (the internal disk as the package builds it, factory user patches). The card
+    /// stays in the slot; the new engine reads its file again. The state saved from now on is the
+    /// factory state until the machine changes. `false` with no package.
+    pub fn reset_to_factory(&self) -> bool {
+        let Some(package) = self.package() else { return false };
+        let card = self.card();
+        // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
+        self.saved.store(&[]);
+        self.saved.note_change();
+        self.set_package_and_card(&package, card, true);
+        true
     }
 
     /// Whether an engine handle is held (started or starting).
@@ -814,6 +918,7 @@ pub(crate) mod tests {
             buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             daw_sync: Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(hub)),
+            pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
         }

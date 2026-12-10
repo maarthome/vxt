@@ -180,6 +180,9 @@ pub struct VxtParams {
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
+    /// The PC card image file in the card slot (empty for none). See [`state::PcCardField`].
+    #[persist = "card-file"]
+    pub pc_card: state::PcCardField,
     /// The editor's size. Saved under a new key: the old `editor-state` key holds sizes from earlier
     /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the persisted
     /// skin's size whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
@@ -221,6 +224,7 @@ impl Default for VxtEmulator {
                 buffer: buffer::BufferField::new(Arc::clone(&hub)),
                 daw_sync: Mutex::new(String::new()),
                 card: state::CardField::new(Arc::clone(&hub)),
+                pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
                     let (width, height) = default_editor_size(SkinMode::Hd);
                     EguiState::from_size(width, height)

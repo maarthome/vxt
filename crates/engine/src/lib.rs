@@ -15,6 +15,7 @@ pub mod flow;
 pub mod cache;
 pub mod hd_render;
 pub mod p00;
+pub mod pc_card;
 pub mod patch_waves;
 pub mod setup;
 pub mod synth_state;
@@ -33,6 +34,7 @@ mod warm;
 mod worker;
 
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
+pub use pc_card::{CardCommand, CardFileError, CardFileReply, CardFileResult, CardStatus};
 pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
 #[cfg(feature = "profiling")]
 pub use engine::ProfileCounters;

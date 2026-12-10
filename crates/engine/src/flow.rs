@@ -52,6 +52,8 @@ const PROJECT_MS: u64 = 300_000;
 pub enum Device {
     /// The internal disk (`Int:\` in the OS's browsers).
     Int,
+    /// The PC card (`Card:\`).
+    Card,
 }
 
 impl Device {
@@ -60,6 +62,7 @@ impl Device {
     pub const fn of(backing: Backing) -> Self {
         match backing {
             Backing::InternalNand => Self::Int,
+            Backing::Card => Self::Card,
         }
     }
 
@@ -68,8 +71,34 @@ impl Device {
     pub const fn path_prefix(self) -> &'static str {
         match self {
             Self::Int => "Int:\\",
+            Self::Card => "Card:\\",
         }
     }
+
+    /// Where the device's button is in the column of buttons left of the OS's file browsers.
+    #[must_use]
+    pub const fn button(self) -> (u16, u16) {
+        match self {
+            Self::Int => (18, 150),
+            Self::Card => (18, 185),
+        }
+    }
+}
+
+/// Characters the OS's project name keyboard has (with and without Shift), besides letters and
+/// digits.
+const NAME_SYMBOLS: &str = " !@#$%^&`()_-+=[]{}'";
+/// Characters of a project name the OS keeps.
+const NAME_LEN: usize = 16;
+
+/// Whether the OS's name keyboard can type `name` as a project name: 1 to 16 letters, digits,
+/// spaces and the keyboard's symbols, not starting or ending with a space.
+#[must_use]
+pub fn valid_project_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= NAME_LEN
+        && name.trim() == name
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || NAME_SYMBOLS.contains(c))
 }
 
 /// A flow, run on a project folder ([`DiskTarget`]) by [`FlowRunner`].
@@ -217,6 +246,14 @@ enum Step {
     WaveFolder(u8),
     /// Select the project's row in a Load/Save Project browser (tries so far).
     PickProject(u8),
+    /// Make the file browser show the flow's device (tries so far).
+    Device(u8),
+    /// In the Save Project browser: save onto the project's row when the device has it, or make it
+    /// with New Project and the name keyboard when not.
+    SaveTarget,
+    /// Type the project name on the OS's name keyboard: the next character, and how often Shift
+    /// was tried for it.
+    TypeName { name: Vec<char>, next: usize, shifts: u8 },
 }
 
 impl Step {
@@ -241,6 +278,11 @@ impl Step {
             Self::Mark(n) => format!("mark {n:03}"),
             Self::WaveFolder(n) => format!("wave folder ({n}) [path {:?}]", screen.path()),
             Self::PickProject(n) => format!("pick project ({n})"),
+            Self::Device(n) => format!("device ({n}) [path {:?}]", screen.path()),
+            Self::SaveTarget => "save target".into(),
+            Self::TypeName { name, next, shifts } => {
+                format!("type {:?} at {next} (shift {shifts}) [field {:?}]", name.iter().collect::<String>(), name_field(screen))
+            }
         }
     }
 }
@@ -491,39 +533,124 @@ fn poll_step(
             let lower = path.to_ascii_lowercase();
             let project_name = project_stem(&ctx.target);
             if !path.starts_with(ctx.device.path_prefix()) {
-                return Poll::Fail(DiskError::Screen(format!("the {} device in Import Files", ctx.device.path_prefix())));
+                if *tries >= 6 {
+                    return Poll::Fail(DiskError::Screen(format!("the {} device in Import Files", ctx.device.path_prefix())));
+                }
+                return Poll::Done(vec![Step::Device(0), Step::WaveFolder(*tries + 1)]);
             }
             if lower.ends_with(&format!("{project_name}.prj\\wave\\")) {
                 return Poll::Done(Vec::new());
             }
-            if *tries >= 4 {
+            if *tries >= 6 {
                 return Poll::Fail(DiskError::Screen("the project's Wave folder in Import Files".into()));
             }
-            let row = screen.items().iter().rev().find(|t| (40..190).contains(&t.y) && t.text.to_ascii_lowercase().contains("[wave"));
-            let next = match row {
-                Some(row) if lower.ends_with(&format!("{project_name}.prj\\")) => {
+            let row_with = |needle: &str| {
+                screen.items().iter().rev().find(|t| (40..190).contains(&t.y) && t.text.to_ascii_lowercase().contains(needle))
+            };
+            let next = if lower.ends_with(&format!("{project_name}.prj\\")) {
+                match row_with("[wave") {
                     // The project's folder: select [Wave] and Open it.
-                    let (x, y) = row.center();
-                    vec![Step::Touch(x, y), Step::Touch(180, 224), wait(Until::Drawn("Wave\\"), BROWSER_MS, "the Wave folder in Import Files")]
+                    Some(row) => {
+                        let (x, y) = row.center();
+                        vec![Step::Touch(x, y), Step::Touch(180, 224), wait(Until::Drawn("Wave\\"), BROWSER_MS, "the Wave folder in Import Files")]
+                    }
+                    None => return Poll::Fail(DiskError::Screen(format!("the Wave folder of {} in Import Files", ctx.target.project))),
                 }
+            } else if lower.ends_with(":\\") {
+                // The device's root: select the project's folder and Open it.
+                match project_row(screen, &ctx.target) {
+                    Some(row) => {
+                        let (x, y) = row.center();
+                        vec![Step::Touch(x, y), Step::Touch(180, 224), wait(Until::Drawn(".prj\\"), BROWSER_MS, "the project's folder in Import Files")]
+                    }
+                    None => return Poll::Fail(DiskError::Screen(format!("the project {} in Import Files", ctx.target.project))),
+                }
+            } else {
                 // Elsewhere: Close goes up a folder.
-                _ => vec![Step::Touch(220, 224), wait(Until::Drawn(":\\"), BROWSER_MS, "the folder above in Import Files")],
+                vec![Step::Touch(220, 224), wait(Until::Drawn(":\\"), BROWSER_MS, "the folder above in Import Files")]
             };
             Poll::Done(next.into_iter().chain([Step::Sleep(200), Step::WaveFolder(*tries + 1)]).collect())
+        }
+        Step::Device(tries) => {
+            let prefix = ctx.device.path_prefix();
+            if screen.path().is_some_and(|p| p.starts_with(prefix)) {
+                return Poll::Done(Vec::new());
+            }
+            if *tries >= 3 {
+                return Poll::Fail(DiskError::Screen(format!("the {prefix} device in the file browser")));
+            }
+            let (x, y) = ctx.device.button();
+            Poll::Done(vec![
+                Step::Touch(x, y),
+                Step::Wait {
+                    until: Until::Every(10, Box::new(move |_, _, s| s.path().is_some_and(|p| p.starts_with(prefix)))),
+                    ms: BROWSER_MS,
+                    what: String::new(),
+                    soft: true,
+                },
+                Step::Sleep(300),
+                Step::Device(*tries + 1),
+            ])
+        }
+        Step::SaveTarget => {
+            let Some(path) = screen.path() else {
+                return Poll::Fail(DiskError::Screen("the Save Project browser's path".into()));
+            };
+            if !path.starts_with(ctx.device.path_prefix()) {
+                return Poll::Done(vec![Step::Device(0), Step::SaveTarget]);
+            }
+            if project_row(screen, &ctx.target).is_some() {
+                return Poll::Done(vec![Step::PickProject(0), Step::Touch(300, 224)]);
+            }
+            let name = ctx.target.name().to_owned();
+            if !valid_project_name(&name) {
+                return Poll::Fail(DiskError::BadProjectName(name));
+            }
+            // New Project: the OS asks for the name with its keyboard.
+            Poll::Done(vec![
+                Step::Touch(18, 30),
+                wait(Until::Every(10, Box::new(|_, _, s| s.shows("PROJECT Name") && s.shows("Clear"))), SCREEN_MS, "the PROJECT Name keyboard"),
+                Step::TouchText("Clear"),
+                Step::TypeName { name: name.chars().collect(), next: 0, shifts: 0 },
+                Step::Touch(300, 224),
+            ])
+        }
+        Step::TypeName { name, next, shifts } => {
+            if *next >= name.len() {
+                let typed: String = name.iter().collect();
+                return if name_field(screen).trim_end() == typed {
+                    Poll::Done(Vec::new())
+                } else {
+                    Poll::Fail(DiskError::Screen(format!("the project name {typed:?} on the name keyboard")))
+                };
+            }
+            let c = name[*next];
+            let key = if c == ' ' {
+                Some(SPACE_KEY)
+            } else {
+                let label = c.to_string();
+                screen.items().iter().rev().find(|t| t.text == label && (60..175).contains(&t.y)).map(crate::screen::TextItem::center)
+            };
+            let (at, tried) = (*next, *shifts);
+            let name = std::mem::take(name);
+            match key {
+                Some((x, y)) => Poll::Done(vec![Step::Touch(x, y), Step::TypeName { name, next: at + 1, shifts: 0 }]),
+                // The other half of the keyboard has it.
+                None if tried < 2 => Poll::Done(vec![Step::TouchText("Shift"), Step::TypeName { name, next: at, shifts: tried + 1 }]),
+                None => Poll::Fail(DiskError::Screen(format!("the key {c:?} on the name keyboard"))),
+            }
         }
         Step::PickProject(tries) => {
             let Some(path) = screen.path() else {
                 return Poll::Fail(DiskError::Screen("the project browser's path".into()));
             };
             if !path.starts_with(ctx.device.path_prefix()) {
-                return Poll::Fail(DiskError::Screen(format!("the {} device in the project browser", ctx.device.path_prefix())));
+                if *tries >= 3 {
+                    return Poll::Fail(DiskError::Screen(format!("the {} device in the project browser", ctx.device.path_prefix())));
+                }
+                return Poll::Done(vec![Step::Device(0), Step::PickProject(*tries + 1)]);
             }
-            let project_name = project_stem(&ctx.target);
-            let row = screen.items().iter().rev().find(|t| {
-                let lower = t.text.to_ascii_lowercase();
-                (40..190).contains(&t.y) && lower.contains(&format!("[{project_name}")) && lower.contains(".prj")
-            });
-            match row {
+            match project_row(screen, &ctx.target) {
                 Some(row) if row.highlighted => Poll::Done(Vec::new()),
                 Some(row) if *tries < 3 => {
                     let (x, y) = row.center();
@@ -533,6 +660,28 @@ fn poll_step(
             }
         }
     }
+}
+
+/// Where a touch types a space on the name keyboard (its wide blank key).
+const SPACE_KEY: (u16, u16) = (138, 193);
+
+/// The name field of the OS's name keyboard, one character per cell.
+fn name_field(screen: &ScreenText) -> String {
+    let mut cells = std::collections::BTreeMap::new();
+    for t in screen.items().iter().filter(|t| t.y == 37 && (80..224).contains(&t.x)) {
+        cells.insert(t.x, t.text.clone());
+    }
+    cells.into_values().collect()
+}
+
+/// The project browser's row of the flow's project (`[Name    .prj ]`, the name padded).
+fn project_row<'a>(screen: &'a ScreenText, target: &DiskTarget) -> Option<&'a crate::screen::TextItem> {
+    let project_name = project_stem(target);
+    screen.items().iter().rev().find(|t| {
+        let lower = t.text.to_ascii_lowercase();
+        let name = lower.trim_start().strip_prefix('[').and_then(|r| r.split_once(".prj")).map(|(n, _)| n.trim_end());
+        (40..190).contains(&t.y) && name == Some(project_name.as_str())
+    })
 }
 
 /// Whether the browser shows the row of wave `number` marked.
@@ -721,11 +870,23 @@ fn save_project() -> Vec<Step> {
     ];
     steps.extend(disk_screen((165, 80), "DISK Save Project"));
     steps.extend([
-        Step::PickProject(0),
-        Step::Touch(300, 224),
+        Step::SaveTarget,
         wait(Until::Drawn("SAVE PROJECT"), SCREEN_MS, "the SAVE PROJECT confirmation"),
         Step::TouchText("EXECUTE"),
-        wait(Until::Drawn("Completed!"), PROJECT_MS, "the end of Save Project"),
+        wait(
+            Until::Every(
+                50,
+                Box::new(|ctx, _, s| {
+                    // A save onto a project ends with "Completed!"; a new project with the browser
+                    // showing it as current.
+                    s.drawn_since(ctx.mark, "Completed!")
+                        || (s.dialog_title().is_none()
+                            && s.find("Current:").is_some_and(|t| t.text.to_ascii_lowercase().contains(&format!("{}.prj", project_stem(&ctx.target)))))
+                }),
+            ),
+            PROJECT_MS,
+            "the end of Save Project",
+        ),
         Step::Wait { until: Until::Title("DISK Save Project"), ms: SCREEN_MS, what: String::new(), soft: true },
     ]);
     steps.extend(leave_disk());
@@ -785,12 +946,21 @@ fn steps(request: FlowRequest) -> Vec<Step> {
                     if !unsaved.is_empty() && !discard_unsaved {
                         return Err(DiskError::UnsavedWaves(unsaved));
                     }
-                    Ok(vec![Step::Disk { request: DiskRequest::StageProject(files), keep_error: false }])
-                }),
-                then(|ctx, _, _| {
-                    let Some(Ok(DiskReply::ProjectStaged(staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
-                    ctx.staged_project = Some(staged);
-                    Ok(Vec::new())
+                    // No files: load the project as it is on its device.
+                    if files.is_empty() {
+                        return Ok(vec![then(|ctx, _, _| {
+                            ctx.staged_project = Some(StagedProject::default());
+                            Ok(Vec::new())
+                        })]);
+                    }
+                    Ok(vec![
+                        Step::Disk { request: DiskRequest::StageProject(files), keep_error: false },
+                        then(|ctx, _, _| {
+                            let Some(Ok(DiskReply::ProjectStaged(staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+                            ctx.staged_project = Some(staged);
+                            Ok(Vec::new())
+                        }),
+                    ])
                 }),
                 Step::ModeMenu(0),
                 Step::Touch(75, 115),
@@ -879,7 +1049,8 @@ struct Run {
 
 /// Runs [`FlowRequest`]s against a machine, one at a time, between chunks (see the module docs).
 pub struct FlowRunner {
-    queue: VecDeque<(DiskTarget, FlowRequest)>,
+    /// Flows and their projects; `None` is the project the OS has current when the flow starts.
+    queue: VecDeque<(Option<DiskTarget>, FlowRequest)>,
     run: Option<Run>,
     /// The flows' own disk worker: a request of the plugin's waits while a flow runs.
     disk: DiskWorker,
@@ -917,7 +1088,13 @@ impl FlowRunner {
 
     /// Queue a flow on the project at `target`; it runs after those before it.
     pub fn submit(&mut self, target: DiskTarget, request: FlowRequest) {
-        self.queue.push_back((target, request));
+        self.queue.push_back((Some(target), request));
+    }
+
+    /// Queue a flow on the project the OS has current when it starts ([`disk::current_project`];
+    /// the internal project when the OS's RAM does not say).
+    pub fn submit_current(&mut self, request: FlowRequest) {
+        self.queue.push_back((None, request));
     }
 
     /// Whether a flow is running (it owns the panel and the disk).
@@ -961,6 +1138,7 @@ impl FlowRunner {
             // Keep the disk worker's quiet gate current, so a flow's first disk step need not wait.
             let _ = self.disk.poll(m);
             let (target, request) = self.queue.pop_front()?;
+            let target = target.unwrap_or_else(|| disk::current_project(m).unwrap_or_else(DiskTarget::internal));
             self.screen.attach(m);
             self.started = m.cycles;
             let ctx = Ctx {

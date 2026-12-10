@@ -1154,6 +1154,7 @@ pub(crate) mod tests {
             buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
+            pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::panels::xt::XT_SIZE.0, crate::panels::xt::XT_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
         };

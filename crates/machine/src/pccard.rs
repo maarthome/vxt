@@ -330,6 +330,20 @@ impl PcCard {
             .collect()
     }
 
+    /// Write `data` at byte `offset` of the image from outside the OS and mark those sectors
+    /// written, so [`PcCard::take_writes`] reports them. Refused (`false`, nothing written) while
+    /// a command is in its data phase, or unless the range is whole sectors inside the image.
+    pub fn write_image(&mut self, offset: u64, data: &[u8]) -> bool {
+        let Ok(start) = usize::try_from(offset) else { return false };
+        let Some(end) = start.checked_add(data.len()) else { return false };
+        if self.busy() || !start.is_multiple_of(SECTOR) || !data.len().is_multiple_of(SECTOR) || end > self.image.len() {
+            return false;
+        }
+        self.image[start..end].copy_from_slice(data);
+        self.dirty.extend((start / SECTOR) as u32..(end / SECTOR) as u32);
+        true
+    }
+
     /// Whether a command is in its data phase (DRQ set): the host is part-way through a transfer.
     /// The card's transfer state is not in machine snapshots, so a snapshot should be taken while
     /// this is false (see [`crate::Machine::card_busy`]).
@@ -846,6 +860,24 @@ mod tests {
             out.push((code, (0..len).map(|k| byte(c, i + 2 + k)).collect()));
             i += 2 + len;
         }
+    }
+
+    #[test]
+    fn outside_writes_land_in_the_image_and_are_reported_unless_busy() {
+        let mut c = card(8);
+        assert!(c.write_image(512, &[0xAB; 1024]));
+        assert_eq!(&c.image()[512..1536], &[0xAB; 1024]);
+        assert_eq!(c.take_writes(), vec![CardWrite { offset: 512, data: vec![0xAB; 1024] }]);
+        // Not whole sectors, or past the end: nothing written.
+        assert!(!c.write_image(100, &[0; 512]));
+        assert!(!c.write_image(0, &[0; 100]));
+        assert!(!c.write_image(7 * 512, &[0; 1024]));
+        assert!(c.take_writes().is_empty());
+        // Mid-transfer the OS owns the card.
+        lba_command(&mut c, 0x20, 2, 1);
+        assert!(c.busy());
+        assert!(!c.write_image(0, &[1; 512]));
+        assert_eq!(c.image()[0], 0);
     }
 
     #[test]

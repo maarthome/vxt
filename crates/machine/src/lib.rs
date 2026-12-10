@@ -486,6 +486,15 @@ impl Machine {
         self.board.card.as_mut().map(pccard::PcCard::take_writes).unwrap_or_default()
     }
 
+    /// Write `data` into the card's image at byte `offset` from outside the OS (a file put on the
+    /// card between run calls), as if the OS had written those sectors: they are reported by
+    /// [`Machine::take_card_writes`] like the OS's own. Returns `false`, writing nothing, with no
+    /// card, while it is busy ([`Machine::card_busy`]), or when the range is not whole sectors
+    /// inside the image.
+    pub fn write_card(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.board.card.as_mut().is_some_and(|c| c.write_image(offset, data))
+    }
+
     pub fn step(&mut self) {
         self.enter();
         self.observe_hd_gfx();

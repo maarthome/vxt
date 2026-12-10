@@ -20,6 +20,7 @@ use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
 use crate::p00::{PatchFile, PatchLoadResult};
+use crate::pc_card::CardSlot;
 use crate::port::TimedMidi;
 use crate::setup;
 use crate::shared::Shared;
@@ -85,6 +86,12 @@ pub(crate) fn run(
     ring_capacity: usize,
 ) {
     let started = Instant::now();
+    // The card's file is read on a helper thread while the machine is loaded.
+    let mut card_slot = CardSlot::new(config.pc_card.clone());
+    card_slot.publish(&shared.card_status, &shared.card_results);
+    if config.pc_card.is_some() {
+        shared.card_pending_in.fetch_sub(1, Ordering::AcqRel);
+    }
     let outcome = (|| -> Result<()> {
         let hash = cache::hash_file(&config.package)
             .with_context(|| format!("hashing {}", config.package.display()))?;
@@ -162,9 +169,13 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, learner);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, learner);
+        // The card's last changes reach its file, and the file is released, before the engine ends.
+        card_slot.shutdown(Some(&mut m));
         Ok(())
     })();
+    card_slot.shutdown(None);
+    card_slot.publish(&shared.card_status, &shared.card_results);
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
@@ -577,6 +588,7 @@ fn play(
     ring: Ring,
     synth_sync: &mut SynthSync,
     card: &mut CardSync,
+    card_slot: &mut CardSlot,
     mut learner: Option<Learner>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
@@ -632,8 +644,14 @@ fn play(
         }
         feed_ext_audio(m, in_frames, ext_keep);
         take_midi(midi, &mut pending, origin, card, shared);
+        let mut card_commands = 0u64;
         while let Ok(input) = panel.try_recv() {
             let input = match input {
+                PanelInput::PcCard(command) => {
+                    card_slot.submit(command);
+                    card_commands += 1;
+                    continue;
+                }
                 PanelInput::LoadPatches(patches) => {
                     load_patches(m, card, shared, &patches);
                     continue;
@@ -643,7 +661,10 @@ fn play(
                     continue;
                 }
                 PanelInput::Flow { target, request } => {
-                    flows.submit(target, request);
+                    match target {
+                        Some(target) => flows.submit(target, request),
+                        None => flows.submit_current(request),
+                    }
                     continue;
                 }
                 // A running flow owns the panel: the user's touches, switches and dial wait out.
@@ -690,12 +711,17 @@ fn play(
             }
             shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
         }
+        card_slot.poll(m);
+        card_slot.publish(&shared.card_status, &shared.card_results);
+        if card_commands > 0 {
+            shared.card_pending_in.fetch_sub(card_commands, Ordering::AcqRel);
+        }
         if card.catalog_at.is_some_and(|at| m.cycles >= at) {
             card.catalog_at = None;
             SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
-        state::serve(m, &state);
+        state::serve(m, &state, card_slot);
         fill.set_base(shared.fill_setting.load(Ordering::Relaxed));
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
         let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
@@ -713,7 +739,10 @@ fn play(
             }
             let since = *full_since.get_or_insert_with(Instant::now);
             // A flow needs emulated time too: the OS draws and reads its disk only while it runs.
-            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && (card.wants_time(m.cycles) || flows.is_busy()) {
+            if prerolled
+                && since.elapsed() >= HOST_IDLE_AFTER
+                && (card.wants_time(m.cycles) || flows.is_busy() || card_slot.wants_time())
+            {
                 // The host has stopped pulling audio, so the ring stays full and no audio is
                 // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
                 // one chunk here instead of sleeping. Its audio is discarded, and the MIDI origin is
@@ -723,7 +752,9 @@ fn play(
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
                 let _ = m.board.dsp.take_capture();
                 origin += m.cycles - start;
-                state::serve(m, &state);
+                card_slot.poll(m);
+                card_slot.publish(&shared.card_status, &shared.card_results);
+                state::serve(m, &state, card_slot);
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
                 publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
@@ -751,7 +782,9 @@ fn play(
                 l.step(m);
             }
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
-            state::serve(m, &state);
+            card_slot.poll(m);
+            card_slot.publish(&shared.card_status, &shared.card_results);
+            state::serve(m, &state, card_slot);
             card.pump(m, shared);
             let mut produced = 0u64;
             for [l, r] in m.board.dsp.take_capture() {
@@ -821,7 +854,7 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::SysexFile(messages) => card.load_file(messages),
         PanelInput::CancelSysexFile => card.outbox.clear_file(),
         // Handled in the panel loop, before this is reached.
-        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } => {}
+        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } | PanelInput::PcCard(_) => {}
     }
 }
 
