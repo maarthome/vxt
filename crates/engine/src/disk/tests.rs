@@ -54,7 +54,7 @@ fn blank_disk(total: usize) -> Vec<u8> {
 fn stock_disk() -> Vec<u8> {
     let mut img = blank_disk(9 << 20);
     let mut vol = Volume::open(&mut img).expect("formatted");
-    for (n, name) in [(1, "DLP-Crenshaw"), (2, "DLP-Sheryl"), (3, "DLP-Flutterz")] {
+    for (n, name) in [(1, "SMP-Alpha"), (2, "SMP-Beta"), (3, "SMP-Gamma")] {
         vol.write(&format!("{PRJ}/WAVE/{n:03} {name}.w00"), &[n as u8; 36]).expect("link");
     }
     vol.write(&format!("{PRJ}/WAVE/225 Old Pad.wav"), &wav16(1, 44_100, &[1, 2, 3])).expect("wav");
@@ -78,8 +78,8 @@ fn names(img: &mut [u8], dir: &str) -> Vec<String> {
 
 #[test]
 fn wave_and_patch_names_follow_the_os_pattern() {
-    assert_eq!(parse_wave_name("001 DLP-Crenshaw.w00"), Some((1, "DLP-Crenshaw".into(), true)));
-    assert_eq!(parse_wave_name("228 LiveSaw.WAV"), Some((228, "LiveSaw".into(), false)));
+    assert_eq!(parse_wave_name("001 SMP-Alpha.w00"), Some((1, "SMP-Alpha".into(), true)));
+    assert_eq!(parse_wave_name("228 MySaw.WAV"), Some((228, "MySaw".into(), false)));
     assert_eq!(parse_wave_name("Kick.wav"), None);
     assert_eq!(parse_wave_name("000 Zero.wav"), None);
     assert_eq!(parse_wave_name("226 Pad.aif"), None);
@@ -88,8 +88,8 @@ fn wave_and_patch_names_follow_the_os_pattern() {
     assert_eq!(sample_name("a/b:c?.wav"), "a_b_c_");
     assert_eq!(sample_name("Ünïcode.wav"), "_n_code");
     assert_eq!(sample_name(".wav"), "Sample");
-    assert_eq!(patch_file_name(511, " HipTronic 5"), "512  HipTronic 5.p00");
-    assert_eq!(patch_file_name(0, "Da 'V' Code"), "001 Da 'V' Code.p00");
+    assert_eq!(patch_file_name(511, " Lead Pad 5"), "512  Lead Pad 5.p00");
+    assert_eq!(patch_file_name(0, "My 'B' Tone"), "001 My 'B' Tone.p00");
     assert_eq!(patch_file_name(4, "AC/DC"), "005 AC_DC.p00");
 }
 
@@ -128,7 +128,7 @@ fn kept_numbers_replace_links_and_waves_of_the_same_number() {
     stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![2, 225]), &BTreeSet::new()).expect("staged");
     assert_eq!(
         names(&mut img, &wave_dir(PRJ)),
-        ["001 DLP-Crenshaw.w00", "002 Song.wav", "003 DLP-Flutterz.w00", "225 New Pad.wav"]
+        ["001 SMP-Alpha.w00", "002 Song.wav", "003 SMP-Gamma.w00", "225 New Pad.wav"]
     );
     let mut vol = Volume::open(&mut img).expect("volume");
     let bad = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![1000, 5]), &BTreeSet::new());
@@ -176,6 +176,23 @@ fn an_unreadable_file_refuses_the_whole_batch_and_changes_nothing() {
 }
 
 #[test]
+fn a_batch_that_could_never_fit_sample_ram_is_refused_before_it_is_decoded() {
+    let mut img = stock_disk();
+    let before = img.clone();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    // Three 8 kHz voice memos: 0.9 MB files, 9.9 MB each at 44.1 kHz; together more than sample RAM.
+    let memo = crate::wavefile::tests::wav_with(&crate::wavefile::tests::fmt(1, 1, 8_000, 8), &[], &vec![0x80; 900_000]);
+    let files: Vec<AudioFile> = (1..=3).map(|i| file(&format!("Memo {i}.wav"), memo.clone())).collect();
+    let err = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::NextFree, &BTreeSet::new()).unwrap_err();
+    assert_eq!(err, DiskError::NoSampleMemory { needed: 3 * (9_922_500 + SAMPLE_OVERHEAD_BYTES), free: SAMPLE_MEMORY_BYTES });
+    // One that is too long on its own names the file.
+    let long = crate::wavefile::tests::wav_with(&crate::wavefile::tests::fmt(1, 1, 8_000, 8), &[], &vec![0x80; 4_000_000]);
+    let err = stage_waves(&mut vol, PRJ, &[file("Lecture.wav", long)], &WaveNumbers::NextFree, &BTreeSet::new()).unwrap_err();
+    assert!(err.to_string().starts_with("Lecture.wav: too long for the synth"), "{err}");
+    assert_unchanged(&img, &before);
+}
+
+#[test]
 fn no_free_number_is_an_error() {
     let mut img = stock_disk();
     let mut vol = Volume::open(&mut img).expect("volume");
@@ -195,7 +212,7 @@ fn patch(slot: u16, name: &str, zone0: [(i32, u16); 2]) -> PatchFile {
 fn staged_patches_replace_the_file_of_their_number() {
     let mut img = stock_disk();
     let mut vol = Volume::open(&mut img).expect("volume");
-    vol.write(&format!("{PRJ}/PATCH/017 Meteor.p00"), &[0; 10]).expect("old");
+    vol.write(&format!("{PRJ}/PATCH/017 Old Lead.p00"), &[0; 10]).expect("old");
     vol.write(&format!("{PRJ}/PATCH/018 Other.p00"), &[0; 10]).expect("old");
     let written = stage_patches(&mut vol, PRJ, &layout(), &[patch(16, "New One", [(1, 225), (0, 1)])]).expect("staged");
     assert_eq!(written, ["017 New One.p00"]);
@@ -260,9 +277,9 @@ fn a_project_export_has_every_patch_wave_and_settings_file() {
             "Patch/002 Two.p00",
             "Patch/003.p00",
             "V-Synth System.s00",
-            "Wave/001 DLP-Crenshaw.w00",
-            "Wave/002 DLP-Sheryl.w00",
-            "Wave/003 DLP-Flutterz.w00",
+            "Wave/001 SMP-Alpha.w00",
+            "Wave/002 SMP-Beta.w00",
+            "Wave/003 SMP-Gamma.w00",
             "Wave/225 Old Pad.wav",
         ]
     );
@@ -355,6 +372,64 @@ fn a_staged_project_keeps_its_numbers_and_replaces_files_of_the_same_number() {
     assert_eq!(read(&mut img, &format!("{PRJ}/V-Synth System.s00")), b"new system");
 }
 
+/// Every file under `dir` (recursively) with its contents, by path.
+fn tree(img: &mut [u8], dir: &str) -> Vec<(String, Vec<u8>)> {
+    let vol = Volume::open(img).expect("volume");
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        for e in vol.list(&d).expect("dir") {
+            let path = format!("{d}/{}", e.name);
+            if e.is_dir {
+                todo.push(path);
+            } else {
+                let bytes = vol.read(&path).expect("file");
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn an_unstaged_project_puts_back_every_file_it_replaced_or_removed() {
+    let mut img = stock_disk();
+    {
+        let mut vol = Volume::open(&mut img).expect("volume");
+        vol.write(&format!("{PRJ}/PATCH/001 Old One.p00"), &[7; 10]).expect("old patch");
+        vol.write(&format!("{PRJ}/PATCH/002 Kept.p00"), &[8; 10]).expect("other patch");
+    }
+    let before = tree(&mut img, PRJ);
+    let free = Volume::open(&mut img).expect("volume").free_bytes();
+    // Replaces link 002 and WAV 225, patch 001 and the settings file; adds WAV 017.
+    let mut files = preset([17, 2], &[17, 2]);
+    files.push(ProjectFile { path: "Wave/225 New Pad.wav".into(), bytes: wav16(1, 44_100, &[5; 4]) });
+    files.push(ProjectFile { path: "V-Synth System.s00".into(), bytes: b"new system".to_vec() });
+    let staged = stage_project(&mut Volume::open(&mut img).expect("volume"), PRJ, &layout(), &files).expect("staged");
+    assert_ne!(tree(&mut img, PRJ), before);
+    let mut removed: Vec<&str> = staged.undo.removed.iter().map(|f| f.path.as_str()).collect();
+    removed.sort_unstable();
+    assert_eq!(
+        removed,
+        [
+            "INTERNAL.PRJ/PATCH/001 Old One.p00",
+            "INTERNAL.PRJ/V-Synth System.s00",
+            "INTERNAL.PRJ/WAVE/002 SMP-Beta.w00",
+            "INTERNAL.PRJ/WAVE/225 Old Pad.wav"
+        ]
+    );
+    unstage_project(&mut Volume::open(&mut img).expect("volume"), &staged.undo).expect("unstaged");
+    assert_eq!(tree(&mut img, PRJ), before, "the project's files are not as before");
+    assert_eq!(Volume::open(&mut img).expect("volume").free_bytes(), free);
+    // Through the request, as the flow sends it: twice is harmless (the written files are gone).
+    let view = card_view(None);
+    let mut slot = None;
+    let mut vol = Volume::open(&mut img).expect("volume");
+    assert_eq!(apply(&mut vol, PRJ, &DiskRequest::UnstageProject(staged.undo), &view, &mut slot), Ok(DiskReply::ProjectUnstaged));
+    assert_eq!(tree(&mut img, PRJ), before);
+}
+
 #[test]
 fn a_project_that_does_not_fit_or_repeats_a_number_changes_nothing() {
     let mut img = stock_disk();
@@ -379,7 +454,7 @@ fn removing_waves_removes_only_the_named_files_present() {
     let mut vol = Volume::open(&mut img).expect("volume");
     let removed = remove_waves(&mut vol, PRJ, &["225 Old Pad.wav".into(), "226 Gone.wav".into(), "225 Old Pad.wav".into()]).expect("removed");
     assert_eq!(removed, ["225 Old Pad.wav"]);
-    assert_eq!(names(&mut img, &wave_dir(PRJ)), ["001 DLP-Crenshaw.w00", "002 DLP-Sheryl.w00", "003 DLP-Flutterz.w00"]);
+    assert_eq!(names(&mut img, &wave_dir(PRJ)), ["001 SMP-Alpha.w00", "002 SMP-Beta.w00", "003 SMP-Gamma.w00"]);
 }
 
 /// What a card job sees in RAM: no samples, the given current project.
@@ -471,4 +546,17 @@ fn the_current_project_is_read_from_the_os_path() {
         assert_eq!(parse(bad), None, "{bad:?}");
     }
     assert_eq!(parse_current(b"C:\\no end.prj\\"), None);
+}
+
+#[test]
+fn an_import_stopped_after_execute_says_what_is_already_in_sample_memory() {
+    let stopped = DiskError::Screen("the import to finish".into());
+    let named = DiskError::PartlyImported { error: Box::new(stopped.clone()), in_memory: vec!["225 Kick".into(), "226 Snare".into()] };
+    assert_eq!(
+        named.to_string(),
+        "the synth's screen did not show the import to finish; the operation was stopped and the synth left at its play screen. \
+         The synth had already taken 2 samples into its memory, not saved: 225 Kick, 226 Snare"
+    );
+    let unknown = DiskError::PartlyImported { error: Box::new(stopped), in_memory: Vec::new() };
+    assert!(unknown.to_string().ends_with("some of the samples may already be in its memory, not saved"), "{unknown}");
 }

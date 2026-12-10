@@ -13,14 +13,17 @@
 //! insert the same file and the two never write over each other. Every failure is a
 //! [`CardFileError`] with a message for the user; a failed insert or create leaves the slot and the
 //! file as they were, and a failed write-back is reported in [`CardStatus::last_error`] while the
-//! synth plays on.
+//! synth plays on. The writer keeps the sectors it could not write and tries them again; until
+//! they are in the file the error stays, and an eject keeps the card in (the image in memory is
+//! then the only whole copy) and reports [`CardFileError::WriteBack`].
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -163,7 +166,9 @@ pub struct CardStatus {
     /// A card operation is queued or running (insert, create, eject).
     pub busy: bool,
     /// The last error of a card operation or of writing back, for the user. Cleared by the next
-    /// successful insert, create or eject.
+    /// successful insert, create or eject, except a write-back error: that one stays until the
+    /// sectors it concerns have reached the file (the writer retries them on every write-back,
+    /// flush and eject).
     pub last_error: Option<String>,
 }
 
@@ -267,95 +272,223 @@ fn create(path: &Path, size_bytes: u64) -> Result<Loaded, CardFileError> {
 
 enum WriteMsg {
     Write(Vec<CardWrite>),
-    /// Make what was written so far durable, and say whether every write since the last flush
-    /// worked.
+    /// Write what failed before again, make what was written durable, and say whether the file
+    /// has every change so far.
     Flush(mpsc::Sender<Result<(), String>>),
-    /// Flush, then unlock and close the file.
+    /// Flush; when the file then has every change, unlock and close it. When it does not, the file
+    /// stays open (and locked) and the writer carries on: the card must not be taken out.
     Close(mpsc::Sender<Result<(), String>>),
+}
+
+/// The writer's news for the slot.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteEvent {
+    /// The file lacks changes (a write or a sync failed): reported once, until [`WriteEvent::Synced`].
+    Failed(String),
+    /// Every change reported missing has reached the file since.
+    Synced,
+}
+
+/// The card file the writer owns: a [`File`], or in tests one whose writes can be made to fail.
+trait CardFile: Send + 'static {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
+    fn sync_data(&mut self) -> io::Result<()>;
+    fn sync_all(&mut self) -> io::Result<()>;
+    fn unlock(&mut self);
+}
+
+impl CardFile for File {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.write_all(data)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        File::sync_data(self)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        File::sync_all(self)
+    }
+
+    fn unlock(&mut self) {
+        let _ = File::unlock(self);
+    }
+}
+
+/// What the file lacks: the newest contents of every sector whose write failed (by byte offset),
+/// and whether the last sync failed. A sector leaves once a write of it succeeds, so a retry never
+/// puts older contents over newer ones.
+struct Backlog<F: CardFile> {
+    file: F,
+    sectors: std::collections::BTreeMap<u64, Vec<u8>>,
+    sync_failed: bool,
+    error: String,
+    /// The slot has been told the file lacks changes ([`WriteEvent::Failed`]).
+    reported: bool,
+    out_of_sync: Arc<AtomicBool>,
+    events: mpsc::Sender<WriteEvent>,
+}
+
+impl<F: CardFile> Backlog<F> {
+    /// Write `runs`; the sectors of a run that fails are kept for a retry.
+    fn write(&mut self, runs: &[CardWrite]) {
+        for run in runs {
+            let sectors = run.data.chunks(SECTOR as usize).enumerate().map(|(i, d)| (run.offset + i as u64 * SECTOR, d));
+            match self.file.write_at(run.offset, &run.data) {
+                Ok(()) => {
+                    for (offset, _) in sectors {
+                        self.sectors.remove(&offset);
+                    }
+                }
+                Err(e) => {
+                    self.error = e.to_string();
+                    for (offset, data) in sectors {
+                        self.sectors.insert(offset, data.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Write the kept sectors again, contiguous ones as one run.
+    fn retry(&mut self) {
+        if self.sectors.is_empty() {
+            return;
+        }
+        let mut runs: Vec<CardWrite> = Vec::new();
+        for (&offset, data) in &self.sectors {
+            match runs.last_mut() {
+                Some(run) if run.offset + run.data.len() as u64 == offset => run.data.extend_from_slice(data),
+                _ => runs.push(CardWrite { offset, data: data.clone() }),
+            }
+        }
+        self.write(&runs);
+    }
+
+    fn sync(&mut self, all: bool) {
+        let synced = if all { self.file.sync_all() } else { self.file.sync_data() };
+        self.sync_failed = synced.is_err();
+        if let Err(e) = synced {
+            self.error = e.to_string();
+        }
+    }
+
+    fn in_sync(&self) -> bool {
+        self.sectors.is_empty() && !self.sync_failed
+    }
+
+    /// Tell the slot when the file starts or stops lacking changes.
+    fn report(&mut self) {
+        let in_sync = self.in_sync();
+        self.out_of_sync.store(!in_sync, Ordering::Release);
+        if !in_sync && !self.reported {
+            self.reported = true;
+            let _ = self.events.send(WriteEvent::Failed(self.error.clone()));
+        } else if in_sync && self.reported {
+            self.reported = false;
+            let _ = self.events.send(WriteEvent::Synced);
+        }
+    }
+
+    fn outcome(&self) -> Result<(), String> {
+        if self.in_sync() { Ok(()) } else { Err(self.error.clone()) }
+    }
 }
 
 /// The `vxt-card` thread that owns the inserted card's file.
 struct Writer {
     tx: mpsc::Sender<WriteMsg>,
     handle: Option<JoinHandle<()>>,
-    /// Write errors are reported here (the slot's status) as they happen.
-    errors: mpsc::Receiver<String>,
+    /// Whether the file lacks changes, and when that starts and stops (see [`WriteEvent`]).
+    events: mpsc::Receiver<WriteEvent>,
+    out_of_sync: Arc<AtomicBool>,
 }
 
 impl Writer {
-    fn start(mut file: File, path: &Path) -> Result<Self, CardFileError> {
+    fn start(file: impl CardFile, path: &Path) -> Result<Self, CardFileError> {
         let (tx, rx) = mpsc::channel::<WriteMsg>();
-        let (err_tx, errors) = mpsc::channel();
+        let (events_tx, events) = mpsc::channel();
+        let out_of_sync = Arc::new(AtomicBool::new(false));
+        let mut backlog = Backlog {
+            file,
+            sectors: std::collections::BTreeMap::new(),
+            sync_failed: false,
+            error: String::new(),
+            reported: false,
+            out_of_sync: Arc::clone(&out_of_sync),
+            events: events_tx,
+        };
         let handle = std::thread::Builder::new()
             .name("vxt-card".into())
             .spawn(move || {
                 let _utility = crate::qos::set_utility();
-                let mut failed: Option<String> = None;
-                let write = |file: &mut File, run: &CardWrite| -> io::Result<()> {
-                    file.seek(SeekFrom::Start(run.offset))?;
-                    file.write_all(&run.data)
-                };
                 for msg in rx {
                     match msg {
                         WriteMsg::Write(runs) => {
-                            for run in &runs {
-                                if let Err(e) = write(&mut file, run) {
-                                    let text = format!("{e}");
-                                    if failed.is_none() {
-                                        let _ = err_tx.send(text.clone());
-                                    }
-                                    failed = Some(text);
-                                }
-                            }
+                            backlog.write(&runs);
+                            // A file that came back (a drive remounted) takes the backlog too.
+                            backlog.retry();
                         }
                         WriteMsg::Flush(reply) => {
-                            let synced = file.sync_data().map_err(|e| e.to_string());
-                            let outcome = match (failed.take(), synced) {
-                                (Some(e), _) | (None, Err(e)) => Err(e),
-                                (None, Ok(())) => Ok(()),
-                            };
-                            if let Err(e) = &outcome {
-                                let _ = err_tx.send(e.clone());
-                            }
-                            let _ = reply.send(outcome);
+                            backlog.retry();
+                            backlog.sync(false);
+                            let _ = reply.send(backlog.outcome());
                         }
                         WriteMsg::Close(reply) => {
-                            let synced = file.sync_all().map_err(|e| e.to_string());
-                            let outcome = match (failed.take(), synced) {
-                                (Some(e), _) | (None, Err(e)) => Err(e),
-                                (None, Ok(())) => Ok(()),
-                            };
-                            let _ = file.unlock();
-                            drop(file);
+                            backlog.retry();
+                            backlog.sync(true);
+                            let outcome = backlog.outcome();
+                            backlog.report();
+                            if outcome.is_ok() {
+                                backlog.file.unlock();
+                                let _ = reply.send(outcome);
+                                return;
+                            }
                             let _ = reply.send(outcome);
-                            return;
+                            continue;
                         }
                     }
+                    backlog.report();
                 }
-                // The slot dropped its end without closing (the worker unwound): still sync.
-                let _ = file.sync_all();
-                let _ = file.unlock();
+                // The slot let go without a successful close (the engine stops): a last try.
+                backlog.retry();
+                backlog.sync(true);
+                backlog.file.unlock();
             })
             .map_err(|e| CardFileError::Io { path: path.to_path_buf(), error: format!("could not start the card thread: {e}") })?;
-        Ok(Self { tx, handle: Some(handle), errors })
+        Ok(Self { tx, handle: Some(handle), events, out_of_sync })
     }
 
     fn write(&self, runs: Vec<CardWrite>) {
         let _ = self.tx.send(WriteMsg::Write(runs));
     }
 
-    /// Ask for a flush; the receiver says when the file has it.
+    /// Ask for a flush; the receiver says when the file has every change (or which error stops it).
     fn flush(&self) -> mpsc::Receiver<Result<(), String>> {
         let (reply, rx) = mpsc::channel();
         let _ = self.tx.send(WriteMsg::Flush(reply));
         rx
     }
 
-    /// Ask for the file to be flushed and closed; the receiver says when it is.
-    fn close(mut self) -> (mpsc::Receiver<Result<(), String>>, Option<JoinHandle<()>>) {
+    /// Ask for the file to be flushed and closed; the receiver says when it is closed, or why it
+    /// stays open (the writer then carries on).
+    fn close(&self) -> mpsc::Receiver<Result<(), String>> {
         let (reply, rx) = mpsc::channel();
         let _ = self.tx.send(WriteMsg::Close(reply));
-        (rx, self.handle.take())
+        rx
+    }
+
+    /// Whether the file lacks changes the writer has been given (as of its last message).
+    fn out_of_sync(&self) -> bool {
+        self.out_of_sync.load(Ordering::Acquire)
+    }
+
+    /// After a close that succeeded: the thread has ended.
+    fn closed(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -365,6 +498,8 @@ impl Drop for Writer {
             let (reply, rx) = mpsc::channel();
             let _ = self.tx.send(WriteMsg::Close(reply));
             let _ = rx.recv_timeout(Duration::from_secs(30));
+            // A close that failed leaves the thread waiting for more: let go of it.
+            self.tx = mpsc::channel().0;
             let _ = handle.join();
         }
     }
@@ -380,9 +515,12 @@ enum Slot {
     Loading { rx: mpsc::Receiver<Result<Loaded, CardFileError>>, handle: JoinHandle<()> },
     Inserted { path: PathBuf, size: u64, writer: Writer },
     /// Waiting for the OS to finish a transfer before the card is taken out.
-    Ejecting { path: PathBuf, size: u64, writer: Writer, deadline: Instant },
-    /// Taken out; the file is being flushed and closed.
-    Closing { path: PathBuf, rx: mpsc::Receiver<Result<(), String>>, handle: Option<JoinHandle<()>> },
+    /// With `retry`, the file lacked changes when the eject began: the writer is trying them again,
+    /// and the card is only taken out if that works.
+    Ejecting { path: PathBuf, size: u64, writer: Writer, deadline: Instant, retry: Option<mpsc::Receiver<Result<(), String>>> },
+    /// Taken out; the file is being flushed and closed. The image is kept until the file has every
+    /// change: a close that fails puts the card back in.
+    Closing { path: PathBuf, size: u64, image: Vec<u8>, writer: Writer, rx: mpsc::Receiver<Result<(), String>> },
 }
 
 /// The card slot's file side, run by the worker between chunks (see the module docs).
@@ -401,6 +539,9 @@ pub(crate) struct CardSlot {
     done: Vec<CardFileResult>,
     status: CardStatus,
     status_changed: bool,
+    /// Why the inserted card's file lacks changes, while it does: shown in the status until the
+    /// writer has written them.
+    write_error: Option<String>,
 }
 
 impl CardSlot {
@@ -418,6 +559,7 @@ impl CardSlot {
             done: Vec::new(),
             status: CardStatus::default(),
             status_changed: true,
+            write_error: None,
         };
         if let Some(path) = path {
             slot.submit(CardCommand::Insert(path));
@@ -462,7 +604,7 @@ impl CardSlot {
             }
             CardCommand::Eject => match std::mem::replace(&mut self.slot, Slot::Empty) {
                 Slot::Inserted { path, size, writer } => {
-                    self.slot = Slot::Ejecting { path, size, writer, deadline: Instant::now() + EJECT_TIMEOUT };
+                    self.slot = Slot::Ejecting { path, size, writer, deadline: Instant::now() + EJECT_TIMEOUT, retry: None };
                 }
                 other => {
                     self.slot = other;
@@ -485,23 +627,47 @@ impl CardSlot {
 
     fn finish(&mut self, result: CardFileResult) {
         match &result {
-            Ok(_) => self.status.last_error = None,
+            // A file that still lacks changes stays reported.
+            Ok(_) => self.status.last_error = self.write_error_text(),
             Err(e) => self.status.last_error = Some(e.to_string()),
         }
         self.done.push(result);
         self.status_changed = true;
     }
 
+    /// The status text of [`CardSlot::write_error`].
+    fn write_error_text(&self) -> Option<String> {
+        let path = match &self.slot {
+            Slot::Inserted { path, .. } | Slot::Ejecting { path, .. } | Slot::Closing { path, .. } => path.clone(),
+            _ => PathBuf::new(),
+        };
+        self.write_error.clone().map(|error| CardFileError::WriteBack { path, error }.to_string())
+    }
+
+    /// The writer's news since the last poll: a file that lacks changes stays reported until they
+    /// are written.
+    fn take_writer_events(&mut self) {
+        let (Slot::Inserted { writer, .. } | Slot::Ejecting { writer, .. } | Slot::Closing { writer, .. }) = &self.slot else {
+            return;
+        };
+        let mut changed = false;
+        while let Ok(event) = writer.events.try_recv() {
+            changed = true;
+            self.write_error = match event {
+                WriteEvent::Failed(error) => Some(error),
+                WriteEvent::Synced => None,
+            };
+        }
+        if changed {
+            self.status.last_error = self.write_error_text();
+            self.status_changed = true;
+        }
+    }
+
     /// Advance: take the OS's writes, hand them to the file when due, insert a loaded image, carry
     /// on an eject. Call between chunks. Cheap with an empty slot and nothing queued.
     pub(crate) fn poll(&mut self, m: &mut Machine) {
-        // Write errors reported by the writer since the last poll.
-        if let Slot::Inserted { writer, path, .. } | Slot::Ejecting { writer, path, .. } = &self.slot
-            && let Ok(error) = writer.errors.try_recv()
-        {
-            self.status.last_error = Some(CardFileError::WriteBack { path: path.clone(), error }.to_string());
-            self.status_changed = true;
-        }
+        self.take_writer_events();
         match &mut self.slot {
             Slot::Empty => {}
             Slot::Loading { rx, .. } => match rx.try_recv() {
@@ -517,19 +683,38 @@ impl CardSlot {
                 }
             },
             Slot::Inserted { .. } => self.collect(m, false),
-            Slot::Ejecting { deadline, .. } => {
-                if m.card_busy() {
+            Slot::Ejecting { deadline, retry, writer, .. } => {
+                // The file lacked changes: the image in the machine is the only whole copy, so the
+                // card stays in unless the writer's retry gets them into the file.
+                let retried = match retry.as_ref().map(mpsc::Receiver::try_recv) {
+                    None => None,
+                    Some(Err(mpsc::TryRecvError::Empty)) => return,
+                    Some(Ok(Ok(()))) => Some(Ok(())),
+                    Some(Ok(Err(error))) => Some(Err(error)),
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => Some(Err("the card thread stopped".to_owned())),
+                };
+                if retried.is_some() {
+                    *retry = None;
+                }
+                if let Some(Err(error)) = retried {
+                    let Slot::Ejecting { path, size, writer, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
+                    self.slot = Slot::Inserted { path: path.clone(), size, writer };
+                    self.write_error = Some(error.clone());
+                    self.finish(Err(CardFileError::WriteBack { path, error }));
+                } else if m.card_busy() {
                     if Instant::now() >= *deadline {
                         let Slot::Ejecting { path, size, writer, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
                         self.slot = Slot::Inserted { path, size, writer };
                         self.finish(Err(CardFileError::Busy));
                     }
+                } else if retried.is_none() && writer.out_of_sync() {
+                    *retry = Some(writer.flush());
                 } else {
                     self.collect(m, true);
-                    let _image = m.eject_card();
-                    let Slot::Ejecting { path, writer, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
-                    let (rx, handle) = writer.close();
-                    self.slot = Slot::Closing { path, rx, handle };
+                    let image = m.eject_card().unwrap_or_default();
+                    let Slot::Ejecting { path, size, writer, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
+                    let rx = writer.close();
+                    self.slot = Slot::Closing { path, size, image, writer, rx };
                     self.status.path = None;
                     self.status.size_bytes = 0;
                     self.status.free_bytes = None;
@@ -539,14 +724,30 @@ impl CardSlot {
             Slot::Closing { rx, .. } => match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
                 outcome => {
-                    let Slot::Closing { path, handle, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
-                    if let Some(handle) = handle {
-                        let _ = handle.join();
-                    }
+                    let Slot::Closing { path, size, image, writer, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else { return };
                     match outcome {
-                        Ok(Ok(())) => self.finish(Ok(CardFileReply::Ejected { path })),
-                        Ok(Err(error)) => self.finish(Err(CardFileError::WriteBack { path, error })),
-                        Err(_) => self.finish(Err(CardFileError::WriteBack { path, error: "the card thread stopped".into() })),
+                        Ok(Ok(())) => {
+                            writer.closed();
+                            self.write_error = None;
+                            self.finish(Ok(CardFileReply::Ejected { path }));
+                        }
+                        failed => {
+                            // The file lacks the last changes: put the card back, with every write
+                            // the OS made, and keep the file open for a later flush or eject.
+                            let error = match failed {
+                                Ok(Err(error)) => error,
+                                _ => "the card thread stopped".into(),
+                            };
+                            if m.insert_card(image).is_ok() {
+                                let _ = m.take_card_writes();
+                                self.slot = Slot::Inserted { path: path.clone(), size, writer };
+                                self.status.path = Some(path.clone());
+                                self.status.size_bytes = size;
+                                self.refresh_usage(m);
+                            }
+                            self.write_error = Some(error.clone());
+                            self.finish(Err(CardFileError::WriteBack { path, error }));
+                        }
                     }
                 }
             },
@@ -651,10 +852,11 @@ impl CardSlot {
             Slot::Loading { handle, .. } => {
                 let _ = handle.join();
             }
-            Slot::Closing { rx, handle, .. } => {
-                let _ = rx.recv_timeout(Duration::from_secs(30));
-                if let Some(handle) = handle {
-                    let _ = handle.join();
+            Slot::Closing { rx, writer, .. } => {
+                if let Ok(Ok(())) = rx.recv_timeout(Duration::from_secs(30)) {
+                    writer.closed();
+                } else {
+                    drop(writer);
                 }
             }
             Slot::Empty => {}

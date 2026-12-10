@@ -23,6 +23,13 @@ pub const OS_RATES: [u32; 2] = [44_100, 48_000];
 pub const RESAMPLE_TO: u32 = 44_100;
 /// Source rates read at all; outside these a header is more likely wrong than the audio.
 const RATE_RANGE: std::ops::RangeInclusive<u32> = 1_000..=384_000;
+/// The longest sample [`to_os_wav`] makes, in the bytes the OS stores it in (16 bits a sample):
+/// the synth's sample memory ([`crate::disk::SAMPLE_MEMORY_BYTES`]) with headroom. A
+/// longer one could never be loaded, so it is refused from its header, before anything is decoded.
+pub const MAX_SAMPLE_BYTES: u64 = 32 << 20;
+/// The longest source [`to_os_wav`] decodes, as 16-bit bytes: a source at a high rate shrinks
+/// when it is resampled, but its decoded form must stay bounded too.
+pub const MAX_SOURCE_BYTES: u64 = 2 * MAX_SAMPLE_BYTES;
 
 /// Why a file cannot be imported.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +42,11 @@ pub enum AudioFileError {
     TooManyChannels(u16),
     /// No sample frames.
     Empty,
+    /// Longer than the synth's sample memory could ever hold: `bytes` as the synth would store it
+    /// (or, for `source`, the decoded source as 16-bit samples).
+    TooLong { bytes: u64, source: bool },
+    /// This computer could not give the memory to convert it.
+    OutOfMemory,
 }
 
 impl fmt::Display for AudioFileError {
@@ -44,11 +56,39 @@ impl fmt::Display for AudioFileError {
             Self::Unsupported(what) => write!(f, "unsupported audio encoding: {what}"),
             Self::TooManyChannels(n) => write!(f, "{n} channels: the V-Synth takes mono or stereo samples"),
             Self::Empty => f.write_str("the file holds no audio"),
+            Self::TooLong { bytes, source: false } => write!(
+                f,
+                "too long for the synth: it would take {} of sample memory, which holds {}",
+                megabytes(*bytes),
+                megabytes(crate::disk::SAMPLE_MEMORY_BYTES)
+            ),
+            Self::TooLong { bytes, source: true } => write!(
+                f,
+                "too long to convert: {} of audio at its own rate, more than {} (the synth's sample memory holds {})",
+                megabytes(*bytes),
+                megabytes(MAX_SOURCE_BYTES),
+                megabytes(crate::disk::SAMPLE_MEMORY_BYTES)
+            ),
+            Self::OutOfMemory => f.write_str("this computer has not enough free memory to convert it"),
         }
     }
 }
 
 impl std::error::Error for AudioFileError {}
+
+/// Bytes as megabytes, counted as the synth's screens and the disk messages count them (MiB).
+#[allow(clippy::cast_precision_loss, reason = "shown with one decimal")]
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / f64::from(1u32 << 20))
+}
+
+/// An empty vector with room for `len` items, or [`AudioFileError::OutOfMemory`]: a conversion
+/// must not abort the host when the memory is not there.
+fn buffer<T>(len: usize) -> Result<Vec<T>, AudioFileError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| AudioFileError::OutOfMemory)?;
+    Ok(v)
+}
 
 /// Decoded audio: interleaved samples scaled to the full `i32` range.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,16 +117,58 @@ impl Audio {
 /// # Errors
 /// As [`decode`], for a file that is not passed through.
 pub fn to_os_wav(file: &[u8]) -> Result<Vec<u8>, AudioFileError> {
+    os_bytes(file)?;
     if let Ok(info) = wav_info(file)
         && info.is_os_ready()
     {
-        return Ok(file.to_vec());
+        let mut out = buffer(file.len())?;
+        out.extend_from_slice(file);
+        return Ok(out);
     }
     let mut audio = decode(file)?;
     if !OS_RATES.contains(&audio.rate) {
         audio = resample(&audio, RESAMPLE_TO)?;
     }
     Ok(encode_wav(&audio))
+}
+
+/// Bytes of sample RAM the OS will take for the frames of `file` once [`to_os_wav`] has converted
+/// it (16 bits a sample, at 44.1 or 48 kHz), read from its header alone: nothing is decoded.
+///
+/// # Errors
+/// As [`decode`] for a header it cannot read, and [`AudioFileError::TooLong`] when the result
+/// would exceed [`MAX_SAMPLE_BYTES`], or the decoded source [`MAX_SOURCE_BYTES`].
+pub fn os_bytes(file: &[u8]) -> Result<u64, AudioFileError> {
+    let (frames, channels, rate) = match file.get(..4) {
+        Some(b"RIFF") => {
+            let info = wav_info(file)?;
+            check_channels(info.channels)?;
+            let bytes = u64::from(info.container_bits.div_ceil(8)).max(1);
+            (info.data.len() as u64 / bytes / u64::from(info.channels), info.channels, info.rate)
+        }
+        Some(b"FORM") => {
+            let aiff = aiff_info(file)?;
+            (aiff.count as u64 / u64::from(aiff.channels), aiff.channels, aiff.rate)
+        }
+        _ => return Err(AudioFileError::Unreadable("no RIFF or FORM header")),
+    };
+    if frames == 0 {
+        return Err(AudioFileError::Empty);
+    }
+    if !RATE_RANGE.contains(&rate) {
+        return Err(AudioFileError::Unsupported(format!("sample rate {rate} Hz")));
+    }
+    let per_frame = u64::from(channels) * 2;
+    let source = frames * per_frame;
+    if source > MAX_SOURCE_BYTES {
+        return Err(AudioFileError::TooLong { bytes: source, source: true });
+    }
+    let out_frames = if OS_RATES.contains(&rate) { frames } else { (frames * u64::from(RESAMPLE_TO)).div_ceil(u64::from(rate)) };
+    let bytes = out_frames * per_frame;
+    if bytes > MAX_SAMPLE_BYTES {
+        return Err(AudioFileError::TooLong { bytes, source: false });
+    }
+    Ok(bytes)
 }
 
 /// Bytes of sample RAM the OS takes for the frames of `wav`, a file [`to_os_wav`] made: it holds
@@ -170,17 +252,21 @@ pub fn resample(audio: &Audio, rate: u32) -> Result<Audio, AudioFileError> {
     let refused = || AudioFileError::Unsupported(format!("converting {} Hz to {rate} Hz", audio.rate));
     let mut fft = Fft::<f32>::new(audio.rate as usize, rate as usize, 1024, channels, FixedSync::Both).map_err(|_| refused())?;
     let scale = 1.0 / 2_147_483_648.0f32;
+    let mut input = buffer(audio.samples.len())?;
     #[allow(clippy::cast_precision_loss, reason = "f32 keeps 24 bits, more than the OS stores")]
-    let input: Vec<f32> = audio.samples.iter().map(|&s| s as f32 * scale).collect();
+    input.extend(audio.samples.iter().map(|&s| s as f32 * scale));
     let room = fft.process_all_needed_output_len(frames);
-    let mut output = vec![0.0f32; room * channels];
+    let mut output = buffer(room * channels)?;
+    output.resize(room * channels, 0.0f32);
     let (Ok(in_buf), Ok(mut out_buf)) =
         (InterleavedSlice::new(&input, channels, frames), InterleavedSlice::new_mut(&mut output, channels, room))
     else {
         return Err(refused());
     };
     let (_, produced) = fft.process_all_into_buffer(&in_buf, &mut out_buf, frames, None).map_err(|_| refused())?;
-    let samples = output[..(produced * channels).min(output.len())].iter().map(|&v| from_float(f64::from(v))).collect();
+    let produced = &output[..(produced * channels).min(output.len())];
+    let mut samples = buffer(produced.len())?;
+    samples.extend(produced.iter().map(|&v| from_float(f64::from(v))));
     Ok(Audio { rate, channels: audio.channels, bits: audio.bits, samples })
 }
 
@@ -280,26 +366,39 @@ fn decode_wav(file: &[u8]) -> Result<Audio, AudioFileError> {
         other => return Err(AudioFileError::Unsupported(format!("WAV format {other:#06x}"))),
     };
     let bytes = usize::from(info.container_bits / 8);
-    let samples = match (float, info.container_bits) {
-        (false, 8) => info.data.iter().map(|&b| (i32::from(b) - 128) << 24).collect(),
-        (false, 16 | 24 | 32) => info
-            .data
-            .chunks_exact(bytes)
-            .map(|s| {
-                let mut v = [0u8; 4];
-                v[4 - bytes..].copy_from_slice(s);
-                i32::from_le_bytes(v)
-            })
-            .collect(),
-        (true, 32) => info.data.chunks_exact(4).map(|s| from_float(f64::from(f32::from_le_bytes(s.try_into().unwrap_or_default())))).collect(),
-        (true, 64) => info.data.chunks_exact(8).map(|s| from_float(f64::from_le_bytes(s.try_into().unwrap_or_default()))).collect(),
-        (_, bits) => return Err(AudioFileError::Unsupported(format!("{bits}-bit {} WAV", if float { "float" } else { "integer" }))),
-    };
+    if !matches!((float, info.container_bits), (false, 8 | 16 | 24 | 32) | (true, 32 | 64)) {
+        let bits = info.container_bits;
+        return Err(AudioFileError::Unsupported(format!("{bits}-bit {} WAV", if float { "float" } else { "integer" })));
+    }
+    let mut samples = buffer(info.data.len() / bytes)?;
+    match (float, info.container_bits) {
+        (false, 8) => samples.extend(info.data.iter().map(|&b| (i32::from(b) - 128) << 24)),
+        (false, _) => samples.extend(info.data.chunks_exact(bytes).map(|s| {
+            let mut v = [0u8; 4];
+            v[4 - bytes..].copy_from_slice(s);
+            i32::from_le_bytes(v)
+        })),
+        (true, 32) => samples.extend(info.data.chunks_exact(4).map(|s| from_float(f64::from(f32::from_le_bytes(s.try_into().unwrap_or_default()))))),
+        (true, _) => samples.extend(info.data.chunks_exact(8).map(|s| from_float(f64::from_le_bytes(s.try_into().unwrap_or_default())))),
+    }
     let bits = if float { 32 } else { info.valid_bits.min(info.container_bits) };
     Ok(whole_frames(Audio { rate: info.rate, channels: info.channels, bits, samples }))
 }
 
-fn decode_aiff(file: &[u8]) -> Result<Audio, AudioFileError> {
+/// What the `COMM` and `SSND` chunks of an AIFF or AIFC file say.
+struct AiffInfo<'a> {
+    channels: u16,
+    bits: u16,
+    rate: u32,
+    little_endian: bool,
+    /// Bytes per stored sample.
+    bytes: usize,
+    /// Samples (frames × channels) that are there: the header's count, cut to the data present.
+    count: usize,
+    data: &'a [u8],
+}
+
+fn aiff_info(file: &[u8]) -> Result<AiffInfo<'_>, AudioFileError> {
     if file.len() < 12 {
         return Err(AudioFileError::Unreadable("short FORM header"));
     }
@@ -347,27 +446,30 @@ fn decode_aiff(file: &[u8]) -> Result<Audio, AudioFileError> {
         return Err(AudioFileError::Unreadable("short SSND chunk"));
     }
     let offset = u32::from_be_bytes([ssnd[0], ssnd[1], ssnd[2], ssnd[3]]) as usize;
-    let data = ssnd.get(8 + offset..).unwrap_or_default();
+    let data = ssnd.get(8usize.saturating_add(offset)..).unwrap_or_default();
     if !(1..=32).contains(&bits) {
         return Err(AudioFileError::Unsupported(format!("{bits}-bit AIFF")));
     }
     // Samples are stored in whole bytes, left-justified.
     let bytes = usize::from(bits.div_ceil(8));
-    let count = (frames * usize::from(channels)).min(data.len() / bytes);
-    let samples = data[..count * bytes]
-        .chunks_exact(bytes)
-        .map(|s| {
-            let mut v = [0u8; 4];
-            if little_endian {
-                for (i, &b) in s.iter().rev().enumerate() {
-                    v[i] = b;
-                }
-            } else {
-                v[..bytes].copy_from_slice(s);
+    let count = frames.saturating_mul(usize::from(channels)).min(data.len() / bytes);
+    Ok(AiffInfo { channels, bits, rate, little_endian, bytes, count, data })
+}
+
+fn decode_aiff(file: &[u8]) -> Result<Audio, AudioFileError> {
+    let AiffInfo { channels, bits, rate, little_endian, bytes, count, data } = aiff_info(file)?;
+    let mut samples = buffer(count)?;
+    samples.extend(data[..count * bytes].chunks_exact(bytes).map(|s| {
+        let mut v = [0u8; 4];
+        if little_endian {
+            for (i, &b) in s.iter().rev().enumerate() {
+                v[i] = b;
             }
-            i32::from_be_bytes(v)
-        })
-        .collect();
+        } else {
+            v[..bytes].copy_from_slice(s);
+        }
+        i32::from_be_bytes(v)
+    }));
     Ok(whole_frames(Audio { rate, channels, bits, samples }))
 }
 
@@ -587,5 +689,47 @@ pub(crate) mod tests {
         assert!((crossings - expected).abs() < 3.0, "{crossings} crossings, expected about {expected}");
         let peak = out.samples[1000..43_000].iter().map(|s| (s >> 16).abs()).max().unwrap();
         assert!((15_500..16_500).contains(&peak), "peak {peak}");
+    }
+
+    /// Headers that claim far more audio than the file holds are read for what is there: nothing
+    /// is sized from the claim.
+    #[test]
+    fn a_header_claiming_a_huge_file_is_sized_by_what_is_there() {
+        // A data chunk claiming 4 GB, holding 800 frames of 8-bit mono at 8 kHz.
+        let mut wav = wav_with(&fmt(FORMAT_PCM, 1, 8_000, 8), &[], &[0x90; 800]);
+        let at = wav.windows(4).rposition(|w| w == b"data").unwrap() + 4;
+        wav[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(os_bytes(&wav), Ok(4_410 * 2));
+        let out = to_os_wav(&wav).expect("converted");
+        assert_eq!(decode(&out).unwrap().frames(), 4_410);
+        // An AIFF whose COMM claims 4 G frames, holding 3.
+        let mut aiff = aiff16(1, 22_050, &[1, 2, 3], None);
+        let at = aiff.windows(4).position(|w| w == b"COMM").unwrap() + 10;
+        aiff[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(os_bytes(&aiff), Ok(6 * 2));
+        assert_eq!(decode(&to_os_wav(&aiff).unwrap()).unwrap().frames(), 6);
+    }
+
+    /// A long recording at a low rate grows when it is resampled to 44.1 kHz: refused from its
+    /// header when the result could never fit sample memory, before anything is decoded.
+    #[test]
+    fn a_long_low_rate_file_is_refused_before_it_is_converted() {
+        // 3.2 M frames (6.7 min) of 8-bit mono at 8 kHz: a 3.2 MB file, 35 MB at 44.1 kHz.
+        let long = wav_with(&fmt(FORMAT_PCM, 1, 8_000, 8), &[], &vec![0x80; 3_200_000]);
+        let refused = to_os_wav(&long).unwrap_err();
+        assert_eq!(refused, AudioFileError::TooLong { bytes: 35_280_000, source: false });
+        assert_eq!(
+            refused.to_string(),
+            "too long for the synth: it would take 33.6 MB of sample memory, which holds 22.9 MB"
+        );
+        // At 1 kHz a much shorter file is too long already.
+        let low = wav_with(&fmt(FORMAT_PCM, 1, 1_000, 16), &[], &vec![0; 2 * 400_000]);
+        assert!(matches!(os_bytes(&low), Err(AudioFileError::TooLong { source: false, .. })));
+        // A high rate shrinks, but the decoded source is bounded too: 8-bit stereo at 384 kHz.
+        let high = wav_with(&fmt(FORMAT_PCM, 2, 384_000, 8), &[], &vec![0x80; 2 * 17_000_000]);
+        assert_eq!(os_bytes(&high), Err(AudioFileError::TooLong { bytes: 68_000_000, source: true }));
+        // Just under the limits it converts.
+        let fits = wav_with(&fmt(FORMAT_PCM, 1, 8_000, 8), &[], &vec![0x80; 1_000_000]);
+        assert_eq!(os_bytes(&fits), Ok(11_025_000));
     }
 }

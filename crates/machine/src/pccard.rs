@@ -11,7 +11,7 @@
 //! READ/WRITE SECTORS (and their MULTIPLE and no-retry forms), READ VERIFY, CHECK POWER MODE, the
 //! power commands (STANDBY, IDLE, SLEEP and their immediate forms), SET FEATURES, SET MULTIPLE
 //! MODE, INITIALIZE DEVICE PARAMETERS, RECALIBRATE, SEEK and FLUSH CACHE. Any other command is
-//! aborted (and reported once on stderr). LBA and CHS addressing both work; an address past the
+//! aborted and noted in [`PcCard::unsupported`] (nothing is logged from the emulation). LBA and CHS addressing both work; an address past the
 //! end of the image ends the command with IDNF.
 //!
 //! The card is not part of a machine snapshot: [`crate::Machine::insert_card`] attaches one.
@@ -194,8 +194,8 @@ pub struct PcCard {
     ata: Ata,
     /// The slot powers the card and does not hold it in reset (see [`PcCard::set_slot_lines`]).
     active: bool,
-    /// Unsupported commands already reported.
-    reported: BTreeSet<u8>,
+    /// Unsupported commands the OS sent (aborted), for diagnostics: see [`PcCard::unsupported`].
+    unsupported: BTreeSet<u8>,
     /// Commands executed, for diagnostics.
     pub commands: u64,
 }
@@ -283,7 +283,7 @@ impl PcCard {
             config: [0; 4],
             ata: Ata::reset(DEFAULT_HEADS, DEFAULT_SPT),
             active: true,
-            reported: BTreeSet::new(),
+            unsupported: BTreeSet::new(),
             commands: 0,
         })
     }
@@ -375,6 +375,12 @@ impl PcCard {
     fn ata_reset(&mut self) {
         let (heads, spt) = (self.ata.heads, self.ata.spt);
         self.ata = Ata::reset(heads, spt);
+    }
+
+    /// The ATA commands the OS sent that this card does not support (each was aborted), in order.
+    #[must_use]
+    pub fn unsupported(&self) -> Vec<u8> {
+        self.unsupported.iter().copied().collect()
     }
 
     /// CHS geometry reported by IDENTIFY: cylinders (at most 16383), heads, sectors per track.
@@ -564,9 +570,7 @@ impl PcCard {
                 self.done();
             }
             _ => {
-                if self.reported.insert(cmd) {
-                    eprintln!("pccard: unsupported ATA command {cmd:#04x} aborted");
-                }
+                self.unsupported.insert(cmd);
                 self.fail(ER_ABRT);
             }
         }
@@ -1025,6 +1029,8 @@ mod tests {
         assert_eq!((get(&mut c, 7), get(&mut c, 1)), (ST_IDLE | ST_ERR, ER_ABRT));
         assert!(!c.busy(), "a new command ends the old data phase");
         assert!(c.dirty_sectors().is_empty());
+        set(&mut c, 7, 0x00);
+        assert_eq!(c.unsupported(), [0x00], "noted once, not logged");
     }
 
     #[test]

@@ -207,8 +207,8 @@ pub(crate) mod tests {
     #[test]
     fn the_name_reads_back_without_trailing_spaces() {
         let l = layout();
-        assert_eq!(l.name(&body(&l, "Da 'V' Code", &[], &[])), "Da 'V' Code");
-        assert_eq!(l.name(&body(&l, " HipTronic 5", &[], &[])), " HipTronic 5", "leading spaces stay");
+        assert_eq!(l.name(&body(&l, "My 'B' Tone", &[], &[])), "My 'B' Tone");
+        assert_eq!(l.name(&body(&l, " Lead Pad 5", &[], &[])), " Lead Pad 5", "leading spaces stay");
     }
 
     #[test]

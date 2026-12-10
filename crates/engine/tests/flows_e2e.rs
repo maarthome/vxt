@@ -30,7 +30,8 @@ use machine::Machine;
 use machine::panel::Switch;
 use vxt_engine::PanelInput;
 use vxt_engine::disk::{
-    AudioFile, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, PatchSource, ProjectFile, WaveNumbers,
+    AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, PatchSource, ProjectFile,
+    WaveNumbers,
 };
 use vxt_engine::flow::{FlowFinished, FlowReply, FlowRequest, FlowRunner};
 use vxt_engine::patch_waves::PatchLayout;
@@ -153,9 +154,14 @@ impl Rig {
     /// Run a flow to its end as the worker does (user input through the runner's filter).
     /// Returns the outcome, its emulated seconds and wall seconds.
     fn flow(&mut self, request: FlowRequest, rep: &mut Report) -> (FlowFinished, f64, f64) {
+        self.flow_on(DiskTarget::internal(), request, rep)
+    }
+
+    /// [`Rig::flow`] on the project at `target`.
+    fn flow_on(&mut self, target: DiskTarget, request: FlowRequest, rep: &mut Report) -> (FlowFinished, f64, f64) {
         let wall = Instant::now();
         let start = self.m.cycles;
-        self.flows.submit(DiskTarget::internal(), request);
+        self.flows.submit(target, request);
         let mut user = std::mem::take(&mut self.user);
         user.reverse();
         loop {
@@ -715,4 +721,82 @@ fn limits_and_user_input() {
     rig.play_wave(225);
     let a = rig.note();
     say!(rep, "the synth still plays wave 225: RMS {:.4}, pitch {:.1} Hz", rms(&a), pitch(&a));
+}
+
+/// Every file under `dir` of a FAT16 image, with its contents, by path.
+fn card_tree(image: &[u8], dir: &str) -> Vec<(String, Vec<u8>)> {
+    let mut image = image.to_vec();
+    let vol = fat16::Volume::open(&mut image).expect("FAT16");
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(d) = todo.pop() {
+        for e in vol.list(&d).expect("dir") {
+            let path = format!("{d}/{}", e.name);
+            if e.is_dir {
+                todo.push(path);
+            } else {
+                let bytes = vol.read(&path).expect("file");
+                out.push((path, bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What the OS's Card device shows when no card was ever inserted in the machine (card detect at
+/// the level builds before the card slot had), and a Load Project that fails after staging its
+/// files: the project's files are put back. The project is a card folder the OS's project browser
+/// cannot show (it is inside a subfolder), so the flow stops at picking it, after the staging.
+#[test]
+#[ignore = "needs the user's OS snapshot and a project folder; see the module docs"]
+fn a_failed_load_project_puts_the_staged_files_back() {
+    let Some(env) = env("unstage") else { return };
+    let mut rep = Report::new(&env);
+
+    // No card ever inserted.
+    let mut rig = Rig::load(&env.snap);
+    let empty = FlowRequest::LoadProject { files: Vec::new(), discard_unsaved: true };
+    let (done, secs, _) = rig.flow_on(DiskTarget::card("No Card"), empty, &mut rep);
+    say!(rep, "Load Project from the Card device, no card ever inserted: {} ({secs:.1} s)", describe(&done.result));
+    assert!(done.result.is_err());
+    rig.play_wave(1);
+    let a = rig.note();
+    say!(rep, "the synth still plays: RMS {:.4}", rms(&a));
+    assert!(rms(&a) > 0.001);
+
+    // A card with a project inside a subfolder: a patch, a sample and a settings file.
+    let mut rig = Rig::load(&env.snap);
+    let jayb = read_prj(&env.jayb, |_| false);
+    let p00s: Vec<&ProjectFile> = jayb.iter().filter(|f| f.path.to_ascii_lowercase().ends_with(".p00")).take(2).collect();
+    let mut image = fat16::format(16 << 20, "VXT TEST").expect("format");
+    {
+        let mut vol = fat16::Volume::open(&mut image).expect("FAT16");
+        for dir in ["NESTED", "NESTED/Ghost.prj", "NESTED/Ghost.prj/WAVE", "NESTED/Ghost.prj/PATCH"] {
+            vol.create_dir(dir).expect("mkdir");
+        }
+        vol.write("NESTED/Ghost.prj/WAVE/225 Old Tone.wav", &saw(220.0, 0.1, 44_100, 1, 16)).expect("wav");
+        vol.write("NESTED/Ghost.prj/PATCH/001 Old One.p00", &p00s[0].bytes).expect("p00");
+        vol.write("NESTED/Ghost.prj/Test.s00", b"old settings").expect("s00");
+    }
+    let before = card_tree(&image, "NESTED");
+    rig.m.insert_card(image).expect("insert the card");
+    let files = vec![
+        ProjectFile { path: "Patch/001 New One.p00".into(), bytes: p00s[1].bytes.clone() },
+        ProjectFile { path: "Wave/225 New Tone.wav".into(), bytes: saw(330.0, 0.1, 44_100, 1, 16) },
+        ProjectFile { path: "Wave/226 Added.wav".into(), bytes: saw(440.0, 0.1, 44_100, 1, 16) },
+        ProjectFile { path: "Test.s00".into(), bytes: b"new settings".to_vec() },
+    ];
+    let nested = DiskTarget { backing: Backing::Card, project: "NESTED/Ghost.prj".into() };
+    let (done, secs, _) = rig.flow_on(nested, FlowRequest::LoadProject { files, discard_unsaved: true }, &mut rep);
+    say!(rep, "Load Project of a project the browser cannot show: {} ({secs:.1} s)", describe(&done.result));
+    assert!(matches!(done.result, Err(DiskError::Screen(_))), "{:?}", done.result);
+    let after = card_tree(rig.m.card().expect("card").image(), "NESTED");
+    say!(
+        rep,
+        "card files before: {:?}; after the failed load: the same: {}",
+        before.iter().map(|(p, b)| (p.as_str(), b.len())).collect::<Vec<_>>(),
+        after == before
+    );
+    assert!(after == before, "the staged files were not put back: {:?}", after.iter().map(|(p, b)| (p.as_str(), b.len())).collect::<Vec<_>>());
 }

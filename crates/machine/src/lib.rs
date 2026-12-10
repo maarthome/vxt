@@ -433,7 +433,9 @@ impl Machine {
 
     /// Insert a `CompactFlash` card holding `image` (a raw disk image, sector 0 first, as
     /// `fat16::format` makes) into the PC card slot, between run calls. Card detect goes
-    /// low at once; the XT's OS looks at it at boot and when a DISK screen opens the card.
+    /// low at once; the XT's OS looks at it at boot and when a DISK screen opens the card. Until
+    /// the first card goes in, card detect keeps the level builds without the slot had (low), so
+    /// boots and card-less states are theirs bit for bit (see [`sh7750::Sh7750::card_present`]).
     ///
     /// The card is not part of the machine state: snapshots, [`Machine::state_bytes`] and deltas
     /// leave it out, and a restored machine has an empty slot. To keep a card across a restore,
@@ -452,15 +454,17 @@ impl Machine {
         self.board.ptea = self.cpu.ccn.ptea;
         self.board.card = Some(card);
         self.board.card_lines();
-        self.board.soc.card_present = true;
+        self.board.soc.card_present = Some(true);
         Ok(())
     }
 
     /// Take the card out of the slot, between run calls, and return its image with every write
-    /// the OS made. Card detect goes high. Changed sectors not yet taken with
+    /// the OS made. Card detect goes high (with no card in, nothing changes). Changed sectors not yet taken with
     /// [`Machine::take_card_writes`] are in the image but no longer reported.
     pub fn eject_card(&mut self) -> Option<Vec<u8>> {
-        self.board.soc.card_present = false;
+        if self.board.card.is_some() {
+            self.board.soc.card_present = Some(false);
+        }
         self.board.card.take().map(pccard::PcCard::into_image)
     }
 

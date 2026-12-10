@@ -570,6 +570,21 @@ fn sounds_against_the_os() {
     eject(&mut s);
     let _ = finish(&mut s, &ctx, Duration::from_mins(1));
 
+    // A project whose card file is not there (a drive not mounted): it stays the project's card,
+    // so the next host save keeps it, and the tab shows it missing until EJECT forgets it.
+    let gone = dir.join("Gone.img");
+    s.hub.prefer_pc_card(Some(gone.clone()));
+    let start = Instant::now();
+    while s.hub.pc_card_missing().is_none() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(s.hub.pc_card_missing(), Some(gone.clone()), "{:?}", s.hub.pc_card_status());
+    assert!(s.hub.pc_card_status().last_error.is_some_and(|e| e.contains("not found")));
+    assert_eq!(s.hub.pc_card_path(), Some(gone.clone()), "the save keeps the missing card");
+    eject(&mut s);
+    assert_eq!(s.sounds.note.as_ref().map(|n| n.text.as_str()), Some("Gone.img is no longer this project's card."));
+    assert_eq!(s.hub.pc_card_path(), None);
+
     stop.store(true, Ordering::Relaxed);
     puller.join().expect("puller");
     s.hub.stop();

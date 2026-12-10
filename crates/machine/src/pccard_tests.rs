@@ -117,15 +117,18 @@ fn an_unpowered_slot_and_an_empty_slot_read_as_floating() {
 #[test]
 fn card_detect_follows_insert_and_eject() {
     let mut m = machine();
-    assert_eq!(card_detect(&mut m), CARD_DETECT, "empty slot reads high");
+    // Never a card in this machine's life: the level every build before the slot had (low), so a
+    // boot without a card is the same as theirs.
+    assert_eq!(card_detect(&mut m), 0, "no card yet: the old level");
     m.insert_card(image()).unwrap();
     assert_eq!(card_detect(&mut m), 0);
     assert_eq!(m.insert_card(image()), Err(crate::pccard::CardError::SlotOccupied));
     m.run_cycles(DONE);
     let out = m.eject_card().unwrap();
     assert_eq!(out, image(), "the program only read");
-    assert_eq!(card_detect(&mut m), CARD_DETECT);
+    assert_eq!(card_detect(&mut m), CARD_DETECT, "a card was taken out: empty slot reads high");
     assert!(m.eject_card().is_none());
+    assert_eq!(card_detect(&mut m), CARD_DETECT);
     assert!(m.take_card_writes().is_empty());
 }
 
@@ -176,7 +179,7 @@ fn the_card_is_not_part_of_the_machine_state() {
     let mut restored = Machine::load_state(&path).unwrap();
     assert_eq!(restored.state_bytes(), m.state_bytes());
     assert!(restored.card().is_none() && !restored.card_busy());
-    assert_eq!(card_detect(&mut restored), CARD_DETECT);
+    assert_eq!(card_detect(&mut restored), 0, "a restored machine has had no card yet: the old level");
     // A fork keeps the card, its transfer and the slot.
     let mut fork = m.fork().unwrap();
     assert!(fork.card_busy());

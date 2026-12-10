@@ -58,24 +58,32 @@ struct Slot {
     engine_card: CardMode,
     engine: Option<EngineHandle>,
     error: Option<String>,
-    /// The PC card image file in the slot, as of the last time the engine was not busy with the
-    /// card: the card the next engine start inserts (see [`Hub::pc_card_path`]).
+    /// The project's PC card image file: the card the next engine start inserts and the project
+    /// saves (see [`Hub::pc_card_path`]). Only an eject, or a card that went in, changes it; a card
+    /// that could not go in (its drive not mounted, its file held by another instance) stays the
+    /// project's card, so a save does not drop it.
     pc_card: Option<PathBuf>,
 }
 
 impl Slot {
-    /// Bring `pc_card` up to date with the running engine's card slot, unless the engine is not
-    /// running yet (or failed) or a card operation is under way: then the path last asked for stands.
+    /// Bring `pc_card` up to date with the running engine's card slot (see [`wanted_pc_card`]).
     fn note_pc_card(&mut self) -> Option<PathBuf> {
         if let Some(engine) = &self.engine
             && matches!(engine.status(), Status::Ready { .. })
         {
-            let status = engine.card_status();
-            if !status.busy {
-                self.pc_card = status.path;
-            }
+            self.pc_card = wanted_pc_card(self.pc_card.take(), &engine.card_status());
         }
         self.pc_card.clone()
+    }
+}
+
+/// The project's card after looking at the engine's slot: the card in the slot once no card
+/// operation is under way, and otherwise the card the project had. An empty slot does not clear
+/// it: only an eject does (see [`Hub::eject_pc_card`]).
+fn wanted_pc_card(wanted: Option<PathBuf>, status: &CardStatus) -> Option<PathBuf> {
+    match &status.path {
+        Some(path) if !status.busy => Some(path.clone()),
+        _ => wanted,
     }
 }
 
@@ -379,26 +387,49 @@ impl Hub {
     }
 
     /// Format a new card image file of `size_bytes` at `path` and insert it (see
-    /// [`EngineHandle::create_card`]). `false` with no engine.
+    /// [`EngineHandle::create_card`]). It becomes the project's card once it is in. `false` with
+    /// no engine.
     pub fn create_pc_card(&self, path: &Path, size_bytes: u64) -> bool {
-        let mut slot = self.lock_slot();
-        slot.pc_card = Some(path.to_path_buf());
+        let slot = self.lock_slot();
         slot.engine.as_ref().is_some_and(|e| e.create_card(path, size_bytes))
     }
 
-    /// Insert the card image file at `path` (see [`EngineHandle::insert_card`]). `false` with no
-    /// engine.
+    /// Insert the card image file at `path` (see [`EngineHandle::insert_card`]). It becomes the
+    /// project's card once it is in; a file that cannot go in leaves the project's card as it
+    /// was. `false` with no engine.
     pub fn insert_pc_card(&self, path: &Path) -> bool {
-        let mut slot = self.lock_slot();
-        slot.pc_card = Some(path.to_path_buf());
+        let slot = self.lock_slot();
         slot.engine.as_ref().is_some_and(|e| e.insert_card(path))
     }
 
-    /// Eject the card (see [`EngineHandle::eject_card`]). With no engine, the slot is just emptied.
+    /// Eject the card (see [`EngineHandle::eject_card`]): the project has no card from now on. With
+    /// no engine, the slot is just emptied. A card the engine keeps because its file could not be
+    /// written stays the project's card.
     pub fn eject_pc_card(&self) -> bool {
         let mut slot = self.lock_slot();
         slot.pc_card = None;
         slot.engine.as_ref().is_none_or(EngineHandle::eject_card)
+    }
+
+    /// Forget the project's card without touching the slot: for a card that could not go in (see
+    /// [`Hub::pc_card_missing`]).
+    pub fn forget_pc_card(&self) {
+        self.lock_slot().pc_card = None;
+    }
+
+    /// The project's card file when it is not in the slot: the engine is ready, no card operation
+    /// is under way, and the file could not be inserted (it is missing, or another instance holds
+    /// it). The SOUNDS tab shows it, and CHOOSE… or EJECT resolves it.
+    #[must_use]
+    pub fn pc_card_missing(&self) -> Option<PathBuf> {
+        let mut slot = self.lock_slot();
+        let wanted = slot.note_pc_card()?;
+        let engine = slot.engine.as_ref()?;
+        if !matches!(engine.status(), Status::Ready { .. }) {
+            return None;
+        }
+        let status = engine.card_status();
+        (!status.busy && status.path.is_none()).then_some(wanted)
     }
 
     /// The card slot as the engine shows it (empty with no engine).
@@ -845,6 +876,36 @@ pub(crate) mod tests {
         assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the park thread is pending");
         stop_and_check(&hub, "pending park");
         assert!(!hub.has_engine());
+    }
+
+    /// A card that could not go in (its drive not mounted, its file held elsewhere) stays the
+    /// project's card, so the next host save keeps `card-file`; only a card that went in, or an
+    /// eject, changes it.
+    #[test]
+    fn a_card_that_did_not_go_in_stays_the_projects_card() {
+        let gone = Some(PathBuf::from("/Volumes/Gone/Song.img"));
+        let other = Some(PathBuf::from("/cards/Other.img"));
+        let empty = CardStatus::default();
+        assert_eq!(wanted_pc_card(gone.clone(), &empty), gone, "an empty slot does not clear it");
+        let busy = CardStatus { busy: true, ..CardStatus::default() };
+        assert_eq!(wanted_pc_card(gone.clone(), &busy), gone);
+        let inserted = CardStatus { path: other.clone(), size_bytes: 8 << 20, ..CardStatus::default() };
+        assert_eq!(wanted_pc_card(gone.clone(), &inserted), other, "a card in the slot is the project's");
+        assert_eq!(wanted_pc_card(None, &inserted), other, "a card the engine kept after a failed eject");
+        let ejecting = CardStatus { busy: true, ..inserted };
+        assert_eq!(wanted_pc_card(None, &ejecting), None, "an eject under way stands");
+
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        hub.prefer_pc_card(gone.clone());
+        let field = crate::state::PcCardField::new(Arc::clone(&hub));
+        let saved = || nih_plug::params::persist::PersistentField::map(&field, Clone::clone);
+        assert_eq!(saved(), "/Volumes/Gone/Song.img");
+        let _ = hub.insert_pc_card(Path::new("/cards/Other.img"));
+        assert_eq!(hub.pc_card_path(), gone, "a choice that has not gone in does not replace it");
+        hub.forget_pc_card();
+        assert_eq!(saved(), "");
+        hub.stop();
     }
 
     /// The refresher sleeps between ticks; a stop wakes it and joins it.

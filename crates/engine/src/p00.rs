@@ -238,7 +238,7 @@ mod tests {
         slot[0] = 0;
         let file = slot_to_file(&slot);
         assert_eq!(file.len(), FILE_LEN);
-        let parsed = parse("017 Meteor.p00", &file).expect("a valid file");
+        let parsed = parse("017 Old Lead.p00", &file).expect("a valid file");
         assert_eq!(parsed.slot, 16);
         let back = parsed.ram_body().expect("a whole body");
         assert_eq!(back[0], 1, "PATCH Write marks the body");

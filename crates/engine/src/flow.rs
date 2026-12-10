@@ -23,7 +23,7 @@ use machine::panel::Switch;
 
 use crate::disk::{
     self, AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, Export, PatchSource,
-    ProjectFile, SAMPLE_OVERHEAD_BYTES, StagedProject, StagedWave, WaveNumbers,
+    ProjectFile, ProjectUndo, SAMPLE_OVERHEAD_BYTES, StagedProject, StagedWave, WaveNumbers,
 };
 use crate::engine::PanelInput;
 use crate::p00::BODY_LEN;
@@ -192,6 +192,8 @@ struct Ctx {
     disk: Option<DiskResult>,
     /// Samples in sample RAM before the import.
     before: Vec<UserSample>,
+    /// The import's EXECUTE was touched: from then on the OS may take samples into sample RAM.
+    import_started: bool,
     /// Audio file names, staged waves (in list order) and the import's outcome.
     files: Vec<String>,
     staged: Vec<StagedWave>,
@@ -204,6 +206,8 @@ struct Ctx {
     select: Option<u16>,
     saved_first: bool,
     staged_project: Option<StagedProject>,
+    /// How to undo the staged project while the OS has not been told to load it.
+    unstage: Option<ProjectUndo>,
     /// [`FlowRequest::LoadPreset`]: the patch and the numbers its folder gave the samples.
     preset: Option<([u8; BODY_LEN], Vec<u16>)>,
 }
@@ -297,6 +301,7 @@ fn request_name(r: &DiskRequest) -> &'static str {
         DiskRequest::LoadPreset { .. } => "LoadPreset",
         DiskRequest::RemoveWaves(_) => "RemoveWaves",
         DiskRequest::StageProject(_) => "StageProject",
+        DiskRequest::UnstageProject(_) => "UnstageProject",
     }
 }
 
@@ -777,6 +782,10 @@ fn import(files: Vec<AudioFile>) -> Vec<Step> {
                 Step::Touch(300, 224),
                 wait(Until::Dialog("WARNING"), SCREEN_MS, "the IMPORT FILE confirmation"),
                 Step::TouchText("EXECUTE"),
+                then(|ctx, _, _| {
+                    ctx.import_started = true;
+                    Ok(Vec::new())
+                }),
                 wait(
                     Until::Every(
                         500,
@@ -799,6 +808,15 @@ fn import(files: Vec<AudioFile>) -> Vec<Step> {
             Ok(steps)
         }),
     ]
+}
+
+/// `error` stopped an import after the OS began it: say which samples it has taken into sample RAM.
+fn partly_imported(error: DiskError, ctx: &Ctx, m: &Machine) -> DiskError {
+    let after = synth_state::user_samples(&m.board.sdram);
+    let mut taken = new_samples(&ctx.before, &after);
+    taken.sort_by_key(|s| s.number);
+    let in_memory = taken.iter().map(|s| format!("{:03} {}", s.number, s.name)).collect();
+    DiskError::PartlyImported { error: Box::new(error), in_memory }
 }
 
 /// Samples in `after` that were not in `before` (by number, name and unsaved mark).
@@ -956,7 +974,8 @@ fn steps(request: FlowRequest) -> Vec<Step> {
                     Ok(vec![
                         Step::Disk { request: DiskRequest::StageProject(files), keep_error: false },
                         then(|ctx, _, _| {
-                            let Some(Ok(DiskReply::ProjectStaged(staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+                            let Some(Ok(DiskReply::ProjectStaged(mut staged))) = ctx.disk.take() else { return Err(DiskError::Internal) };
+                            ctx.unstage = Some(std::mem::take(&mut staged.undo));
                             ctx.staged_project = Some(staged);
                             Ok(Vec::new())
                         }),
@@ -983,6 +1002,11 @@ fn steps(request: FlowRequest) -> Vec<Step> {
                 Step::Touch(300, 224),
                 wait(Until::Drawn("LOAD PROJECT"), SCREEN_MS, "the LOAD PROJECT confirmation"),
                 Step::TouchText("EXECUTE"),
+                // The OS reads the project from now on: the staged files are what it loads.
+                then(|ctx, _, _| {
+                    ctx.unstage = None;
+                    Ok(Vec::new())
+                }),
                 wait(Until::Drawn("Completed!"), PROJECT_MS, "the end of Load Project"),
                 Step::Sleep(1_000),
                 Step::Home(0),
@@ -1147,6 +1171,7 @@ impl FlowRunner {
                 mark: 0,
                 disk: None,
                 before: Vec::new(),
+                import_started: false,
                 files: Vec::new(),
                 staged: Vec::new(),
                 imported: Vec::new(),
@@ -1156,6 +1181,7 @@ impl FlowRunner {
                 select: None,
                 saved_first: false,
                 staged_project: None,
+                unstage: None,
                 preset: None,
             };
             self.run = Some(Run { steps: steps(request).into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new() });
@@ -1191,12 +1217,16 @@ impl FlowRunner {
                 Poll::Fail(e) => {
                     run.active = Active::Start;
                     if run.failure.is_none() {
-                        run.failure = Some(e);
+                        run.failure = Some(if run.ctx.import_started { partly_imported(e, &run.ctx, m) } else { e });
                         run.steps.clear();
                         run.steps.push_back(Step::Home(0));
                         let names = std::mem::take(&mut run.ctx.cleanup);
                         if !names.is_empty() {
                             run.steps.push_back(Step::Disk { request: DiskRequest::RemoveWaves(names), keep_error: true });
+                        }
+                        // A project staged for a load the OS never started: put the disk back.
+                        if let Some(undo) = run.ctx.unstage.take() {
+                            run.steps.push_back(Step::Disk { request: DiskRequest::UnstageProject(undo), keep_error: true });
                         }
                     } else {
                         // Backing out: skip what fails.

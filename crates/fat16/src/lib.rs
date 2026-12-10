@@ -4,7 +4,7 @@
 //! starts with the boot sector) and edits it in place: list, read, write (create or replace),
 //! remove, and create directories. It is written for the V-Synth XT's internal disk, which the OS
 //! formats as one FAT16 partition with 2 KB clusters and names files with long names such as
-//! `001 Da 'V' Code.P00`, so it follows what that OS and Windows write: `~N` short names, long-name
+//! `001 My 'B' Tone.P00`, so it follows what that OS and Windows write: `~N` short names, long-name
 //! entries with checksums, both FAT copies kept equal.
 //!
 //! [`format`] makes a new image of that kind (an MBR and one empty FAT16 partition), for the PC

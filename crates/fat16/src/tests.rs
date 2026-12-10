@@ -173,7 +173,7 @@ fn long_names_with_spaces_and_apostrophes_round_trip() {
     let mut v = Volume::open(&mut img).unwrap();
     v.create_dir("INTERNAL.PRJ").unwrap();
     v.create_dir("INTERNAL.PRJ/PATCH").unwrap();
-    let name = "001 Da 'V' Code.P00";
+    let name = "001 My 'B' Tone.P00";
     v.write(&format!("INTERNAL.PRJ/PATCH/{name}"), b"patch")
         .unwrap();
     assert_fats_equal(&v);
@@ -181,13 +181,13 @@ fn long_names_with_spaces_and_apostrophes_round_trip() {
     let list = v.list("internal.prj/patch").unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, name);
-    assert_eq!(list[0].short_name, "001DA'~1.P00");
+    assert_eq!(list[0].short_name, "001MY'~1.P00");
     // Found by long or short name, in any case.
     assert_eq!(
-        v.read("INTERNAL.PRJ/PATCH/001 DA 'v' CODE.p00").unwrap(),
+        v.read("INTERNAL.PRJ/PATCH/001 MY 'b' TONE.p00").unwrap(),
         b"patch"
     );
-    assert_eq!(v.read("Internal.prj/Patch/001da'~1.p00").unwrap(), b"patch");
+    assert_eq!(v.read("Internal.prj/Patch/001my'~1.p00").unwrap(), b"patch");
 
     // Names of exactly 13 and 26 units fill their entries with no terminator; 255 units is the
     // limit; non-ASCII survives in the long name.

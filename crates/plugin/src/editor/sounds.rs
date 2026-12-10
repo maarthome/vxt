@@ -652,6 +652,12 @@ fn card_swap(state: &mut State, job: CardJob, send: impl FnOnce(&crate::hub::Hub
 
 fn eject(state: &mut State) {
     state.sounds.begin();
+    // A card that could not go in is only forgotten: there is nothing in the slot to take out.
+    if let Some(missing) = state.hub.pc_card_missing() {
+        state.hub.forget_pc_card();
+        state.sounds.set_note(Place::Card, format!("{} is no longer this project's card.", file_name(&missing)), false);
+        return;
+    }
     while state.hub.take_pc_card_result().is_some() {}
     if state.hub.eject_pc_card() {
         let job = Job::Card { job: CardJob::Eject, results_left: 1, first_error: None };
@@ -1165,15 +1171,18 @@ fn project_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
 }
 
 fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus) {
+    // The project's card when it could not go in: it stays the project's until CHOOSE… or EJECT.
+    let missing = if card.path.is_none() { state.hub.pc_card_missing() } else { None };
     row(ui, "PC CARD", |ui| {
-        let text = match &card.path {
-            Some(path) => {
+        let text = match (&card.path, &missing) {
+            (Some(path), _) => {
                 let free = card.free_bytes.map_or_else(String::new, |free| format!(" \u{00B7} {} free", megabytes(free)));
                 format!("{} \u{00B7} {}{free}", file_name(path), card_size_label(card.size_bytes))
             }
-            None => "No card".to_owned(),
+            (None, Some(path)) => format!("{} is missing \u{00B7} CHOOSE\u{2026} to find it", file_name(path)),
+            (None, None) => "No card".to_owned(),
         };
-        let hover = card.path.as_ref().map(|path| path.display().to_string());
+        let hover = card.path.as_ref().or(missing.as_ref()).map(|path| path.display().to_string());
         buttons(ui, |ui| side_text(ui, &text, hover));
         ui.add_space(4.0);
         buttons(ui, |ui| {
@@ -1195,7 +1204,7 @@ fn card_row(ui: &mut egui::Ui, state: &mut State, busy: bool, card: &CardStatus)
                 });
             }
             ui.add_space(8.0);
-            if outline_button(ui, "EJECT", !busy && card.path.is_some()) {
+            if outline_button(ui, "EJECT", !busy && (card.path.is_some() || missing.is_some())) {
                 eject(state);
             }
         });

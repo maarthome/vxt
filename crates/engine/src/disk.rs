@@ -143,6 +143,18 @@ pub enum DiskRequest {
     /// settings files of the same name. Other files are skipped. Nothing is written unless every
     /// file is readable and the result fits both the disk and sample RAM (all WAVs in `WAVE`).
     StageProject(Vec<ProjectFile>),
+    /// Undo a [`DiskRequest::StageProject`]: remove the files it wrote and put back the files it
+    /// replaced or removed ([`DiskReply::ProjectUnstaged`]). For a Load Project that fails before
+    /// the OS reads the project.
+    UnstageProject(ProjectUndo),
+}
+
+/// What [`DiskRequest::StageProject`] changed, to undo it: the files it wrote and the files it
+/// replaced or removed, with their contents. Paths are the volume's (`INTERNAL.PRJ/WAVE/…`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectUndo {
+    pub written: Vec<String>,
+    pub removed: Vec<ProjectFile>,
 }
 
 /// A sample on the disk.
@@ -198,6 +210,8 @@ pub struct StagedProject {
     pub skipped: Vec<String>,
     /// Sample RAM the OS will need for all WAVs of `WAVE` after a Load Project, overheads included.
     pub ram_needed: u64,
+    /// How to undo the staging. The Load Project flow takes it, so its reply has it empty.
+    pub undo: ProjectUndo,
 }
 
 /// A project folder built in memory.
@@ -254,6 +268,7 @@ pub enum DiskReply {
     /// The file names removed from `INTERNAL.PRJ/WAVE`.
     WavesRemoved(Vec<String>),
     ProjectStaged(StagedProject),
+    ProjectUnstaged,
 }
 
 /// Why a disk operation failed. Nothing was changed.
@@ -308,6 +323,9 @@ pub enum DiskError {
     /// A project name the OS's name keyboard cannot type (letters, digits, spaces and the
     /// keyboard's symbols, at most 16 characters).
     BadProjectName(String),
+    /// An import stopped by `error` after the OS had begun to import: the samples it had already
+    /// taken into sample RAM (`NNN Name`, unsaved) stay there.
+    PartlyImported { error: Box<DiskError>, in_memory: Vec<String> },
 }
 
 /// Bytes as megabytes for messages, counted as the OS's Disk screens count them (MiB, shown as
@@ -369,6 +387,16 @@ impl fmt::Display for DiskError {
             Self::BadProjectName(name) => write!(
                 f,
                 "the synth cannot name a project {name:?}: use 1 to 16 letters, digits, spaces or the symbols !@#$%^&`()_-+=[]{{}}'"
+            ),
+            Self::PartlyImported { error, in_memory } if in_memory.is_empty() => write!(
+                f,
+                "{error}. The synth had begun to import, so some of the samples may already be in its memory, not saved"
+            ),
+            Self::PartlyImported { error, in_memory } => write!(
+                f,
+                "{error}. The synth had already taken {} into its memory, not saved: {}",
+                if in_memory.len() == 1 { "1 sample".to_owned() } else { format!("{} samples", in_memory.len()) },
+                in_memory.join(", ")
             ),
         }
     }
@@ -535,6 +563,20 @@ fn check_space(vol: &Volume<'_>, new: &[usize], freed: &[u32]) -> Result<(), Dis
     if needed > free { Err(DiskError::NoSpace { needed, free, disk: Backing::InternalNand }) } else { Ok(()) }
 }
 
+/// Before any of `files` is decoded: each is short enough to convert, and together they could fit
+/// sample RAM (from their headers; see [`wavefile::os_bytes`]). Keeps a batch of long files from
+/// taking gigabytes of this computer's memory only to be refused later.
+fn check_batch<'a>(files: impl Iterator<Item = &'a AudioFile>) -> Result<(), DiskError> {
+    let mut needed = 0;
+    for f in files {
+        needed += wavefile::os_bytes(&f.bytes).map_err(|error| DiskError::Audio { file: f.name.clone(), error })? + SAMPLE_OVERHEAD_BYTES;
+    }
+    if needed > SAMPLE_MEMORY_BYTES {
+        return Err(DiskError::NoSampleMemory { needed, free: SAMPLE_MEMORY_BYTES });
+    }
+    Ok(())
+}
+
 /// Convert and write samples into `WAVE`. `in_ram` are the numbers sample RAM uses (they are not
 /// free even when the disk does not have them yet).
 fn stage_waves(
@@ -544,6 +586,7 @@ fn stage_waves(
     numbers: &WaveNumbers,
     in_ram: &BTreeSet<u16>,
 ) -> Result<Vec<StagedWave>, DiskError> {
+    check_batch(files.iter())?;
     let converted = files
         .iter()
         .map(|f| {
@@ -658,6 +701,7 @@ fn read_project(files: &[ProjectFile]) -> Result<ProjectParts<'_>, DiskError> {
 /// Write a project folder into the project (see [`DiskRequest::StageProject`]).
 fn stage_project(vol: &mut Volume<'_>, project: &str, layout: &PatchLayout, files: &[ProjectFile]) -> Result<StagedProject, DiskError> {
     let (patches, waves, system, skipped) = read_project(files)?;
+    check_batch(waves.iter().map(|(_, f)| f))?;
     let converted = waves
         .iter()
         .map(|(_, f)| wavefile::to_os_wav(&f.bytes).map_err(|error| DiskError::Audio { file: f.name.clone(), error }))
@@ -697,6 +741,24 @@ fn stage_project(vol: &mut Volume<'_>, project: &str, layout: &PatchLayout, file
         }
     }
     check_space(vol, &new, &freed)?;
+    // Keep what the writes below replace or remove, to undo them if the load fails.
+    let mut removed = Vec::new();
+    let mut keep = |vol: &Volume<'_>, path: String| -> Result<(), DiskError> {
+        let bytes = vol.read(&path)?;
+        removed.push(ProjectFile { path, bytes });
+        Ok(())
+    };
+    for e in entries.iter().filter(|e| numbers.contains(&e.number)) {
+        keep(vol, format!("{}/{}", wave_dir(project), e.file_name))?;
+    }
+    for e in vol.list(&patch_dir(project))? {
+        if !e.is_dir && synth_state::parse_patch_filename(&e.name).is_some_and(|(s, _)| slots.contains(&s)) {
+            keep(vol, format!("{}/{}", patch_dir(project), e.name))?;
+        }
+    }
+    for name in &replaced_system {
+        keep(vol, format!("{project}/{name}"))?;
+    }
     // Write: the checks above make the per-kind checks below pass.
     let audio: Vec<AudioFile> = waves.iter().map(|(_, f)| f.clone()).collect();
     let staged_waves = if audio.is_empty() {
@@ -713,7 +775,29 @@ fn stage_project(vol: &mut Volume<'_>, project: &str, layout: &PatchLayout, file
         vol.write(&format!("{project}/{}", f.path), &f.bytes)?;
         system_files.push(f.path.clone());
     }
-    Ok(StagedProject { patches: staged_patches, waves: staged_waves, system_files, skipped, ram_needed })
+    let written = staged_waves
+        .iter()
+        .map(|w| format!("{}/{}", wave_dir(project), w.file_name))
+        .chain(staged_patches.iter().map(|n| format!("{}/{n}", patch_dir(project))))
+        .chain(system_files.iter().map(|n| format!("{project}/{n}")))
+        .collect();
+    let undo = ProjectUndo { written, removed };
+    Ok(StagedProject { patches: staged_patches, waves: staged_waves, system_files, skipped, ram_needed, undo })
+}
+
+/// Undo [`stage_project`] (see [`DiskRequest::UnstageProject`]): remove what it wrote (a file
+/// already gone is skipped), then write back what it replaced or removed.
+fn unstage_project(vol: &mut Volume<'_>, undo: &ProjectUndo) -> Result<(), DiskError> {
+    for path in &undo.written {
+        match vol.remove(path) {
+            Ok(()) | Err(fat16::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for f in &undo.removed {
+        vol.write(&f.path, &f.bytes)?;
+    }
+    Ok(())
 }
 
 /// Write `.p00` files into `PATCH` under the OS's name pattern, replacing each number's file.
@@ -1460,6 +1544,7 @@ fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -
             | DiskRequest::LoadPreset { .. }
             | DiskRequest::RemoveWaves(_)
             | DiskRequest::StageProject(_)
+            | DiskRequest::UnstageProject(_)
     );
     if let VolumeCopy::Card { mut image } = copy {
         // Hashes of the blocks before the edit find what it changed without a second copy.
@@ -1523,6 +1608,7 @@ fn apply(
         }
         DiskRequest::RemoveWaves(names) => remove_waves(vol, project, names).map(DiskReply::WavesRemoved),
         DiskRequest::StageProject(files) => stage_project(vol, project, &view.layout, files).map(DiskReply::ProjectStaged),
+        DiskRequest::UnstageProject(undo) => unstage_project(vol, undo).map(|()| DiskReply::ProjectUnstaged),
     }
 }
 

@@ -175,11 +175,15 @@ pub struct Sh7750 {
     wdt_frac: u64,
     /// DMA controller (channels 0..=3). The board performs the copies, see [`Sh7750::dmac`].
     pub dmac: Dmac,
-    /// A card is in the PC card slot: port A bit 9 (card detect) reads low, high otherwise. It
-    /// overrides bit 9 of `porta_inputs`. Transient, like the card itself (see
-    /// [`crate::Machine::insert_card`]); a restored machine has an empty slot.
+    /// The PC card slot as card detect (port A bit 9) shows it: `Some(true)` while a card is in
+    /// (the pin reads low), `Some(false)` once one has been taken out (high). `None` until a card
+    /// has been inserted in this machine's life: the pin then keeps the level of `porta_inputs`
+    /// (low), the level every build before the card slot booted with, so a boot and every state
+    /// without a card stay bit-identical to theirs and their saved states restore on each other's
+    /// boot snapshots. Transient, like the card itself (see [`crate::Machine::insert_card`]); a
+    /// restored machine starts at `None`.
     #[serde(skip)]
-    pub card_present: bool,
+    pub card_present: Option<bool>,
 }
 
 impl Default for Sh7750 {
@@ -233,7 +237,7 @@ impl Sh7750 {
             wdt_csr: 0,
             wdt_frac: 0,
             dmac: Dmac::default(),
-            card_present: false,
+            card_present: None,
         }
     }
 
@@ -275,10 +279,10 @@ impl Sh7750 {
         } else {
             inputs &= !PORTA_NAND_READY;
         }
-        if self.card_present {
-            inputs &= !PORTA_CARD_DETECT;
-        } else {
-            inputs |= PORTA_CARD_DETECT;
+        match self.card_present {
+            Some(true) => inputs &= !PORTA_CARD_DETECT,
+            Some(false) => inputs |= PORTA_CARD_DETECT,
+            None => {}
         }
         (latch & out) | (inputs & !out)
     }
@@ -881,37 +885,43 @@ mod tests {
     }
 
     #[test]
-    fn porta_defaults_all_inputs_nand_and_dsp_ready_slot_empty() {
+    fn porta_defaults_all_inputs_nand_and_dsp_ready() {
         let mut s = Sh7750::new();
         assert_eq!(s.read(PCTRA, 4), 0);
-        assert_eq!(s.read(PDTRA, 2), 0x4300);
-        assert_eq!(s.read(PDTRA, 4), 0x4300);
+        // The level every build before the card slot had: card detect low.
+        assert_eq!(s.read(PDTRA, 2), 0x4100);
+        assert_eq!(s.read(PDTRA, 4), 0x4100);
         assert_eq!(s.read(PDTRA, 2) & (1 << 8), 1 << 8);
     }
 
     #[test]
-    fn porta_bit_nine_is_card_detect_low_when_present() {
+    fn porta_bit_nine_keeps_its_old_level_until_a_card_goes_in_then_follows_the_slot() {
         let mut s = Sh7750::new();
-        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9, "empty slot reads high");
-        s.card_present = true;
+        // Never a card: bit 9 is an ordinary input, low as before.
+        assert_eq!(s.card_present, None);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9);
+        s.set_porta_input(9, false);
+        s.card_present = Some(true);
         assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
         // The pin follows the slot, not porta_inputs.
         s.set_porta_input(9, true);
         assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
-        s.card_present = false;
+        s.card_present = Some(false);
         s.set_porta_input(9, false);
-        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9, "a card was taken out: empty slot reads high");
     }
 
     #[test]
     fn porta_input_pins_follow_external_level_not_latch() {
         let mut s = Sh7750::new();
         s.write(PDTRA, 2, 0xFFFF); // latch written, but all pins are inputs
-        assert_eq!(s.read(PDTRA, 2), 0x4300);
+        assert_eq!(s.read(PDTRA, 2), 0x4100);
         s.set_porta_input(3, true);
-        assert_eq!(s.read(PDTRA, 2), 0x4308);
+        assert_eq!(s.read(PDTRA, 2), 0x4108);
         s.set_porta_input(3, false);
-        assert_eq!(s.read(PDTRA, 2), 0x4300);
+        assert_eq!(s.read(PDTRA, 2), 0x4100);
     }
 
     #[test]

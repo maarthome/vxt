@@ -1,7 +1,7 @@
 //! The card slot's file side on a blank machine: create, insert, write back, save, eject, and the
 //! failures that must leave the slot and the file as they were.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 
 use super::*;
 
@@ -151,5 +151,125 @@ fn bad_files_and_sizes_leave_the_slot_and_the_disk_alone() {
     assert!(!other.exists());
     assert_eq!(slot.status.path.as_deref(), Some(good.as_path()));
     slot.shutdown(Some(&mut m));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A card file whose writes fail while `fail` is set (a full disk, a drive briefly gone).
+struct Flaky {
+    file: File,
+    fail: Arc<AtomicBool>,
+}
+
+impl CardFile for Flaky {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the disk is full"));
+        }
+        self.file.write_at(offset, data)
+    }
+
+    fn sync_data(&mut self) -> io::Result<()> {
+        CardFile::sync_data(&mut self.file)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        CardFile::sync_all(&mut self.file)
+    }
+
+    fn unlock(&mut self) {
+        CardFile::unlock(&mut self.file);
+    }
+}
+
+/// Poll `slot` until `done` (5 s at most).
+fn poll_until(slot: &mut CardSlot, m: &mut Machine, what: &str, mut done: impl FnMut(&CardSlot, &Machine) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(slot, m) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        slot.poll(m);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_write_back_error_stays_until_the_sectors_are_written_and_eject_keeps_the_card() {
+    let d = dir();
+    let path = d.join("flaky.img");
+    let image = fat16::format(8 * MIB, CARD_LABEL).unwrap();
+    std::fs::write(&path, &image).unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut m = machine();
+    m.insert_card(image.clone()).unwrap();
+    let mut slot = CardSlot::new(None);
+    let writer = Writer::start(Flaky { file, fail: Arc::clone(&fail) }, &path).unwrap();
+    slot.slot = Slot::Inserted { path: path.clone(), size: image.len() as u64, writer };
+    slot.status.path = Some(path.clone());
+    let has_error = |slot: &CardSlot| slot.status.last_error.as_deref().is_some_and(|e| e.contains("the disk is full"));
+
+    // The disk fills: two sectors cannot be written. The error is reported.
+    fail.store(true, Ordering::SeqCst);
+    assert!(m.write_card(64 * 512, &[0x5A; 1024]));
+    poll_until(&mut slot, &mut m, "the write-back error", |s, _| has_error(s));
+
+    // Flushes (state saves) fail as long as the sectors are not in the file, not only the first.
+    for _ in 0..2 {
+        let flushed = slot.settle_for_save(&mut m).unwrap();
+        assert_eq!(flushed.recv_timeout(Duration::from_secs(5)), Ok(Err("the disk is full".to_owned())));
+        slot.poll(&mut m);
+        assert!(has_error(&slot), "{:?}", slot.status.last_error);
+    }
+
+    // An eject keeps the card in: its image is the only whole copy.
+    assert!(matches!(run(&mut slot, &mut m, CardCommand::Eject), Err(CardFileError::WriteBack { .. })));
+    assert!(m.card().is_some(), "the card was taken out while the file lacks sectors");
+    assert_eq!(slot.status.path.as_deref(), Some(path.as_path()));
+    assert!(has_error(&slot));
+    assert_eq!(std::fs::read(&path).unwrap()[64 * 512..66 * 512], image[64 * 512..66 * 512], "not written yet");
+
+    // Room again: the next flush writes the kept sectors, and the error goes.
+    fail.store(false, Ordering::SeqCst);
+    let flushed = slot.settle_for_save(&mut m).unwrap();
+    assert_eq!(flushed.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    poll_until(&mut slot, &mut m, "the error to clear", |s, _| s.status.last_error.is_none());
+    assert!(std::fs::read(&path).unwrap()[64 * 512..66 * 512].iter().all(|&b| b == 0x5A));
+
+    // A write that fails right before an eject: the close fails, the card goes back in with the
+    // write, and a later eject writes it.
+    fail.store(true, Ordering::SeqCst);
+    assert!(m.write_card(80 * 512, &[0x33; 512]));
+    assert!(matches!(run(&mut slot, &mut m, CardCommand::Eject), Err(CardFileError::WriteBack { .. })));
+    assert!(m.card().is_some_and(|c| c.image()[80 * 512..81 * 512].iter().all(|&b| b == 0x33)));
+    assert!(has_error(&slot));
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(run(&mut slot, &mut m, CardCommand::Eject), Ok(CardFileReply::Ejected { path: path.clone() }));
+    assert!(m.card().is_none());
+    assert_eq!(slot.status.last_error, None);
+    let file = std::fs::read(&path).unwrap();
+    assert!(file[64 * 512..66 * 512].iter().all(|&b| b == 0x5A) && file[80 * 512..81 * 512].iter().all(|&b| b == 0x33));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_retry_never_puts_older_contents_over_newer() {
+    let d = dir();
+    let path = d.join("order.img");
+    std::fs::write(&path, vec![0u8; 8 * 512]).unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let writer = Writer::start(Flaky { file, fail: Arc::clone(&fail) }, &path).unwrap();
+    // Sectors 1..3 fail with old contents; then sector 2 is written with new contents.
+    writer.write(vec![CardWrite { offset: 512, data: vec![1; 3 * 512] }]);
+    assert_eq!(writer.flush().recv_timeout(Duration::from_secs(5)), Ok(Err("the disk is full".to_owned())));
+    assert_eq!(writer.events.recv_timeout(Duration::from_secs(5)), Ok(WriteEvent::Failed("the disk is full".into())));
+    fail.store(false, Ordering::SeqCst);
+    writer.write(vec![CardWrite { offset: 1024, data: vec![2; 512] }]);
+    assert_eq!(writer.flush().recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    assert_eq!(writer.events.recv_timeout(Duration::from_secs(5)), Ok(WriteEvent::Synced));
+    let file = std::fs::read(&path).unwrap();
+    assert!(file[512..1024].iter().all(|&b| b == 1));
+    assert!(file[1024..1536].iter().all(|&b| b == 2), "the retry put the old sector over the new one");
+    assert!(file[1536..2048].iter().all(|&b| b == 1));
+    drop(writer);
     let _ = std::fs::remove_dir_all(&d);
 }

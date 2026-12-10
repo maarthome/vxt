@@ -194,6 +194,8 @@ jobs:
     steps:
       # For CHANGELOG.md and the script that reads it.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -201,7 +203,9 @@ jobs:
           merge-multiple: true
           path: dist
 
-      # The two standing lines, then the CHANGELOG.md section headed `## <version>` when there is one.
+      # The two standing lines, then the CHANGELOG.md section headed `## <version>`. A CHANGELOG.md
+      # without that section fails the release: rename `## Unreleased` to `## <version>` in the
+      # commit that bumps the version.
       - name: Release notes
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -216,8 +220,11 @@ jobs:
           section=$(bash .github/scripts/changelog-section.sh "$VERSION" CHANGELOG.md)
           if [ -n "$section" ]; then
             printf '\n%s\n' "$section" >> "$notes"
+          elif [ -f CHANGELOG.md ]; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md has no '## $VERSION' section. Rename '## Unreleased' to '## $VERSION' in the commit that bumps the version."
+            exit 1
           else
-            echo "CHANGELOG.md has no section for $VERSION"
+            echo "No CHANGELOG.md: the notes are the standing lines only."
           fi
           cat "$notes"
 
