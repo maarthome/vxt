@@ -62,6 +62,8 @@ enum Place {
 enum Dialog {
     LoadSamples,
     SavePreset,
+    /// A single `.p00` file for SAVE PRESET… to write.
+    SavePatchFile,
     LoadPreset { slot: u16 },
     /// A preset folder (`.prj`, or its `Patch` folder) for LOAD PRESET… to load into `slot`.
     LoadPresetFolder { slot: u16 },
@@ -75,7 +77,7 @@ impl Dialog {
     const fn place(&self) -> Place {
         match self {
             Self::LoadSamples => Place::Samples,
-            Self::SavePreset | Self::LoadPreset { .. } | Self::LoadPresetFolder { .. } => Place::Preset,
+            Self::SavePreset | Self::SavePatchFile | Self::LoadPreset { .. } | Self::LoadPresetFolder { .. } => Place::Preset,
             Self::SaveProject | Self::LoadProject => Place::Project,
             Self::NewCard { .. } | Self::ChooseCard => Place::Card,
         }
@@ -99,6 +101,8 @@ enum Job {
     SaveToDisk,
     /// A patch exported, to be written to the new folder `dir`.
     SavePreset { dir: PathBuf },
+    /// A patch's `.p00` bytes read, to be written to the file `path`.
+    SavePatchFile { path: PathBuf },
     LoadPreset,
     /// A `.p00` with no samples, through the `.p00` loader, into this slot (1-based).
     LoadPatch { slot: u16, since: Instant },
@@ -138,7 +142,7 @@ impl Job {
     fn place(&self) -> Place {
         match self {
             Self::Import { .. } | Self::SaveToDisk => Place::Samples,
-            Self::SavePreset { .. } | Self::LoadPreset | Self::LoadPatch { .. } => Place::Preset,
+            Self::SavePreset { .. } | Self::SavePatchFile { .. } | Self::LoadPreset | Self::LoadPatch { .. } => Place::Preset,
             Self::SaveProject { .. } | Self::LoadProject { .. } => Place::Project,
             Self::Card { .. } => Place::Card,
             Self::Io { io, .. } => match io {
@@ -157,6 +161,7 @@ impl Job {
             Self::Import { files } => format!("Importing {}\u{2026} {LOCKED}", plural(*files, "file", "files")),
             Self::SaveToDisk => format!("Saving the project on the synth\u{2026} {LOCKED}"),
             Self::SavePreset { .. } => format!("Saving the preset\u{2026} {LOCKED}"),
+            Self::SavePatchFile { .. } => "Saving the preset\u{2026}".to_owned(),
             Self::LoadPreset => format!("Loading the preset\u{2026} {LOCKED}"),
             Self::LoadPatch { .. } => "Loading the patch\u{2026}".to_owned(),
             Self::SaveProject { .. } => format!("Saving the project\u{2026} {LOCKED}"),
@@ -208,7 +213,9 @@ pub(super) struct Sounds {
     new_card: Option<usize>,
     /// The PRESET slot field (1-based), once the user has set it.
     slot: Option<u16>,
-    /// The menu LOAD PRESET… opens, with the button's rectangle while it is open.
+    /// The menus SAVE PRESET… and LOAD PRESET… open, each with its button's rectangle while it is
+    /// open; at most one is.
+    save_menu: Option<egui::Rect>,
     load_menu: Option<egui::Rect>,
     /// The last disk info, when it came, the engine it came from, and a request in flight.
     info: Option<DiskInfo>,
@@ -227,6 +234,7 @@ impl Default for Sounds {
             confirm: None,
             new_card: None,
             slot: None,
+            save_menu: None,
             load_menu: None,
             info: None,
             info_at: None,
@@ -415,6 +423,9 @@ fn picked_files(state: &mut State, dialog: &Dialog, paths: &[PathBuf]) {
         Dialog::SavePreset => save_folder(&paths[0]).map(|(dir, name)| {
             let request = FlowRequest::ExportPatch { source: PatchSource::EditBuffer, name: Some(name), save_first: true };
             start_flow(state, Job::SavePreset { dir }, request);
+        }),
+        Dialog::SavePatchFile => save_patch_path(&paths[0]).map(|path| {
+            start_flow(state, Job::SavePatchFile { path }, FlowRequest::ExportPatchFile { source: PatchSource::EditBuffer });
         }),
         Dialog::LoadPreset { slot } => load_preset(state, &paths[0], slot),
         Dialog::LoadPresetFolder { slot } => preset_folder_patch(&paths[0]).and_then(|p00| load_preset(state, &p00, slot)),
@@ -636,6 +647,15 @@ fn save_folder(path: &Path) -> Result<(PathBuf, String), String> {
     Ok((dir, name))
 }
 
+/// The `.p00` file a save dialog named; the name must not be empty. An existing file is replaced:
+/// the dialog has asked about that.
+fn save_patch_path(path: &Path) -> Result<PathBuf, String> {
+    if path.file_name().is_none_or(|n| n.to_string_lossy().trim().is_empty()) {
+        return Err("Give the file a name.".to_owned());
+    }
+    Ok(with_extension(path, "p00"))
+}
+
 /// `path` with the extension `ext` added unless it has it (in any case).
 fn with_extension(path: &Path, ext: &str) -> PathBuf {
     if has_extension(&file_name(path), &[ext]) {
@@ -656,6 +676,11 @@ fn write_export(dir: &Path, export: &vxt_engine::disk::Export) -> Result<(), Str
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{name}: {e}"))?;
     export.write_to(dir).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Write a patch's `.p00` bytes to `path`, replacing the file there.
+fn write_patch_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", file_name(path)))
 }
 
 /// Send a card operation; a card in the slot is ejected first, so NEW CARD… and CHOOSE… swap it.
@@ -791,6 +816,13 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
                 Err(e) => (e, true),
             }
         }
+        (Job::SavePatchFile { path }, FlowReply::PatchFile { bytes, waves }) => {
+            let io = Io::Write { place, name: file_name(&path), text: patch_file_note(&path, &waves) };
+            match start_io(state, io, move || IoDone::Written(write_patch_file(&path, &bytes))) {
+                Ok(()) => return,
+                Err(e) => (e, true),
+            }
+        }
         (Job::LoadProject { name }, FlowReply::ProjectLoaded(load)) => {
             project_note(&name, &load)
         }
@@ -834,6 +866,20 @@ fn exported_note(dir: &Path, export: &vxt_engine::disk::Export, saved_first: boo
             if one { "sample" } else { "samples" },
             numbers(&export.missing_waves),
             if one { "that one is" } else { "those are" }
+        );
+    }
+    text
+}
+
+/// After SAVE PRESET… → .P00 FILE…: the file, and the samples the patch plays that it does not hold.
+fn patch_file_note(path: &Path, waves: &[u16]) -> String {
+    let mut text = format!("Saved {}.", file_name(path));
+    let user: Vec<u16> = waves.iter().copied().filter(|n| *n >= vxt_engine::disk::FIRST_USER_WAVE).collect();
+    if !user.is_empty() {
+        let _ = write!(
+            text,
+            " It plays samples {}, which a .p00 does not hold; use PRESET FOLDER (.PRJ)\u{2026} to keep them.",
+            numbers(&user)
         );
     }
     text
@@ -1109,31 +1155,25 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
     });
 }
 
-/// What the LOAD PRESET… menu gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadChoice {
-    Folder,
-    File,
-}
-
-/// The menu under LOAD PRESET… (`open` holds the button's rectangle while it shows). A click
-/// outside it closes it; the button itself toggles it.
-fn load_menu(ctx: &egui::Context, open: &mut Option<egui::Rect>) -> Option<LoadChoice> {
-    const ITEMS: [(&str, LoadChoice); 2] =
-        [("PRESET FOLDER (.PRJ)\u{2026}", LoadChoice::Folder), (".P00 FILE\u{2026}", LoadChoice::File)];
+/// A small menu under a button (`open` holds the button's rectangle while it shows), with one
+/// line per item; gives the item clicked. A click outside it or Escape closes it; the button
+/// itself toggles it.
+#[allow(clippy::cast_precision_loss, reason = "a menu of a few items")]
+fn menu<T: Copy>(ctx: &egui::Context, id: &str, open: &mut Option<egui::Rect>, items: &[(&str, T)]) -> Option<T> {
+    const ROW: f32 = 24.0;
     let button = (*open)?;
     let mut chosen = None;
-    let area = egui::Area::new(egui::Id::new("sounds_load_menu"))
+    let area = egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Foreground)
         .fixed_pos(button.left_bottom() + Vec2::new(0.0, 3.0))
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(176.0, 52.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(176.0, ROW * items.len() as f32 + 4.0), Sense::hover());
             ui.painter().rect_filled(rect, egui::CornerRadius::same(4), theme::CARD);
             ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI), egui::StrokeKind::Inside);
             let mut top = rect.min.y + 2.0;
-            for (i, (label, choice)) in ITEMS.into_iter().enumerate() {
-                let item = egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, top), Vec2::new(rect.width() - 4.0, 24.0));
-                top += 24.0;
+            for (i, (label, choice)) in items.iter().enumerate() {
+                let item = egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, top), Vec2::new(rect.width() - 4.0, ROW));
+                top += ROW;
                 let response = ui.interact(item, ui.id().with(i), Sense::click());
                 if response.hovered() {
                     ui.painter().rect_filled(item, egui::CornerRadius::same(3), theme::CARD_HEADER);
@@ -1141,7 +1181,7 @@ fn load_menu(ctx: &egui::Context, open: &mut Option<egui::Rect>) -> Option<LoadC
                 let colour = if response.hovered() { theme::INK } else { theme::INK_SEC };
                 let _ = kit::spaced_label(ui.painter(), item.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, 9.0, 1.0, colour);
                 if response.clicked() {
-                    chosen = Some(choice);
+                    chosen = Some(*choice);
                 }
             }
         });
@@ -1152,23 +1192,63 @@ fn load_menu(ctx: &egui::Context, open: &mut Option<egui::Rect>) -> Option<LoadC
     chosen
 }
 
+/// What the SAVE PRESET… menu gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveChoice {
+    Folder,
+    File,
+}
+
+/// What the LOAD PRESET… menu gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadChoice {
+    Folder,
+    File,
+}
+
 fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
     let current = state.native_ui.has_state.then_some(state.native_ui.local.patch_num);
     let patch_name = state.native_ui.has_state.then(|| state.native_ui.local.patch_name.clone());
     row(ui, "PRESET", |ui| {
         buttons(ui, |ui| {
+            let at = ui.next_widget_position();
+            let save_button = egui::Rect::from_min_size(
+                egui::pos2(at.x, at.y - 10.0),
+                Vec2::new(outline_width(ui.painter(), "SAVE PRESET\u{2026}"), 20.0),
+            );
             if outline_button(ui, "SAVE PRESET\u{2026}", !busy && vsynth) {
+                state.sounds.save_menu = if state.sounds.save_menu.is_some() { None } else { Some(save_button) };
+                state.sounds.load_menu = None;
+            }
+            if busy || !vsynth {
+                state.sounds.save_menu = None;
+            }
+            let items = [("PRESET FOLDER (.PRJ)\u{2026}", SaveChoice::Folder), (".P00 FILE\u{2026}", SaveChoice::File)];
+            if let Some(choice) = menu(ui.ctx(), "sounds_save_menu", &mut state.sounds.save_menu, &items) {
                 let name = safe_file_name(patch_name.as_deref().unwrap_or("Preset"));
-                state.sounds.open(Dialog::SavePreset, move || {
-                    Box::pin(async move {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Save the preset as a folder (the patch and its samples)")
-                            .set_file_name(format!("{name}.prj"))
-                            .save_file()
-                            .await
-                            .map(|h| vec![h])
-                    })
-                });
+                match choice {
+                    SaveChoice::Folder => state.sounds.open(Dialog::SavePreset, move || {
+                        Box::pin(async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Save the preset as a folder (the patch and its samples)")
+                                .set_file_name(format!("{name}.prj"))
+                                .save_file()
+                                .await
+                                .map(|h| vec![h])
+                        })
+                    }),
+                    SaveChoice::File => state.sounds.open(Dialog::SavePatchFile, move || {
+                        Box::pin(async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Save the preset as a .p00 file (the patch only, no samples)")
+                                .set_file_name(format!("{name}.p00"))
+                                .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
+                                .save_file()
+                                .await
+                                .map(|h| vec![h])
+                        })
+                    }),
+                }
             }
             ui.add_space(8.0);
             let slot = state.sounds.slot.unwrap_or_else(|| default_slot(current));
@@ -1179,11 +1259,13 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
             );
             if outline_button(ui, "LOAD PRESET\u{2026}", !busy && vsynth) {
                 state.sounds.load_menu = if state.sounds.load_menu.is_some() { None } else { Some(button) };
+                state.sounds.save_menu = None;
             }
             if busy || !vsynth {
                 state.sounds.load_menu = None;
             }
-            if let Some(choice) = load_menu(ui.ctx(), &mut state.sounds.load_menu) {
+            let items = [("PRESET FOLDER (.PRJ)\u{2026}", LoadChoice::Folder), (".P00 FILE\u{2026}", LoadChoice::File)];
+            if let Some(choice) = menu(ui.ctx(), "sounds_load_menu", &mut state.sounds.load_menu, &items) {
                 match choice {
                     LoadChoice::Folder => state.sounds.open(Dialog::LoadPresetFolder { slot }, || {
                         Box::pin(async move {

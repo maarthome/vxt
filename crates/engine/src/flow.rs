@@ -137,6 +137,10 @@ pub enum FlowRequest {
     /// Execute): the project holds the stored slots, so the edits (and the samples only they play)
     /// would otherwise be left out.
     ExportProject { save_first: bool },
+    /// The patch as the bytes of a `.p00` file ([`FlowReply::PatchFile`]), read from RAM: no disk
+    /// work, so a patch that plays unsaved samples is no reason to run Save Project (a `.p00`
+    /// holds no samples).
+    ExportPatchFile { source: PatchSource },
 }
 
 /// A sample [`FlowRequest::ImportSamples`] imported.
@@ -174,6 +178,8 @@ pub enum FlowReply {
     Saved { written: Option<u16> },
     /// `written` as for `Saved`.
     Exported { export: Export, saved_first: bool, written: Option<u16> },
+    /// The `.p00` file's bytes, and the wave numbers the patch plays, in order.
+    PatchFile { bytes: Vec<u8>, waves: Vec<u16> },
 }
 
 pub type FlowResult = Result<FlowReply, DiskError>;
@@ -1113,6 +1119,19 @@ fn steps(request: FlowRequest) -> Vec<Step> {
             steps
         }
         FlowRequest::ExportPatch { source, name, save_first } => export(DiskRequest::ExportPatch { source, name }, save_first),
+        FlowRequest::ExportPatchFile { source } => vec![then(move |ctx, m, _| {
+            vsynth_running(m)?;
+            let xt = &m.board.xt_ram;
+            let layout = PatchLayout::from_xt_ram(xt).ok_or(DiskError::NotVSynth)?;
+            let body = match source {
+                PatchSource::EditBuffer => synth_state::edit_buffer(xt),
+                PatchSource::Slot(n) => Some(synth_state::user_slot(xt, usize::from(n)).ok_or(DiskError::BadSlot(n))?),
+            }
+            .ok_or(DiskError::Internal)?;
+            let waves = layout.used_waves(&body).into_iter().collect();
+            ctx.reply = Some(FlowReply::PatchFile { bytes: crate::p00::slot_to_file(&body), waves });
+            Ok(Vec::new())
+        })],
         FlowRequest::ExportProject { save_first } => {
             let mut steps = vec![then(|_, m, _| vsynth_running(m).map(|()| Vec::new())), write_edits()];
             steps.extend(export(DiskRequest::ExportProject, save_first));
