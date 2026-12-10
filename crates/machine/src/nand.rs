@@ -119,6 +119,43 @@ impl Nand {
         &self.raw
     }
 
+    /// Whether the chip is between operations, so the array may be edited from outside the bus.
+    ///
+    /// The firmware's driver must never see a page change in the middle of an operation: a page
+    /// read half before and half after an edit fails its ECC or mixes two versions, and an edit
+    /// under a pending program would be merged with the page buffer when the program completes.
+    /// The model has no busy time, so only the command state matters. Idle means: no command, a
+    /// status or ID read, or a read whose cursor sits at the start of a page or of the area the
+    /// read began in (no page partly delivered). Address cycles, page-buffer loading and a latched
+    /// erase are not idle, and neither is a read that stopped part-way through a page, even if the
+    /// driver never resumes it: the next command ends that state.
+    ///
+    /// This only keeps single pages consistent. A file system operation spans many commands, so a
+    /// caller that edits the disk must also make sure the firmware is not in one.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        match self.mode {
+            Mode::Idle | Mode::Status | Mode::Id { .. } => true,
+            Mode::Reading => self.col == 0 || self.col == self.ptr.base(),
+            Mode::ReadAddr
+            | Mode::ProgAddr
+            | Mode::Loading
+            | Mode::EraseAddr
+            | Mode::EraseConfirm => false,
+        }
+    }
+
+    /// The raw array for edits from outside the bus, only while [`Nand::is_idle`]. Edits bypass
+    /// the program/erase rules and do not set [`Nand::dirty`]: they stand for a change of the stored
+    /// image, not for something the firmware did.
+    pub fn raw_mut_if_idle(&mut self) -> Option<&mut [u8]> {
+        if self.is_idle() {
+            Some(&mut self.raw)
+        } else {
+            None
+        }
+    }
+
     /// `true` once any program or erase has happened.
     #[must_use]
     pub fn dirty(&self) -> bool {
@@ -500,6 +537,67 @@ mod tests {
         push_row(&mut n, row + 1);
         n.command(0xD0);
         assert_eq!(n.raw()[row * PAGE_SIZE], 0xFF);
+    }
+
+    #[test]
+    fn idle_only_between_operations() {
+        let mut n = chip(2, 0xFF);
+        assert!(n.is_idle());
+
+        // Serial input: busy from the setup command until the program confirm.
+        n.command(0x80);
+        assert!(!n.is_idle());
+        set_addr(&mut n, 0, 1);
+        n.write_data(0x00);
+        assert!(!n.is_idle());
+        assert!(n.raw_mut_if_idle().is_none());
+        n.command(0x10);
+        assert!(n.is_idle(), "status after the program");
+
+        // Erase: busy until confirmed.
+        n.command(0x60);
+        push_row(&mut n, 0);
+        assert!(!n.is_idle());
+        n.command(0xD0);
+        assert!(n.is_idle());
+
+        // Read: idle at a page start, busy part-way through a page.
+        n.command(0x00);
+        assert!(!n.is_idle(), "address cycles");
+        set_addr(&mut n, 0, 2);
+        assert!(n.is_idle(), "nothing delivered yet");
+        for _ in 0..10 {
+            n.read_data();
+        }
+        assert!(!n.is_idle());
+        for _ in 10..PAGE_SIZE {
+            n.read_data();
+        }
+        assert!(n.is_idle(), "a whole page delivered");
+
+        // A spare read from column 0 of the spare ends idle; one from column 5 starts busy.
+        n.command(0x50);
+        set_addr(&mut n, 0, 2);
+        for _ in 0..SPARE_BYTES {
+            n.read_data();
+        }
+        assert!(n.is_idle());
+        n.command(0x50);
+        set_addr(&mut n, 5, 2);
+        assert!(!n.is_idle());
+
+        n.command(0x90);
+        assert!(n.is_idle(), "ID read");
+    }
+
+    #[test]
+    fn idle_edits_reach_the_next_read_without_dirtying() {
+        let mut n = chip(1, 0xFF);
+        n.raw_mut_if_idle().expect("idle")[PAGE_SIZE + 3] = 0x42;
+        assert!(!n.dirty());
+        n.command(0x00);
+        set_addr(&mut n, 3, 1);
+        assert_eq!(n.read_data(), 0x42);
     }
 
     #[test]

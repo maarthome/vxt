@@ -281,6 +281,9 @@ pub enum SsfdcError {
     /// The geometry cannot describe a valid `SmartMedia` layout.
     #[error("invalid geometry: {reason}")]
     InvalidGeometry { reason: &'static str },
+    /// A logical block that has to change has no physical block to rewrite in place.
+    #[error("zone {zone} has no physical block for logical block {lba}")]
+    UnmappedBlock { zone: u32, lba: u16 },
 }
 
 /// Statistics gathered by [`read_logical`].
@@ -437,6 +440,37 @@ fn recover_half(buf: &mut [u8; 256], stored: &[u8], report: &mut ReadReport) {
     }
 }
 
+/// The physical block holding each logical block of `zone`, by scanning the first spare area of
+/// every physical block of the zone.
+///
+/// # Errors
+///
+/// [`SsfdcError::DuplicateLba`] when two physical blocks claim the same logical block.
+fn zone_owners(raw: &[u8], geo: Geometry, zone: usize) -> Result<Vec<Option<usize>>, SsfdcError> {
+    let phys_per_zone = geo.phys_blocks_per_zone as usize;
+    let log_per_zone = geo.log_blocks_per_zone as usize;
+    let block_raw = geo.pages_per_block as usize * PAGE_RAW;
+    let mut owner: Vec<Option<usize>> = vec![None; log_per_zone];
+    for phys in zone * phys_per_zone..(zone + 1) * phys_per_zone {
+        let first_spare = phys * block_raw + PAGE_DATA;
+        let Some(lba) = block_lba(&raw[first_spare..first_spare + PAGE_SPARE]) else {
+            continue;
+        };
+        let lba = usize::from(lba);
+        if lba >= log_per_zone {
+            continue;
+        }
+        if owner[lba].is_some() {
+            return Err(SsfdcError::DuplicateLba {
+                zone: zone as u32,
+                lba: lba as u16,
+            });
+        }
+        owner[lba] = Some(phys);
+    }
+    Ok(owner)
+}
+
 /// Reads a raw `SmartMedia` image back into its logical bytes.
 ///
 /// Each zone is scanned for data blocks (see [`block_lba`]). Every page of a
@@ -461,33 +495,13 @@ pub fn read_logical(raw: &[u8], geo: Geometry) -> Result<(Vec<u8>, ReadReport), 
 
     let pages = geo.pages_per_block as usize;
     let block_bytes = geo.block_bytes();
-    let phys_per_zone = geo.phys_blocks_per_zone as usize;
     let log_per_zone = geo.log_blocks_per_zone as usize;
     let block_raw = pages * PAGE_RAW;
     let mut logical = vec![0xFFu8; geo.logical_bytes()];
     let mut report = ReadReport::default();
 
     for zone in 0..geo.zones as usize {
-        let mut owner: Vec<Option<usize>> = vec![None; log_per_zone];
-        for phys in zone * phys_per_zone..(zone + 1) * phys_per_zone {
-            let first_spare = phys * block_raw + PAGE_DATA;
-            let spare = &raw[first_spare..first_spare + PAGE_SPARE];
-            let Some(lba) = block_lba(spare) else {
-                continue;
-            };
-            let lba = usize::from(lba);
-            if lba >= log_per_zone {
-                continue;
-            }
-            if owner[lba].is_some() {
-                return Err(SsfdcError::DuplicateLba {
-                    zone: zone as u32,
-                    lba: lba as u16,
-                });
-            }
-            owner[lba] = Some(phys);
-        }
-
+        let owner = zone_owners(raw, geo, zone)?;
         for (lba, found) in owner.iter().enumerate() {
             let Some(phys) = *found else {
                 report.missing_blocks += 1;
@@ -522,6 +536,75 @@ pub fn read_logical(raw: &[u8], geo: Geometry) -> Result<(Vec<u8>, ReadReport), 
         }
     }
     Ok((logical, report))
+}
+
+/// Rewrites, in place, the logical blocks of `raw` whose data differs from `logical`: each changed
+/// block is written into the physical block that already holds it, every page with its data and a
+/// fresh spare area (same block address, new ECC). Unchanged blocks are not touched. Returns the
+/// number of blocks rewritten.
+///
+/// The logical-to-physical mapping is kept on purpose: a running firmware driver may hold the
+/// mapping table it built when it scanned the card, so data moved to another physical block (as a
+/// real write would) could leave it reading the old copy. The rewrite also skips the erase/program
+/// cycle of a real chip and its bit rules: it edits the stored image, it does not emulate a write.
+///
+/// Every changed block is checked before anything is written, so on error `raw` is unchanged.
+/// A logical block with no physical block is an error rather than a reason to claim a free one:
+/// [`format`] maps every logical block and a `SmartMedia` write moves a block to another physical
+/// block rather than dropping it, so an unmapped block means `raw` is caught in the middle of a
+/// driver operation or is not an image this should edit. Unmapped blocks whose data does not
+/// change (still all 0xFF) are fine. A block move caught half-way shows up as
+/// [`SsfdcError::DuplicateLba`], also before anything is written.
+///
+/// # Errors
+///
+/// As [`read_logical`]; [`SsfdcError::WrongLogicalSize`] when `logical` does not match the
+/// geometry; [`SsfdcError::UnmappedBlock`] when a logical block whose data changes has no physical
+/// block.
+pub fn write_logical_in_place(
+    raw: &mut [u8],
+    geo: Geometry,
+    logical: &[u8],
+) -> Result<usize, SsfdcError> {
+    let (current, _) = read_logical(raw, geo)?;
+    if logical.len() != current.len() {
+        return Err(SsfdcError::WrongLogicalSize {
+            expected: current.len(),
+            actual: logical.len(),
+        });
+    }
+    let block_bytes = geo.block_bytes();
+    let log_per_zone = geo.log_blocks_per_zone as usize;
+    let block_raw = geo.pages_per_block as usize * PAGE_RAW;
+
+    // (physical block, logical block within its zone, logical byte offset) of every change.
+    let mut changes = Vec::new();
+    for zone in 0..geo.zones as usize {
+        let owner = zone_owners(raw, geo, zone)?;
+        for (lba, phys) in owner.into_iter().enumerate() {
+            let start = (zone * log_per_zone + lba) * block_bytes;
+            let range = start..start + block_bytes;
+            if logical[range.clone()] == current[range] {
+                continue;
+            }
+            let phys = phys.ok_or(SsfdcError::UnmappedBlock {
+                zone: zone as u32,
+                lba: lba as u16,
+            })?;
+            changes.push((phys, lba as u16, start));
+        }
+    }
+
+    for &(phys, lba, start) in &changes {
+        let address = block_address_field(lba);
+        let block = &logical[start..start + block_bytes];
+        for (page, data) in block.chunks_exact(PAGE_DATA).enumerate() {
+            let base = phys * block_raw + page * PAGE_RAW;
+            raw[base..base + PAGE_DATA].copy_from_slice(data);
+            raw[base + PAGE_DATA..base + PAGE_RAW].copy_from_slice(&build_spare(address, data));
+        }
+    }
+    Ok(changes.len())
 }
 
 #[cfg(test)]
@@ -702,6 +785,113 @@ mod tests {
         assert!(matches!(
             read_logical(&dup, geo),
             Err(SsfdcError::DuplicateLba { zone: 0, lba: 0 })
+        ));
+    }
+
+    /// Two zones of eight physical blocks for six logical ones, four pages per block.
+    const SMALL: Geometry = Geometry {
+        zones: 2,
+        phys_blocks_per_zone: 8,
+        log_blocks_per_zone: 6,
+        pages_per_block: 4,
+    };
+
+    /// A formatted [`SMALL`] image with a CIS block and logical block 2 of zone 1 moved from its
+    /// formatted place to physical block 15, so the mapping is not the identity.
+    fn remapped_image() -> (Vec<u8>, Vec<u8>) {
+        let geo = SMALL;
+        let mut logical = vec![0u8; geo.logical_bytes()];
+        XorShift(7).fill(&mut logical);
+        let opts = FormatOptions {
+            skip_first_physical_block: false,
+            write_cis: true,
+        };
+        let mut raw = format(&logical, geo, &opts).unwrap();
+        let block_raw = geo.pages_per_block as usize * PAGE_RAW;
+        raw.copy_within(10 * block_raw..11 * block_raw, 15 * block_raw);
+        raw[10 * block_raw..11 * block_raw].fill(0xFF);
+        (raw, logical)
+    }
+
+    fn owners(raw: &[u8], geo: Geometry) -> Vec<Vec<Option<usize>>> {
+        (0..geo.zones as usize)
+            .map(|z| zone_owners(raw, geo, z).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn in_place_rewrite_changes_only_the_changed_blocks() {
+        let geo = SMALL;
+        let (mut raw, mut logical) = remapped_image();
+        let before = raw.clone();
+        let map = owners(&raw, geo);
+        assert_eq!(map[1][2], Some(15));
+
+        // One byte in zone 0's logical block 1 and a page in zone 1's (moved) logical block 2.
+        let block = geo.block_bytes();
+        logical[block + 700] ^= 0x5A;
+        logical[(6 + 2) * block + 512..(6 + 2) * block + 1024].fill(0x33);
+        assert_eq!(write_logical_in_place(&mut raw, geo, &logical).unwrap(), 2);
+
+        let (back, report) = read_logical(&raw, geo).unwrap();
+        assert_eq!(back, logical);
+        assert_eq!(report, ReadReport::default(), "every page reads back clean");
+        assert_eq!(owners(&raw, geo), map, "the mapping is kept");
+        let block_raw = geo.pages_per_block as usize * PAGE_RAW;
+        let changed: Vec<usize> = (0..raw.len() / block_raw)
+            .filter(|&b| {
+                raw[b * block_raw..(b + 1) * block_raw]
+                    != before[b * block_raw..(b + 1) * block_raw]
+            })
+            .collect();
+        // Logical block 1 of zone 0 sits after the CIS block; block 2 of zone 1 was moved to 15.
+        assert_eq!(changed, [2, 15]);
+        for (phys, lba) in [(2usize, 1u16), (15, 2)] {
+            for page in 0..geo.pages_per_block as usize {
+                let base = phys * block_raw + page * PAGE_RAW;
+                let (data, spare) = raw[base..base + PAGE_RAW].split_at(PAGE_DATA);
+                let [hi, lo] = block_address_field(lba).to_be_bytes();
+                assert_eq!((spare[6], spare[7], spare[11], spare[12]), (hi, lo, hi, lo));
+                assert_eq!(spare[13..16], ecc256(data[..256].try_into().unwrap()));
+                assert_eq!(spare[8..11], ecc256(data[256..].try_into().unwrap()));
+            }
+        }
+
+        // Writing the same image again changes nothing.
+        let after = raw.clone();
+        assert_eq!(write_logical_in_place(&mut raw, geo, &logical).unwrap(), 0);
+        assert_eq!(raw, after);
+    }
+
+    #[test]
+    fn in_place_rewrite_of_an_unmapped_block_is_an_error() {
+        let geo = SMALL;
+        let (mut raw, mut logical) = remapped_image();
+        // Erase the physical block of zone 0's logical block 3: it reads as 0xFF.
+        let block_raw = geo.pages_per_block as usize * PAGE_RAW;
+        raw[4 * block_raw..5 * block_raw].fill(0xFF);
+        let block = geo.block_bytes();
+        logical[3 * block..4 * block].fill(0xFF);
+        let (back, report) = read_logical(&raw, geo).unwrap();
+        assert_eq!((back == logical, report.missing_blocks), (true, 1));
+
+        // A change elsewhere is fine while the unmapped block stays as it reads.
+        logical[0] ^= 1;
+        assert_eq!(write_logical_in_place(&mut raw, geo, &logical).unwrap(), 1);
+
+        // A change to the unmapped block fails before anything is written.
+        let before = raw.clone();
+        logical[1] ^= 1;
+        logical[3 * block] = 0;
+        assert!(matches!(
+            write_logical_in_place(&mut raw, geo, &logical),
+            Err(SsfdcError::UnmappedBlock { zone: 0, lba: 3 })
+        ));
+        assert_eq!(raw, before);
+
+        assert!(matches!(
+            write_logical_in_place(&mut raw, geo, &logical[1..]),
+            Err(SsfdcError::WrongLogicalSize { .. })
         ));
     }
 
