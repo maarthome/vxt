@@ -59,6 +59,15 @@ impl Geometry {
             .find(|geo| geo.logical_bytes() == bytes)
     }
 
+    /// Returns the standard geometry whose raw image (data and spare areas) has exactly `bytes`
+    /// bytes: the geometry of a NAND array as the bus sees it.
+    #[must_use]
+    pub fn for_raw_size(bytes: usize) -> Option<Geometry> {
+        [Self::SM_32MB, Self::SM_64MB]
+            .into_iter()
+            .find(|geo| geo.raw_bytes() == bytes)
+    }
+
     /// Logical bytes per block (pages times 512).
     #[must_use]
     pub const fn block_bytes(&self) -> usize {
@@ -921,6 +930,13 @@ mod tests {
         assert_eq!(Geometry::for_logical_size(65_536_000), Some(Geometry::SM_64MB));
         assert_eq!(Geometry::for_logical_size(16_384_000), None);
         assert_eq!(Geometry::for_logical_size(0), None);
+    }
+
+    #[test]
+    fn for_raw_size_selects_standard_geometries() {
+        assert_eq!(Geometry::for_raw_size(Geometry::SM_32MB.raw_bytes()), Some(Geometry::SM_32MB));
+        assert_eq!(Geometry::for_raw_size(69_206_016), Some(Geometry::SM_64MB));
+        assert_eq!(Geometry::for_raw_size(65_536_000), None, "a logical size is not a raw size");
     }
 
     #[test]

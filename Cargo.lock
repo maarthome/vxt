@@ -2397,6 +2397,7 @@ dependencies = [
  "anyhow",
  "assert_no_alloc",
  "audioadapter-buffers",
+ "fat16",
  "machine",
  "png",
  "rtrb",

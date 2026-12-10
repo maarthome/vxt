@@ -13,6 +13,7 @@ use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
+use crate::disk::DiskWorker;
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -600,6 +601,8 @@ fn play(
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
+    // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
+    let mut disk = DiskWorker::new();
     while !stop.load(Ordering::Relaxed) {
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
@@ -627,10 +630,17 @@ fn play(
         feed_ext_audio(m, in_frames, ext_keep);
         take_midi(midi, &mut pending, origin, card, shared);
         while let Ok(input) = panel.try_recv() {
-            if let PanelInput::LoadPatches(patches) = input {
-                load_patches(m, card, shared, &patches);
-                continue;
-            }
+            let input = match input {
+                PanelInput::LoadPatches(patches) => {
+                    load_patches(m, card, shared, &patches);
+                    continue;
+                }
+                PanelInput::Disk { target, request } => {
+                    disk.submit(target, request);
+                    continue;
+                }
+                other => other,
+            };
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
             let is_file = matches!(input, PanelInput::SysexFile(_) | PanelInput::CancelSysexFile);
             let file_count = match &input {
@@ -645,6 +655,16 @@ fn play(
             if is_file {
                 card.publish_queued(shared);
                 shared.file_pending_in.fetch_sub(file_count, Ordering::Release);
+            }
+        }
+        if let Some(done) = disk.poll(m) {
+            if let Some(slot) = done.select {
+                // Queued like any host message, so it goes out after SysEx already waiting.
+                card.midi_raw(m, synth_state::midi_select_patch(slot));
+                SynthSync::refresh_catalog(m, shared);
+            }
+            if let Ok(mut results) = shared.disk_results.lock() {
+                results.push_back(done.result);
             }
         }
         if card.catalog_at.is_some_and(|at| m.cycles >= at) {
@@ -776,8 +796,8 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::MidiRaw(bytes) => card.midi_raw(m, bytes),
         PanelInput::SysexFile(messages) => card.load_file(messages),
         PanelInput::CancelSysexFile => card.outbox.clear_file(),
-        // Handled by `load_patches` in the panel loop, before this is reached.
-        PanelInput::LoadPatches(_) => {}
+        // Handled in the panel loop, before this is reached.
+        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } => {}
     }
 }
 

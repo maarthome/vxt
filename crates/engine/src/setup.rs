@@ -45,6 +45,13 @@ pub fn nand_image(pkg: &vsynth_pkg::Package) -> Result<NandImage> {
     Ok(NandImage { raw, geometry, cis_block })
 }
 
+/// The `SmartMedia` geometry of a machine's NAND array, from its raw size: the one place the engine
+/// derives it after boot (a loaded snapshot carries the array but not how it was formatted).
+#[must_use]
+pub fn nand_geometry(raw_len: usize) -> Option<ssfdc::Geometry> {
+    ssfdc::Geometry::for_raw_size(raw_len)
+}
+
 /// Switch on the DSP audio path exactly as `--irl 13:P --dma-latency P` does, with capture on.
 pub fn enable_audio(m: &mut Machine, period: u64) {
     m.board.irl_sources.push(IrlSource::new(AUDIO_IRL_LEVEL, period));

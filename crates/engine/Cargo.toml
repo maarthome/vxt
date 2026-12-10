@@ -13,6 +13,7 @@ machine.workspace = true
 sha2.workspace = true
 sh4-jit.workspace = true
 ssfdc.workspace = true
+fat16.workspace = true
 vsynth-pkg.workspace = true
 rtrb = "0.3"
 rubato = "5.1"

@@ -9,6 +9,24 @@ pub const BODY_LEN: usize = 0x14FA;
 /// Length of a `.p00` file: the 32-byte header plus the body.
 pub const FILE_LEN: usize = 0x20 + BODY_LEN;
 
+/// The 32-byte header of every `.p00` file: the format tags [`parse`] checks and the body length.
+pub const HEADER: [u8; 0x20] = [
+    0x00, 0x1E, b'S', b'V', b'D', b'0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+    b'P', b'A', b'T', b'a', b'K', b'A', b'T', b'E', 0, 0, 0, 0x20, 0, 0, 0x14, 0xFA,
+];
+
+/// A whole `.p00` file for a patch slot's bytes (RAM layout), as the OS's PATCH Write saves it: the
+/// header, then the body in file layout with byte 0 set to 1 (factory files have 0 there).
+#[must_use]
+pub fn slot_to_file(ram: &[u8; BODY_LEN]) -> Vec<u8> {
+    let mut body = ram_to_file(ram);
+    body[0] = 1;
+    let mut file = Vec::with_capacity(FILE_LEN);
+    file.extend_from_slice(&HEADER);
+    file.extend_from_slice(&body);
+    file
+}
+
 /// Bytes at the start of a body that are laid out the same in the file and in RAM.
 pub const HEAD_LEN: usize = 230;
 /// Number of zone records in a patch.
@@ -212,6 +230,19 @@ mod tests {
         assert_ne!(ram.as_slice(), patch.body.as_slice(), "the slot does not get the file's layout");
         let short = PatchFile { slot: 0, body: vec![0; BODY_LEN - 1] };
         assert_eq!(short.ram_body(), None);
+    }
+
+    #[test]
+    fn a_slot_saved_as_a_file_parses_back_to_the_slot_with_byte_0_set() {
+        let mut slot = file_to_ram(&numbered_body());
+        slot[0] = 0;
+        let file = slot_to_file(&slot);
+        assert_eq!(file.len(), FILE_LEN);
+        let parsed = parse("017 Meteor.p00", &file).expect("a valid file");
+        assert_eq!(parsed.slot, 16);
+        let back = parsed.ram_body().expect("a whole body");
+        assert_eq!(back[0], 1, "PATCH Write marks the body");
+        assert_eq!(back[1..], slot[1..]);
     }
 
     #[test]

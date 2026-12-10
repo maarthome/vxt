@@ -10,9 +10,11 @@
 
 pub mod card_sysex;
 pub mod controllers;
+pub mod disk;
 pub mod cache;
 pub mod hd_render;
 pub mod p00;
+pub mod patch_waves;
 pub mod setup;
 pub mod synth_state;
 pub mod syx;
@@ -21,6 +23,7 @@ pub mod framebuffer;
 mod port;
 pub mod qos;
 pub mod usage;
+pub mod wavefile;
 pub mod resample;
 mod shared;
 mod state;

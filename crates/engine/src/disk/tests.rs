@@ -1,0 +1,336 @@
+//! Disk operations on synthetic FAT16 images laid out like the XT's internal disk, with synthetic
+//! patch bodies and audio files.
+
+use super::*;
+use crate::patch_waves::tests::{body, layout};
+use crate::wavefile::tests::{aiff16, wav16};
+
+const SECTOR: usize = 512;
+const PART_LBA: usize = 32;
+const ROOT_ENTRIES: usize = 512;
+const PRJ: &str = INTERNAL_PROJECT;
+
+/// A FAT16 image of `total` bytes with 2 KB clusters behind an MBR at sector 32 (the XT disk's
+/// layout), holding an empty `INTERNAL.PRJ` with `WAVE` and `PATCH`.
+fn blank_disk(total: usize) -> Vec<u8> {
+    let spc = 4;
+    let mut img = vec![0u8; total];
+    let sectors = total / SECTOR - PART_LBA;
+    let root_sectors = ROOT_ENTRIES * 32 / SECTOR;
+    let estimate = (sectors - 1 - root_sectors) / spc;
+    let spf = ((estimate + 2) * 2).div_ceil(SECTOR);
+    let b = PART_LBA * SECTOR;
+    let boot = &mut img[b..b + SECTOR];
+    boot[..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    boot[3..11].copy_from_slice(b"MSWIN4.1");
+    boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    boot[13] = spc as u8;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 2;
+    boot[17..19].copy_from_slice(&(ROOT_ENTRIES as u16).to_le_bytes());
+    boot[19..21].copy_from_slice(&(sectors as u16).to_le_bytes());
+    boot[21] = 0xF8;
+    boot[22..24].copy_from_slice(&(spf as u16).to_le_bytes());
+    boot[28..32].copy_from_slice(&(PART_LBA as u32).to_le_bytes());
+    boot[38] = 0x29;
+    boot[54..62].copy_from_slice(b"FAT16   ");
+    boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+    for copy in 0..2 {
+        let f = b + (1 + copy * spf) * SECTOR;
+        img[f..f + 4].copy_from_slice(&[0xF8, 0xFF, 0xFF, 0xFF]);
+    }
+    img[446 + 4] = 0x04;
+    img[446 + 8..446 + 12].copy_from_slice(&(PART_LBA as u32).to_le_bytes());
+    img[446 + 12..446 + 16].copy_from_slice(&(sectors as u32).to_le_bytes());
+    img[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let mut vol = Volume::open(&mut img).expect("formatted");
+    for dir in [PRJ.to_owned(), wave_dir(PRJ), patch_dir(PRJ)] {
+        vol.create_dir(&dir).expect("mkdir");
+    }
+    img
+}
+
+/// A 9 MB disk with three preset links (1–3), one user WAV (225), and a settings file.
+fn stock_disk() -> Vec<u8> {
+    let mut img = blank_disk(9 << 20);
+    let mut vol = Volume::open(&mut img).expect("formatted");
+    for (n, name) in [(1, "DLP-Crenshaw"), (2, "DLP-Sheryl"), (3, "DLP-Flutterz")] {
+        vol.write(&format!("{PRJ}/WAVE/{n:03} {name}.w00"), &[n as u8; 36]).expect("link");
+    }
+    vol.write(&format!("{PRJ}/WAVE/225 Old Pad.wav"), &wav16(1, 44_100, &[1, 2, 3])).expect("wav");
+    vol.write(&format!("{PRJ}/V-Synth System.s00"), b"system").expect("s00");
+    img
+}
+
+fn file(name: &str, bytes: Vec<u8>) -> AudioFile {
+    AudioFile { name: name.to_owned(), bytes }
+}
+
+fn read(img: &mut [u8], path: &str) -> Vec<u8> {
+    Volume::open(img).expect("volume").read(path).expect("file")
+}
+
+fn names(img: &mut [u8], dir: &str) -> Vec<String> {
+    let mut n: Vec<String> = Volume::open(img).expect("volume").list(dir).expect("dir").into_iter().map(|e| e.name).collect();
+    n.sort();
+    n
+}
+
+#[test]
+fn wave_and_patch_names_follow_the_os_pattern() {
+    assert_eq!(parse_wave_name("001 DLP-Crenshaw.w00"), Some((1, "DLP-Crenshaw".into(), true)));
+    assert_eq!(parse_wave_name("228 LiveSaw.WAV"), Some((228, "LiveSaw".into(), false)));
+    assert_eq!(parse_wave_name("Kick.wav"), None);
+    assert_eq!(parse_wave_name("000 Zero.wav"), None);
+    assert_eq!(parse_wave_name("226 Pad.aif"), None);
+    assert_eq!(sample_name("226 Pad.wav"), "Pad");
+    assert_eq!(sample_name("My Very Long Kick Drum.aiff"), "My Very Long");
+    assert_eq!(sample_name("a/b:c?.wav"), "a_b_c_");
+    assert_eq!(sample_name("Ünïcode.wav"), "_n_code");
+    assert_eq!(sample_name(".wav"), "Sample");
+    assert_eq!(patch_file_name(511, " HipTronic 5"), "512  HipTronic 5.p00");
+    assert_eq!(patch_file_name(0, "Da 'V' Code"), "001 Da 'V' Code.p00");
+    assert_eq!(patch_file_name(4, "AC/DC"), "005 AC_DC.p00");
+}
+
+#[test]
+fn info_lists_user_waves_links_and_space() {
+    let mut img = stock_disk();
+    let vol = Volume::open(&mut img).expect("volume");
+    let info = disk_info(&vol, PRJ).expect("info");
+    assert_eq!(info.links, [1, 2, 3]);
+    assert_eq!(info.cluster_bytes, 2048);
+    assert_eq!(info.free_bytes, vol.free_bytes());
+    assert_eq!(info.user_waves.len(), 1);
+    assert_eq!((info.user_waves[0].number, info.user_waves[0].name.as_str()), (225, "Old Pad"));
+}
+
+#[test]
+fn next_free_numbers_skip_the_disk_and_sample_ram() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let wav = wav16(2, 48_000, &[5, -5, 6, -6]);
+    let aiff = aiff16(1, 44_100, &[7, 8, 9], None);
+    let files = [file("Kick.wav", wav.clone()), file("Snare.aif", aiff), file("227 Hat.wav", wav.clone())];
+    let staged = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::NextFree, &BTreeSet::from([226])).expect("staged");
+    let got: Vec<(u16, &str)> = staged.iter().map(|s| (s.number, s.file_name.as_str())).collect();
+    assert_eq!(got, [(227, "227 Kick.wav"), (228, "228 Snare.wav"), (229, "229 Hat.wav")]);
+    assert_eq!(read(&mut img, &format!("{PRJ}/WAVE/227 Kick.wav")), wav, "an OS-ready WAV is copied as it is");
+    let snare = read(&mut img, &format!("{PRJ}/WAVE/228 Snare.wav"));
+    assert_eq!(snare, wav16(1, 44_100, &[7, 8, 9]), "an AIFF becomes a plain WAV");
+}
+
+#[test]
+fn kept_numbers_replace_links_and_waves_of_the_same_number() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let files = [file("002 Song.wav", wav16(1, 44_100, &[1])), file("225 New Pad.wav", wav16(1, 44_100, &[2]))];
+    stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![2, 225]), &BTreeSet::new()).expect("staged");
+    assert_eq!(
+        names(&mut img, &wave_dir(PRJ)),
+        ["001 DLP-Crenshaw.w00", "002 Song.wav", "003 DLP-Flutterz.w00", "225 New Pad.wav"]
+    );
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let bad = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![1000, 5]), &BTreeSet::new());
+    assert!(matches!(bad, Err(DiskError::BadNumber(_))));
+    let bad = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![5, 5]), &BTreeSet::new());
+    assert!(matches!(bad, Err(DiskError::BadNumber(_))));
+    let bad = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::Keep(vec![5]), &BTreeSet::new());
+    assert!(matches!(bad, Err(DiskError::BadNumber(_))));
+}
+
+#[test]
+fn a_full_disk_refuses_the_whole_batch_and_changes_nothing() {
+    let mut img = stock_disk();
+    let before = img.clone();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let free = vol.free_bytes() as usize;
+    let small = file("Small.wav", wav16(1, 44_100, &[1; 100]));
+    let big = file("Big.wav", wav16(1, 44_100, &vec![3; free / 2]));
+    let err = stage_waves(&mut vol, PRJ, &[small, big], &WaveNumbers::NextFree, &BTreeSet::new()).unwrap_err();
+    let DiskError::NoSpace { needed, free: reported } = err else { panic!("expected NoSpace, got {err:?}") };
+    assert!(needed > reported && reported == free as u64);
+    assert!(err.to_string().contains("not enough space"), "{err}");
+    assert_unchanged(&img, &before);
+}
+
+#[test]
+fn an_unreadable_file_refuses_the_whole_batch_and_changes_nothing() {
+    let mut img = stock_disk();
+    let before = img.clone();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let good = file("Good.wav", wav16(1, 44_100, &[1, 2]));
+    let cases = [
+        file("Notes.txt", b"hello".to_vec()),
+        file("Surround.wav", crate::wavefile::tests::wav_with(&crate::wavefile::tests::fmt(1, 6, 44_100, 16), &[], &[0; 24])),
+        file("Empty.wav", wav16(1, 44_100, &[])),
+        file("Mp3.wav", crate::wavefile::tests::wav_with(&crate::wavefile::tests::fmt(0x55, 2, 44_100, 16), &[], &[0; 8])),
+    ];
+    for bad in cases {
+        let name = bad.name.clone();
+        let err = stage_waves(&mut vol, PRJ, &[good.clone(), bad], &WaveNumbers::NextFree, &BTreeSet::new()).unwrap_err();
+        assert!(matches!(&err, DiskError::Audio { file, .. } if *file == name), "{err:?}");
+        assert!(err.to_string().starts_with(&name), "{err}");
+    }
+    assert_unchanged(&img, &before);
+}
+
+#[test]
+fn no_free_number_is_an_error() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let in_ram: BTreeSet<u16> = (FIRST_USER_WAVE..LAST_WAVE).collect();
+    let files = [file("A.wav", wav16(1, 44_100, &[1])), file("B.wav", wav16(1, 44_100, &[1]))];
+    let err = stage_waves(&mut vol, PRJ, &files, &WaveNumbers::NextFree, &in_ram).unwrap_err();
+    assert_eq!(err, DiskError::NoFreeNumber { files: 2 });
+}
+
+/// A `.p00` patch file for `slot` whose RAM body plays the given (type, wave) oscillators in zone 0.
+fn patch(slot: u16, name: &str, zone0: [(i32, u16); 2]) -> PatchFile {
+    let ram = body(&layout(), name, &[], &[zone0]);
+    PatchFile { slot, body: p00::ram_to_file(&ram).to_vec() }
+}
+
+#[test]
+fn staged_patches_replace_the_file_of_their_number() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    vol.write(&format!("{PRJ}/PATCH/017 Meteor.p00"), &[0; 10]).expect("old");
+    vol.write(&format!("{PRJ}/PATCH/018 Other.p00"), &[0; 10]).expect("old");
+    let written = stage_patches(&mut vol, PRJ, &layout(), &[patch(16, "New One", [(1, 225), (0, 1)])]).expect("staged");
+    assert_eq!(written, ["017 New One.p00"]);
+    assert_eq!(names(&mut img, &patch_dir(PRJ)), ["017 New One.p00", "018 Other.p00"]);
+    let bytes = read(&mut img, &format!("{PRJ}/PATCH/017 New One.p00"));
+    assert_eq!(p00::parse("017 New One.p00", &bytes).expect("valid").body, patch(16, "New One", [(1, 225), (0, 1)]).body);
+}
+
+#[test]
+fn an_exported_patch_carries_its_user_waves_and_round_trips() {
+    let mut img = stock_disk();
+    let vol = Volume::open(&mut img).expect("volume");
+    let l = layout();
+    // Zone 0 plays user wave 225 and preset link 2.
+    let mut slot = body(&l, "Pad Thing", &[], &[[(1, 225), (1, 2)]]);
+    slot[0] = 0;
+    let export = export_patch(&vol, PRJ, &l, &slot, None, &SampleRam::default()).expect("export");
+    let paths: Vec<&str> = export.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["Patch/001 Pad Thing.p00", "Wave/225 Old Pad.wav"]);
+    assert!(export.missing_waves.is_empty());
+    let parsed = p00::parse("001 Pad Thing.p00", &export.files[0].bytes).expect("valid");
+    let back = parsed.ram_body().expect("whole");
+    assert_eq!(back[0], 1);
+    assert_eq!(back[1..], slot[1..], "file_to_ram of the export is the slot");
+    assert_eq!(export.files[1].bytes, vol.read(&format!("{PRJ}/WAVE/225 Old Pad.wav")).expect("wav"));
+
+    let renamed = export_patch(&vol, PRJ, &l, &slot, Some("Mine"), &SampleRam::default()).expect("export");
+    assert_eq!(renamed.files[0].path, "Patch/001 Mine.p00");
+}
+
+#[test]
+fn an_export_refuses_unsaved_waves_and_notes_missing_ones() {
+    let mut img = stock_disk();
+    let vol = Volume::open(&mut img).expect("volume");
+    let l = layout();
+    let slot = body(&l, "x", &[50], &[[(1, 230), (0, 1)], [(1, 240), (0, 1)]]);
+    let err = export_patch(&vol, PRJ, &l, &slot, None, &SampleRam { numbers: BTreeSet::from([230]), edited: BTreeSet::new() }).unwrap_err();
+    assert_eq!(err, DiskError::UnsavedWaves(vec![230]));
+    assert!(err.to_string().contains("Save Project"), "{err}");
+    let export = export_patch(&vol, PRJ, &l, &slot, None, &SampleRam::default()).expect("export");
+    assert_eq!(export.missing_waves, [230, 240]);
+    // A sample on the disk but edited since it was saved is unsaved too.
+    let on_disk = body(&l, "x", &[], &[[(1, 225), (0, 1)]]);
+    let edited = SampleRam { numbers: BTreeSet::from([225]), edited: BTreeSet::from([225]) };
+    assert_eq!(export_patch(&vol, PRJ, &l, &on_disk, None, &edited), Err(DiskError::UnsavedWaves(vec![225])));
+    assert_eq!(export.files.len(), 1);
+}
+
+#[test]
+fn a_project_export_has_every_patch_wave_and_settings_file() {
+    let mut img = stock_disk();
+    let vol = Volume::open(&mut img).expect("volume");
+    let l = layout();
+    let slots = [body(&l, "One", &[], &[[(1, 225), (0, 1)]]), body(&l, "Two", &[], &[]), body(&l, "", &[], &[])];
+    let export = export_project(&vol, PRJ, &l, &slots, &SampleRam::default()).expect("export");
+    let mut paths: Vec<&str> = export.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "Patch/001 One.p00",
+            "Patch/002 Two.p00",
+            "Patch/003.p00",
+            "V-Synth System.s00",
+            "Wave/001 DLP-Crenshaw.w00",
+            "Wave/002 DLP-Sheryl.w00",
+            "Wave/003 DLP-Flutterz.w00",
+            "Wave/225 Old Pad.wav",
+        ]
+    );
+    let first = p00::parse("001 One.p00", &export.files[0].bytes).expect("valid");
+    assert_eq!(first.ram_body().expect("whole"), slots[0], "saved as RAM holds it, byte 0 included");
+}
+
+/// The files of a preset folder: one patch playing `waves` in zone 0 (OSC1, OSC2) and a WAV for
+/// each of `wav_numbers`.
+fn preset(waves: [u16; 2], wav_numbers: &[u16]) -> Vec<ProjectFile> {
+    let mut files = vec![ProjectFile {
+        path: "Patch/001 Moved.p00".into(),
+        bytes: p00::slot_to_file(&body(&layout(), "Moved", &[], &[[(1, waves[0]), (1, waves[1])]])),
+    }];
+    for &n in wav_numbers {
+        files.push(ProjectFile { path: format!("Wave/{n:03} S{n}.wav"), bytes: wav16(1, 44_100, &[n as i16; 4]) });
+    }
+    files
+}
+
+#[test]
+fn a_loaded_preset_moves_its_waves_to_free_numbers_and_follows_them() {
+    let mut img = stock_disk();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let l = layout();
+    // The preset plays its own wave 17 and preset link 2; it also carries an unused wave 30.
+    let files = preset([17, 2], &[17, 30]);
+    let (ram, staged, remapped) = load_preset(&mut vol, PRJ, &l, &files, &BTreeSet::from([226])).expect("loaded");
+    assert_eq!(staged, [StagedWave { from: Some(17), number: 227, file_name: "227 S17.wav".into() }]);
+    assert_eq!(remapped, 1);
+    assert_eq!(l.used_waves(&ram), BTreeSet::from([2, 227]));
+    assert_eq!(l.name(&ram), "Moved");
+    assert_eq!(read(&mut img, &format!("{PRJ}/WAVE/227 S17.wav")), wav16(1, 44_100, &[17; 4]));
+}
+
+#[test]
+fn a_preset_missing_a_user_wave_is_refused() {
+    let mut img = stock_disk();
+    let before = img.clone();
+    let mut vol = Volume::open(&mut img).expect("volume");
+    let err = load_preset(&mut vol, PRJ, &layout(), &preset([300, 17], &[17]), &BTreeSet::new()).unwrap_err();
+    assert_eq!(err, DiskError::MissingWaves(vec![300]));
+    let err = load_preset(&mut vol, PRJ, &layout(), &preset([17, 2], &[])[1..], &BTreeSet::new()).unwrap_err();
+    assert!(matches!(err, DiskError::BadPreset(_)), "no patch file: {err:?}");
+    let mut broken = preset([17, 2], &[17]);
+    broken[1].bytes.truncate(10);
+    let err = load_preset(&mut vol, PRJ, &layout(), &broken, &BTreeSet::new()).unwrap_err();
+    assert!(matches!(err, DiskError::Audio { .. }), "{err:?}");
+    assert_unchanged(&img, &before);
+}
+
+#[test]
+fn an_export_writes_its_files_under_the_folder_and_refuses_escapes() {
+    let dir = std::env::temp_dir().join(format!("vxt-disk-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let export = Export {
+        files: vec![ProjectFile { path: "Patch/001 A.p00".into(), bytes: vec![1, 2] }, ProjectFile { path: "x.s00".into(), bytes: vec![3] }],
+        ..Export::default()
+    };
+    export.write_to(&dir).expect("written");
+    assert_eq!(std::fs::read(dir.join("Patch").join("001 A.p00")).expect("file"), [1, 2]);
+    let evil = Export { files: vec![ProjectFile { path: "../evil".into(), bytes: vec![] }], ..Export::default() };
+    assert!(evil.write_to(&dir).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fails naming the first changed byte, rather than printing two whole images.
+fn assert_unchanged(img: &[u8], before: &[u8]) {
+    let first = img.iter().zip(before).position(|(a, b)| a != b);
+    assert!(first.is_none() && img.len() == before.len(), "the image changed (first at byte {first:?})");
+}

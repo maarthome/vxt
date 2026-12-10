@@ -1,10 +1,12 @@
 //! State shared between the worker thread, the audio side and the handle.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Status;
 use crate::card_sysex::{CardImage, PatchNames};
+use crate::disk::DiskResult;
 use crate::p00::PatchLoadResult;
 use crate::state::{DeltaThreads, RestoreReport};
 use crate::synth_state::{SynthCatalog, SynthState};
@@ -112,6 +114,8 @@ pub(crate) struct Shared {
     pub file_queued: AtomicU64,
     /// Outcome of the last `LoadPatches` input, taken by the handle once it has been read.
     pub patch_load: Mutex<Option<PatchLoadResult>>,
+    /// Outcomes of finished `Disk` inputs, oldest first, taken by the handle.
+    pub disk_results: Mutex<VecDeque<DiskResult>>,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
 }
@@ -155,6 +159,7 @@ impl Shared {
             file_pending_in: AtomicU64::new(0),
             file_queued: AtomicU64::new(0),
             patch_load: Mutex::new(None),
+            disk_results: Mutex::new(VecDeque::new()),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             state_buffer: Mutex::new(None),

@@ -12,6 +12,7 @@ pub use machine::panel::Switch;
 
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
+use crate::disk::{DiskRequest, DiskResult, DiskTarget};
 use crate::p00::{PatchFile, PatchLoadResult};
 use crate::port::AudioPort;
 use crate::shared::Shared;
@@ -274,6 +275,9 @@ pub enum PanelInput {
     /// `.p00` patches to write into their user patch slots on the V-Synth, then select the lowest one
     /// so the OS loads it. The outcome is read back with [`EngineHandle::take_patch_load`].
     LoadPatches(Vec<PatchFile>),
+    /// A disk operation on a project folder (see [`crate::disk`]). It runs once the OS leaves the
+    /// disk alone, and its outcome is read back with [`EngineHandle::take_disk_result`].
+    Disk { target: DiskTarget, request: DiskRequest },
 }
 
 /// Entry point: `Engine::start(config)` returns a running engine.
@@ -492,6 +496,24 @@ impl EngineHandle {
     #[must_use]
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.shared.patch_load.lock().ok()?.take()
+    }
+
+    /// Queue a disk operation on the internal project (`INTERNAL.PRJ` on the internal disk). Each
+    /// request gives one result, in order, through [`EngineHandle::take_disk_result`]. Returns
+    /// `false` if the worker has stopped.
+    pub fn run_disk(&self, request: DiskRequest) -> bool {
+        self.run_disk_on(DiskTarget::internal(), request)
+    }
+
+    /// Queue a disk operation on the project folder at `target` (see [`EngineHandle::run_disk`]).
+    pub fn run_disk_on(&self, target: DiskTarget, request: DiskRequest) -> bool {
+        self.panel.send(PanelInput::Disk { target, request }).is_ok()
+    }
+
+    /// The outcome of the oldest finished disk operation, or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_disk_result(&self) -> Option<DiskResult> {
+        self.shared.disk_results.lock().ok()?.pop_front()
     }
 
     /// File messages not yet sent: those still in the channel from `send_sysex_file`, plus those waiting
