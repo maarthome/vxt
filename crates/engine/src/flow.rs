@@ -46,6 +46,9 @@ const BROWSER_MS: u64 = 15_000;
 /// takes longer.
 const IMPORT_MS: u64 = 120_000;
 const PROJECT_MS: u64 = 300_000;
+/// PATCH Write writes the patch into its slot and its `.P00` onto the disk before it shows PATCH
+/// PLAY again: about 1.3 s after Execute.
+const WRITE_MS: u64 = 15_000;
 
 /// The OS's device for a backing: which of its Disk screens' sources (`Int`, `Card`) holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,12 +125,17 @@ pub enum FlowRequest {
     /// in sample RAM that were never saved would be lost too: the flow refuses with
     /// [`DiskError::UnsavedWaves`] unless `discard_unsaved`.
     LoadProject { files: Vec<ProjectFile>, discard_unsaved: bool },
-    /// DISK → Save Project onto the project, overwriting it ([`FlowReply::Saved`]).
+    /// DISK → Save Project onto the project, overwriting it ([`FlowReply::Saved`]). The current
+    /// patch's unwritten edits are written into its slot first, as the OS's WRITE does (MENU →
+    /// PATCH Write → Execute), so the saved project keeps them.
     SaveProject,
     /// [`DiskRequest::ExportPatch`]; with `save_first`, a refusal for unsaved samples runs Save
     /// Project and exports again ([`FlowReply::Exported`]).
     ExportPatch { source: PatchSource, name: Option<String>, save_first: bool },
-    /// [`DiskRequest::ExportProject`], with `save_first` as for `ExportPatch`.
+    /// [`DiskRequest::ExportProject`], with `save_first` as for `ExportPatch`. The current patch's
+    /// unwritten edits are written into its slot first, as the OS's WRITE does (MENU → PATCH Write →
+    /// Execute): the project holds the stored slots, so the edits (and the samples only they play)
+    /// would otherwise be left out.
     ExportProject { save_first: bool },
 }
 
@@ -162,8 +170,10 @@ pub enum FlowReply {
     Imported(Vec<ImportedWave>),
     PresetLoaded { slot: u16, waves: Vec<ImportedWave>, remapped: usize },
     ProjectLoaded(ProjectLoad),
-    Saved,
-    Exported { export: Export, saved_first: bool },
+    /// `written`: the slot (0-based) the current patch's unwritten edits were written into first.
+    Saved { written: Option<u16> },
+    /// `written` as for `Saved`.
+    Exported { export: Export, saved_first: bool, written: Option<u16> },
 }
 
 pub type FlowResult = Result<FlowReply, DiskError>;
@@ -205,6 +215,8 @@ struct Ctx {
     reply: Option<FlowReply>,
     select: Option<u16>,
     saved_first: bool,
+    /// The slot (0-based) [`write_edits`] wrote the current patch's edits into.
+    written: Option<u16>,
     staged_project: Option<StagedProject>,
     /// How to undo the staged project while the OS has not been told to load it.
     unstage: Option<ProjectUndo>,
@@ -870,7 +882,14 @@ const SAVE_HEADER_BYTES: u64 = 512;
 /// "Disk Full !" after a failed save leaves its view of the disk out of step with the disk, so
 /// a later save can strand clusters (seen on the real OS), and the flow does not let it get there.
 fn save_project() -> Vec<Step> {
-    let mut steps = vec![
+    let mut steps = save_room();
+    steps.extend(save_screens());
+    steps
+}
+
+/// The check of [`save_project`] that the unsaved samples fit the disk.
+fn save_room() -> Vec<Step> {
+    vec![
         Step::Disk { request: DiskRequest::Info, keep_error: false },
         then(|ctx, m, _| {
             let Some(Ok(DiskReply::Info(info))) = ctx.disk.take() else { return Err(DiskError::Internal) };
@@ -885,8 +904,12 @@ fn save_project() -> Vec<Step> {
             }
             Ok(Vec::new())
         }),
-    ];
-    steps.extend(disk_screen((165, 80), "DISK Save Project"));
+    ]
+}
+
+/// DISK → Save Project onto the project, on the OS's screens.
+fn save_screens() -> Vec<Step> {
+    let mut steps = disk_screen((165, 80), "DISK Save Project");
     steps.extend([
         Step::SaveTarget,
         wait(Until::Drawn("SAVE PROJECT"), SCREEN_MS, "the SAVE PROJECT confirmation"),
@@ -909,6 +932,63 @@ fn save_project() -> Vec<Step> {
     ]);
     steps.extend(leave_disk());
     steps
+}
+
+/// Whether the temporary patch has edits not yet written into a slot: byte 0 of the edit buffer,
+/// which the OS sets on an edit and clears on PATCH Write.
+fn edits_unwritten(m: &Machine) -> bool {
+    synth_state::edit_buffer(&m.board.xt_ram).is_some_and(|body| body[0] != 0)
+}
+
+/// Whether the PATCH Write screen shows its Destination and Execute.
+fn patch_write_screen(screen: &ScreenText) -> bool {
+    screen.shows("Destination") && screen.shows("Execute")
+}
+
+/// The OS's own WRITE of the current patch's unwritten edits into its slot (every patch number is
+/// a user slot): from PATCH PLAY, MENU → PATCH Write → Execute onto the patch's own slot, which
+/// writes the slot and its `.P00` on the disk and shows no dialog. Records the slot in
+/// `ctx.written`. No steps when the patch has no unwritten edits.
+fn write_edits() -> Step {
+    then(|ctx, m, _| {
+        if !edits_unwritten(m) {
+            return Ok(Vec::new());
+        }
+        let slot = synth_state::SynthState::read_from_machine(m).ok_or(DiskError::NotVSynth)?.patch_num;
+        let destination = format!("{:03}:", slot + 1);
+        ctx.written = Some(slot);
+        Ok(vec![
+            // MODE → PLAY draws the PATCH PLAY screen, so its texts are known.
+            Step::ModeMenu(0),
+            Step::Touch(75, 50),
+            wait(Until::Title("PATCH PLAY"), SCREEN_MS, "the PATCH PLAY screen"),
+            // MENU, top right.
+            Step::Touch(300, 8),
+            wait(Until::Drawn("PATCH Write"), SCREEN_MS, "PATCH Write in the MENU"),
+            Step::TouchText("PATCH Write"),
+            wait(Until::Every(10, Box::new(|_, _, s| patch_write_screen(s))), SCREEN_MS, "the PATCH Write screen"),
+            // The destination is the patch's own slot (its row under Destination).
+            then(move |_, _, s| {
+                let own = s.items().iter().any(|t| (140..160).contains(&t.y) && t.text.trim_start().starts_with(&destination));
+                if own { Ok(Vec::new()) } else { Err(DiskError::Screen(format!("patch {destination} as the PATCH Write destination"))) }
+            }),
+            Step::TouchText("Execute"),
+            wait(
+                Until::Every(
+                    50,
+                    Box::new(move |_, m, s| {
+                        let xt = &m.board.xt_ram;
+                        s.title().is_some_and(|t| t.contains("PATCH PLAY"))
+                            && s.dialog_title().is_none()
+                            && !edits_unwritten(m)
+                            && synth_state::edit_buffer(xt).is_some_and(|e| synth_state::user_slot(xt, usize::from(slot)) == Some(e))
+                    }),
+                ),
+                WRITE_MS,
+                "the end of PATCH Write",
+            ),
+        ])
+    })
 }
 
 /// The steps of `request`.
@@ -1021,16 +1101,23 @@ fn steps(request: FlowRequest) -> Vec<Step> {
             steps
         }
         FlowRequest::SaveProject => {
+            // The room check comes before the write, so a save refused for room changes nothing.
             let mut steps = vec![then(|_, m, _| vsynth_running(m).map(|()| Vec::new()))];
-            steps.extend(save_project());
+            steps.extend(save_room());
+            steps.push(write_edits());
+            steps.extend(save_screens());
             steps.push(then(|ctx, _, _| {
-                ctx.reply = Some(FlowReply::Saved);
+                ctx.reply = Some(FlowReply::Saved { written: ctx.written });
                 Ok(Vec::new())
             }));
             steps
         }
         FlowRequest::ExportPatch { source, name, save_first } => export(DiskRequest::ExportPatch { source, name }, save_first),
-        FlowRequest::ExportProject { save_first } => export(DiskRequest::ExportProject, save_first),
+        FlowRequest::ExportProject { save_first } => {
+            let mut steps = vec![then(|_, m, _| vsynth_running(m).map(|()| Vec::new())), write_edits()];
+            steps.extend(export(DiskRequest::ExportProject, save_first));
+            steps
+        }
     }
 }
 
@@ -1040,7 +1127,7 @@ fn export(request: DiskRequest, save_first: bool) -> Vec<Step> {
         Step::Disk { request: request.clone(), keep_error: true },
         then(move |ctx, _, _| match ctx.disk.take() {
             Some(Ok(DiskReply::Exported(export))) => {
-                ctx.reply = Some(FlowReply::Exported { export, saved_first: ctx.saved_first });
+                ctx.reply = Some(FlowReply::Exported { export, saved_first: ctx.saved_first, written: ctx.written });
                 Ok(Vec::new())
             }
             Some(Err(DiskError::UnsavedWaves(_))) if save_first && !ctx.saved_first => {
@@ -1180,6 +1267,7 @@ impl FlowRunner {
                 reply: None,
                 select: None,
                 saved_first: false,
+                written: None,
                 staged_project: None,
                 unstage: None,
                 preset: None,

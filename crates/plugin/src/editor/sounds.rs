@@ -746,12 +746,14 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
             state.sounds.offer_save = !waves.is_empty();
             (imported_note(&waves, current.as_ref()), false)
         }
-        (Job::SaveToDisk, FlowReply::Saved) => (format!("Saved the samples on {}.", disk_name(current.as_ref())), false),
+        (Job::SaveToDisk, FlowReply::Saved { written }) => {
+            (format!("Saved the samples on {}.{}", disk_name(current.as_ref()), written_note(written)), false)
+        }
         (Job::LoadPreset, FlowReply::PresetLoaded { slot, waves, .. }) => {
             (preset_note(slot, &waves), false)
         }
-        (Job::SavePreset { dir } | Job::SaveProject { dir }, FlowReply::Exported { export, saved_first }) => {
-            let text = exported_note(&dir, &export, saved_first, current.as_ref());
+        (Job::SavePreset { dir } | Job::SaveProject { dir }, FlowReply::Exported { export, saved_first, written }) => {
+            let text = exported_note(&dir, &export, saved_first, current.as_ref()) + &written_note(written);
             let io = Io::Write { place, name: file_name(&dir), text };
             match start_io(state, io, move || IoDone::Written(write_export(&dir, &export))) {
                 Ok(()) => return,
@@ -804,6 +806,12 @@ fn exported_note(dir: &Path, export: &vxt_engine::disk::Export, saved_first: boo
         );
     }
     text
+}
+
+/// After a save that first wrote the current patch's edits into its slot (`written`, 0-based):
+/// the patch's number as the OS shows it; empty when nothing was written.
+fn written_note(written: Option<u16>) -> String {
+    written.map(|n| format!(" \u{b7} patch {:03}'s edits written", n + 1)).unwrap_or_default()
 }
 
 /// After LOAD PRESET… with samples.

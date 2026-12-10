@@ -381,8 +381,8 @@ fn info(rig: &mut Rig) -> vxt_engine::disk::DiskInfo {
 
 fn describe(result: &Result<FlowReply, DiskError>) -> String {
     match result {
-        Ok(FlowReply::Exported { export, saved_first }) => format!(
-            "Exported {{ files: {:?}, missing {:?}, saved_first: {saved_first} }}",
+        Ok(FlowReply::Exported { export, saved_first, written }) => format!(
+            "Exported {{ files: {:?}, missing {:?}, saved_first: {saved_first}, written: {written:?} }}",
             export.files.iter().map(|f| (&f.path, f.bytes.len())).take(8).collect::<Vec<_>>(),
             export.missing_waves
         ),
@@ -510,7 +510,7 @@ fn import_samples_and_save() {
     say!(rep, "ExportPatch without save_first: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
     let (done, secs, wall) = rig.flow(FlowRequest::ExportPatch { source: PatchSource::EditBuffer, name: Some("Rate48k".into()), save_first: true }, &mut rep);
     say!(rep, "ExportPatch with save_first: {} ({secs:.1} s emulated, {wall:.1} s wall)", describe(&done.result));
-    let Ok(FlowReply::Exported { export, saved_first: true }) = &done.result else { panic!("export with save") };
+    let Ok(FlowReply::Exported { export, saved_first: true, .. }) = &done.result else { panic!("export with save") };
     say!(rep, "sample RAM 225+ after save: {:?}", rig.ram_waves(225));
     let disk_saved = info(&mut rig);
     say!(rep, "disk after save: {:?}", disk_saved.user_waves.iter().map(|w| (&w.file_name, w.size)).collect::<Vec<_>>());
@@ -826,4 +826,165 @@ fn a_failed_load_project_puts_the_staged_files_back() {
         after == before
     );
     assert!(after == before, "the staged files were not put back: {:?}", after.iter().map(|(p, b)| (p.as_str(), b.len())).collect::<Vec<_>>());
+}
+
+/// What one stage of [`project_round_trip_keeps_the_edited_wave`] sees of the current patch.
+struct Stage {
+    /// The current patch (0-based; every patch number is a user slot).
+    patch: u16,
+    /// OSC 1 of zone 0 in the edit buffer and in the stored slot (0 when it plays no PCM wave).
+    edit_wave: u16,
+    slot_wave: u16,
+    /// Byte 0, the OS's "edited" flag, of the edit buffer and of the slot.
+    edit_flag: u8,
+    slot_flag: u8,
+}
+
+/// Records the current patch, OSC 1 of zone 0 in the edit buffer and in the stored user slot of
+/// that patch, and the samples in sample RAM.
+fn round_trip_stage(rig: &Rig, rep: &mut Report, stage: &str) -> Stage {
+    let os = synth_state::SynthState::read_from_machine(&rig.m).expect("the OS state");
+    let layout = PatchLayout::from_xt_ram(&rig.m.board.xt_ram).expect("layout");
+    let edit = synth_state::edit_buffer(&rig.m.board.xt_ram).expect("edit buffer");
+    let slot = synth_state::user_slot(&rig.m.board.xt_ram, usize::from(os.patch_num)).expect("slot");
+    let osc1 = |body: &[u8; vxt_engine::p00::BODY_LEN]| -> u16 {
+        layout.wave_refs(body).into_iter().find(|r| r.zone == 0 && r.osc == 1).map_or(0, |r| r.number)
+    };
+    let differ: Vec<usize> = edit.iter().zip(&slot).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+    let differ = if differ.len() <= 8 { format!("{} (at {differ:?})", differ.len()) } else { differ.len().to_string() };
+    let st = Stage { patch: os.patch_num, edit_wave: osc1(&edit), slot_wave: osc1(&slot), edit_flag: edit[0], slot_flag: slot[0] };
+    say!(
+        rep,
+        "[{stage}] current patch {:03} \"{}\"; OSC1 wave: edit buffer {}, stored slot {}; edit buffer vs slot: {differ} bytes differ \
+         (byte 0: edit buffer {}, slot {}); sample RAM 225+: {:?}",
+        st.patch + 1,
+        os.patch_name,
+        st.edit_wave,
+        st.slot_wave,
+        st.edit_flag,
+        st.slot_flag,
+        rig.ram_waves(225)
+    );
+    st
+}
+
+/// What an exported project holds for patch `patch` (0-based) and for wave `wave`: the OSC 1 wave
+/// of zone 0 in the patch's `.p00` (0 when it plays none) and whether `Wave/<wave> *.wav` is there.
+fn round_trip_export(rig: &Rig, rep: &mut Report, stage: &str, export: &vxt_engine::disk::Export, patch: u16, wave: u16) -> (u16, bool) {
+    let layout = PatchLayout::from_xt_ram(&rig.m.board.xt_ram).expect("layout");
+    let prefix = format!("Patch/{:03} ", patch + 1);
+    let mut osc1 = 0;
+    if let Some(f) = export.files.iter().find(|f| f.path.starts_with(&prefix)) {
+        let name = f.path.rsplit('/').next().unwrap_or_default();
+        let body = vxt_engine::p00::parse(name, &f.bytes).expect("p00").ram_body().expect("body");
+        osc1 = layout.wave_refs(&body).into_iter().find(|r| r.zone == 0 && r.osc == 1).map_or(0, |r| r.number);
+        say!(rep, "[{stage}] export: {} ({} B), zone 0 OSC1 wave {osc1}", f.path, f.bytes.len());
+    } else {
+        say!(rep, "[{stage}] export: no {prefix}*.p00");
+    }
+    let wave_prefix = format!("Wave/{wave:03} ");
+    let waves: Vec<&str> = export
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with(&wave_prefix) && f.path.to_ascii_lowercase().ends_with(".wav"))
+        .map(|f| f.path.as_str())
+        .collect();
+    say!(rep, "[{stage}] export: {} files; {wave_prefix}*.wav: {waves:?}; missing waves {:?}", export.files.len(), export.missing_waves);
+    (osc1, !waves.is_empty())
+}
+
+/// Import a 330 Hz saw (the OS gives it the next free number) and point OSC 1 of zone 0 of the
+/// current patch at it with the wave picker's DT1 (the edit buffer only; made PCM first if it is
+/// not, as the OSC page's type switch does). Returns the sample's number.
+fn import_and_pick(rig: &mut Rig, rep: &mut Report, phase: &str) -> u16 {
+    let files = vec![AudioFile { name: "RoundTrip.wav".into(), bytes: saw(330.0, 1.0, 44_100, 1, 16) }];
+    let (done, secs, wall) = rig.flow(FlowRequest::ImportSamples(files), rep);
+    say!(rep, "[{phase}] ImportSamples: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    let Ok(FlowReply::Imported(waves)) = &done.result else { panic!("import failed") };
+    let n = waves[0].number;
+    let os = synth_state::SynthState::read_from_machine(&rig.m).expect("state");
+    if os.zones[0].osc1.osc_type != 1 {
+        rig.midi(&synth_state::dt1_u7(synth_state::addr_zone(0, 0x12), 1), 100);
+    }
+    rig.midi(&synth_state::dt1_nib4_u16(synth_state::addr_zone(0, 0x28), n), 300);
+    n
+}
+
+/// The SOUNDS tab's round trip of a patch edit, as the user did it, through the product flows only:
+/// import a WAV, point OSC 1 of zone 0 of the current patch at it with the wave picker's DT1 (the
+/// edit buffer only), SAVE PROJECT… (export with `save_first`), Reset (a fresh boot), LOAD
+/// PROJECT… of the exported folder: the edit and its sample come back. The export first writes the
+/// edit into the patch's slot with the OS's PATCH Write; one with no edits writes nothing. Then
+/// SAVE TO DISK (Save Project) of a new edit: it is written into the slot first too.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn project_round_trip_keeps_the_edited_wave() {
+    let Some(env) = env("roundtrip") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+
+    // ---- SAVE PROJECT… (ExportProject) ----
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let st = round_trip_stage(&rig, &mut rep, "0 fresh boot");
+    let patch = st.patch;
+    assert_eq!(st.edit_flag, 0, "no edits after a boot");
+
+    // A save with no edits writes nothing.
+    let (done, secs, wall) = rig.flow(FlowRequest::ExportProject { save_first: true }, &mut rep);
+    say!(rep, "[0] ExportProject with no edits: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    let Ok(FlowReply::Exported { written, .. }) = &done.result else { panic!("export failed") };
+    assert_eq!(*written, None, "nothing to write");
+
+    let n = import_and_pick(&mut rig, &mut rep, "1");
+    let st = round_trip_stage(&rig, &mut rep, &format!("1 picked {n}"));
+    assert_eq!((st.patch, st.edit_wave, st.edit_flag), (patch, n, 1), "the picker's edit is in the edit buffer, marked edited");
+    assert_ne!(st.slot_wave, n, "the slot is not written yet");
+
+    let (done, secs, wall) = rig.flow(FlowRequest::ExportProject { save_first: true }, &mut rep);
+    say!(rep, "[2] ExportProject {{ save_first: true }}: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    let Ok(FlowReply::Exported { export, written, .. }) = &done.result else { panic!("export failed") };
+    assert_eq!(*written, Some(patch), "the export wrote the current patch's edits first");
+    let dir = env.out.join("export.prj");
+    let _ = std::fs::remove_dir_all(&dir);
+    export.write_to(&dir).unwrap();
+    let (file_wave, has_wave) = round_trip_export(&rig, &mut rep, "2", export, patch, n);
+    let st = round_trip_stage(&rig, &mut rep, "2 after export");
+    assert_eq!(file_wave, n, "the exported .p00 of patch {:03} plays {n}", patch + 1);
+    assert!(has_wave, "the export holds Wave/{n:03} *.wav");
+    assert_eq!((st.slot_wave, st.edit_flag, st.slot_flag), (n, 0, 0), "the slot plays {n} and the edit flag is clear");
+
+    // Reset: a fresh boot of the clean snapshot (the plugin starts a new engine from it).
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    round_trip_stage(&rig, &mut rep, "3 after reset");
+
+    // LOAD PROJECT… of the folder.
+    let files = read_prj(&dir, |_| false);
+    let (done, secs, wall) = rig.flow(FlowRequest::LoadProject { files, discard_unsaved: true }, &mut rep);
+    say!(rep, "[4] LoadProject: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    assert!(done.result.is_ok(), "load failed");
+    let st = round_trip_stage(&rig, &mut rep, "4 after load");
+    assert_eq!((st.patch, st.edit_wave, st.slot_wave), (patch, n, n), "after the load patch {:03} plays {n}", patch + 1);
+    assert!(rig.ram_waves(n).contains_key(&n), "sample RAM holds {n}");
+    rig.select(patch);
+    let st = round_trip_stage(&rig, &mut rep, "5 patch selected again");
+    assert_eq!(st.edit_wave, n, "a Program Change reads {n} back from the slot");
+
+    // ---- SAVE TO DISK (Save Project) ----
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let n = import_and_pick(&mut rig, &mut rep, "6");
+    let st = round_trip_stage(&rig, &mut rep, &format!("6 picked {n}"));
+    assert_eq!((st.patch, st.edit_wave, st.edit_flag), (patch, n, 1), "the picker's edit is in the edit buffer, marked edited");
+    let (done, secs, wall) = rig.flow(FlowRequest::SaveProject, &mut rep);
+    say!(rep, "[7] SaveProject: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    assert_eq!(done.result, Ok(FlowReply::Saved { written: Some(patch) }), "the save wrote the current patch's edits first");
+    let st = round_trip_stage(&rig, &mut rep, "7 after save");
+    assert_eq!((st.edit_wave, st.slot_wave, st.edit_flag, st.slot_flag), (n, n, 0, 0), "the slot plays {n} and the edit flag is clear");
+    let disk = info(&mut rig);
+    say!(rep, "[7] internal disk user waves: {:?}", disk.user_waves.iter().map(|w| &w.file_name).collect::<Vec<_>>());
+    assert!(disk.user_waves.iter().any(|w| w.number == n), "Save Project wrote {n}");
 }

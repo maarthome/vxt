@@ -240,11 +240,17 @@ fn a_project_load_and_an_export_write_run_off_the_ui_thread() {
     // An export's reply is written by a helper thread, then noted.
     let export = Export { files: vec![ProjectFile { path: "Patch/001 A.p00".into(), bytes: vec![7] }], ..Export::default() };
     let job = Job::SaveProject { dir: dir.join("Out.prj") };
-    flow_result(&mut s, job, Ok(FlowReply::Exported { export, saved_first: false }));
+    flow_result(&mut s, job, Ok(FlowReply::Exported { export, saved_first: false, written: None }));
     assert_eq!(s.sounds.running.as_ref().map(|r| r.job.progress()), Some("Writing Out.prj\u{2026}".to_owned()));
     let note = finish(&mut s, &ctx, Duration::from_secs(10));
     assert_eq!(note, Note { place: Place::Project, text: "Saved Out.prj (1 patch and no samples).".into(), error: false });
     assert_eq!(std::fs::read(dir.join("Out.prj/Patch/001 A.p00")).expect("written"), [7]);
+    // A save that first wrote the current patch's edits says which patch.
+    let export = Export { files: vec![ProjectFile { path: "Patch/001 A.p00".into(), bytes: vec![7] }], ..Export::default() };
+    let job = Job::SaveProject { dir: dir.join("Edited.prj") };
+    flow_result(&mut s, job, Ok(FlowReply::Exported { export, saved_first: false, written: Some(16) }));
+    let note = finish(&mut s, &ctx, Duration::from_secs(10));
+    assert_eq!(note.text, "Saved Edited.prj (1 patch and no samples). \u{b7} patch 017's edits written", "{note:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

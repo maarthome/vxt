@@ -256,7 +256,7 @@ fn the_card_and_the_reset_on_the_real_os() {
     let saved = a.flow(Some(target.clone()), FlowRequest::SaveProject);
     a.shot(&env.out.join("1-saved-to-card.png"));
     r.line(format!("save project to card: {saved:?} in {:.1} s", t.elapsed().as_secs_f64()));
-    assert_eq!(saved, Ok(FlowReply::Saved));
+    assert_eq!(saved, Ok(FlowReply::Saved { written: None }));
     let info = a.info(target.clone());
     r.line(format!("card project: current {:?}, {} free", info.current, info.free_bytes));
     assert_eq!(info.current, Some(target.clone()));
@@ -281,7 +281,7 @@ fn the_card_and_the_reset_on_the_real_os() {
     let t = Instant::now();
     let saved = a.flow(None, FlowRequest::SaveProject);
     r.line(format!("save the current project: {saved:?} in {:.1} s", t.elapsed().as_secs_f64()));
-    assert_eq!(saved, Ok(FlowReply::Saved));
+    assert_eq!(saved, Ok(FlowReply::Saved { written: None }));
     // Written back within the write-back period.
     std::thread::sleep(Duration::from_millis(600));
     let on_card = card_names(&card, &format!("{project_dir}/WAVE"));
@@ -395,7 +395,7 @@ fn the_card_and_the_reset_on_the_real_os() {
     assert!(e.card_result().is_ok());
     let full = DiskTarget::card("Full Card");
     let saved = e.flow(Some(full.clone()), FlowRequest::SaveProject);
-    assert_eq!(saved, Ok(FlowReply::Saved), "{saved:?}");
+    assert_eq!(saved, Ok(FlowReply::Saved { written: None }), "{saved:?}");
     let free = e.info(full.clone()).free_bytes;
     // Flushed by the state save: the file as the card is now.
     let _ = e.e().request_state(Duration::from_secs(30)).expect("state");
