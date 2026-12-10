@@ -392,6 +392,80 @@ fn wait_ready(s: &State, after_generation: u64) {
     std::thread::sleep(Duration::from_secs(8));
 }
 
+/// A preset folder `root/name` as SAVE PRESET… writes it, with the folder names spelled `patch` and
+/// `wave`; fake bytes. Returns the folder.
+fn preset_folder(root: &Path, name: &str, patch: &str, wave: &str) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join(patch)).expect("patch dir");
+    std::fs::create_dir_all(dir.join(wave)).expect("wave dir");
+    std::fs::write(dir.join(patch).join("001 Pad.p00"), b"p00").expect("p00");
+    std::fs::write(dir.join(wave).join("225 Tone.wav"), b"wav").expect("wav");
+    dir
+}
+
+#[test]
+fn a_preset_folder_resolves_to_its_one_patch_and_its_samples() {
+    let root = temp("preset-folder");
+    let dir = preset_folder(&root, "Pad.prj", "Patch", "Wave");
+    let p00 = preset_folder_patch(&dir).expect("one patch");
+    assert_eq!(p00, dir.join("Patch/001 Pad.p00"));
+    let files = preset_files(&p00).expect("read").expect("the samples come with it");
+    let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["Patch/001 Pad.p00", "Wave/225 Tone.wav"]);
+
+    // The Patch folder picked directly: the same patch, with its project's samples.
+    assert_eq!(preset_folder_patch(&dir.join("Patch")), Ok(p00.clone()));
+
+    // Folder names in any letter case, as `sub_dir` matches them.
+    let mixed = preset_folder(&root, "Mixed.prj", "PATCH", "wave");
+    let p00 = preset_folder_patch(&mixed).expect("one patch");
+    assert_eq!(p00, mixed.join("PATCH/001 Pad.p00"));
+    let files = preset_files(&p00).expect("read").expect("samples");
+    assert_eq!(files.len(), 2, "the `wave` folder is found");
+
+    // No samples: the patch alone.
+    std::fs::remove_dir_all(dir.join("Wave")).expect("remove");
+    assert_eq!(preset_files(&dir.join("Patch/001 Pad.p00")).expect("read"), None);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_preset_folder_without_one_patch_says_so() {
+    let root = temp("preset-folder-errors");
+    let empty = preset_folder(&root, "Empty.prj", "Patch", "Wave");
+    std::fs::remove_file(empty.join("Patch/001 Pad.p00")).expect("remove");
+    assert_eq!(preset_folder_patch(&empty), Err("Empty.prj has no .p00 patch. Nothing was loaded.".to_owned()));
+    let bare = root.join("Bare");
+    std::fs::create_dir_all(&bare).expect("dir");
+    std::fs::write(bare.join("notes.txt"), b"x").expect("file");
+    assert_eq!(preset_folder_patch(&bare), Err("Bare has no .p00 patch. Nothing was loaded.".to_owned()));
+
+    let many = preset_folder(&root, "Many.prj", "Patch", "Wave");
+    for n in ["002 Two.p00", "003 Three.P00"] {
+        std::fs::write(many.join("Patch").join(n), b"p00").expect("p00");
+    }
+    std::fs::write(many.join("Patch/.hidden.p00"), b"p00").expect("hidden");
+    let text = "Many.prj holds 3 patches; use LOAD PROJECT\u{2026} for a whole project, or LOAD PRESET\u{2026} \u{2192} .p00 file\u{2026} \
+                for one of them. Nothing was loaded.";
+    assert_eq!(preset_folder_patch(&many), Err(text.to_owned()));
+    assert_eq!(preset_folder_patch(&many.join("Patch")), Err(text.replace("Many.prj", "Patch")), "the Patch folder itself");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn picking_a_preset_folder_notes_the_error_on_the_preset_row() {
+    let root = temp("preset-folder-note");
+    let mut s = state();
+    let empty = root.join("Empty.prj");
+    std::fs::create_dir_all(empty.join("Patch")).expect("dir");
+    picked_files(&mut s, &Dialog::LoadPresetFolder { slot: 3 }, &[empty]);
+    let note = s.sounds.note.clone().expect("note");
+    assert_eq!((note.place, note.error), (Place::Preset, true));
+    assert_eq!(note.text, "Empty.prj has no .p00 patch. Nothing was loaded.");
+    assert!(s.sounds.running.is_none());
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// The file names in `dir`, sorted.
 fn listing(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> =
@@ -503,6 +577,48 @@ fn sounds_against_the_os() {
     eprintln!("load preset: {note:?}");
     assert!(!note.error, "{note:?}");
 
+    // The edit buffer plays the sample (PCM, then the wave picker's DT1), SAVE PRESET… writes its
+    // folder with the sample in it, and LOAD PRESET… → Preset folder… loads that folder into 007.
+    let (pcm, pick) = (
+        vxt_engine::synth_state::dt1_u7(vxt_engine::synth_state::addr_zone(0, 0x12), 1),
+        vxt_engine::synth_state::dt1_nib4_u16(vxt_engine::synth_state::addr_zone(0, 0x28), 225),
+    );
+    assert!(s.hub.send_midi_raw(pcm) && s.hub.send_midi_raw(pick));
+    std::thread::sleep(Duration::from_secs(2));
+    picked_files(&mut s, &Dialog::SavePreset, &[dir.join("Tone Pad")]);
+    let note = finish(&mut s, &ctx, Duration::from_mins(3));
+    eprintln!("save preset with a sample: {note:?}");
+    assert!(!note.error && note.text.starts_with("Saved Tone Pad.prj (1 patch and 1 sample"), "{note:?}");
+    let folder = dir.join("Tone Pad.prj");
+    let waves = listing(&folder.join("Wave"));
+    assert_eq!(waves.len(), 1, "{waves:?}");
+    assert!(waves[0].starts_with("225 "), "{waves:?}");
+    picked_files(&mut s, &Dialog::LoadPresetFolder { slot: 7 }, std::slice::from_ref(&folder));
+    let note = finish(&mut s, &ctx, Duration::from_mins(3));
+    eprintln!("load preset folder: {note:?}");
+    assert!(!note.error && note.text.contains("007"), "{note:?}");
+    assert!(s.hub.run_flow(FlowRequest::ExportPatch { source: PatchSource::Slot(6), name: None, save_first: true }));
+    let exported = hub_flow(&s, Duration::from_mins(3));
+    let Ok(vxt_engine::flow::FlowReply::Exported { export, .. }) = exported else { panic!("could not export slot 007: {exported:?}") };
+    let played: Vec<u16> = export
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("Wave/"))
+        .filter_map(|f| f.path["Wave/".len()..].split(' ').next()?.parse().ok())
+        .collect();
+    assert_eq!(played.len(), 1, "slot 007 plays one sample: {played:?}");
+    // The sample is in the synth's RAM: the loaded preset's own copy, not the original 225.
+    let start = Instant::now();
+    let in_ram = loop {
+        let waves = s.hub.synth_catalog().map(|c| c.waves.iter().map(|w| w.index).collect::<Vec<_>>()).unwrap_or_default();
+        if waves.contains(&played[0]) || start.elapsed() > Duration::from_secs(30) {
+            break waves;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    eprintln!("slot 007 plays {played:?}; waves in RAM: {:?}", in_ram.iter().filter(|n| **n >= 225).collect::<Vec<_>>());
+    assert!(in_ram.contains(&played[0]), "the sample it plays is in RAM");
+
     // SAVE PROJECT…: the 512 patches (005 is the preset now) and the sample.
     let project = save_project(&mut s, &ctx, &dir, "Song");
     let patches = listing(&project.join("Patch"));
@@ -543,7 +659,7 @@ fn sounds_against_the_os() {
     confirmed_load_project(&mut s, &project);
     let note = finish(&mut s, &ctx, Duration::from_mins(5));
     eprintln!("load project: {note:?}");
-    assert_eq!(note.text, "Loaded Song.prj (512 patches and 1 sample).", "{note:?}");
+    assert_eq!(note.text, "Loaded Song.prj (512 patches and 2 samples).", "{note:?}");
     let reloaded = save_project(&mut s, &ctx, &dir, "Reloaded");
     assert_eq!(listing(&reloaded.join("Patch")), patches, "the project's patches are back");
     assert_eq!(listing(&reloaded.join("Wave")), listing(&project.join("Wave")), "and its samples");

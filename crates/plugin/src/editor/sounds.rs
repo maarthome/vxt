@@ -22,8 +22,8 @@ use vxt_engine::pc_card::{DEFAULT_CARD_BYTES, MAX_CARD_BYTES, MIN_CARD_BYTES};
 use vxt_engine::{CardFileReply, CardFileResult, CardMode, CardStatus, Status};
 
 use super::{
-    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, read_p00, readout, row, rule,
-    segment_row,
+    CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, outline_width, read_p00, readout, row,
+    rule, segment_row,
 };
 use crate::hub::Snapshot;
 use crate::native_ui::{kit, theme};
@@ -63,6 +63,8 @@ enum Dialog {
     LoadSamples,
     SavePreset,
     LoadPreset { slot: u16 },
+    /// A preset folder (`.prj`, or its `Patch` folder) for LOAD PRESET… to load into `slot`.
+    LoadPresetFolder { slot: u16 },
     SaveProject,
     LoadProject,
     NewCard { size_bytes: u64 },
@@ -73,7 +75,7 @@ impl Dialog {
     const fn place(&self) -> Place {
         match self {
             Self::LoadSamples => Place::Samples,
-            Self::SavePreset | Self::LoadPreset { .. } => Place::Preset,
+            Self::SavePreset | Self::LoadPreset { .. } | Self::LoadPresetFolder { .. } => Place::Preset,
             Self::SaveProject | Self::LoadProject => Place::Project,
             Self::NewCard { .. } | Self::ChooseCard => Place::Card,
         }
@@ -206,6 +208,8 @@ pub(super) struct Sounds {
     new_card: Option<usize>,
     /// The PRESET slot field (1-based), once the user has set it.
     slot: Option<u16>,
+    /// The menu LOAD PRESET… opens, with the button's rectangle while it is open.
+    load_menu: Option<egui::Rect>,
     /// The last disk info, when it came, the engine it came from, and a request in flight.
     info: Option<DiskInfo>,
     info_at: Option<Instant>,
@@ -223,6 +227,7 @@ impl Default for Sounds {
             confirm: None,
             new_card: None,
             slot: None,
+            load_menu: None,
             info: None,
             info_at: None,
             info_generation: 0,
@@ -412,6 +417,7 @@ fn picked_files(state: &mut State, dialog: &Dialog, paths: &[PathBuf]) {
             start_flow(state, Job::SavePreset { dir }, request);
         }),
         Dialog::LoadPreset { slot } => load_preset(state, &paths[0], slot),
+        Dialog::LoadPresetFolder { slot } => preset_folder_patch(&paths[0]).and_then(|p00| load_preset(state, &p00, slot)),
         Dialog::SaveProject => save_folder(&paths[0]).map(|(dir, _)| {
             start_flow(state, Job::SaveProject { dir }, FlowRequest::ExportProject { save_first: true });
         }),
@@ -514,6 +520,31 @@ fn load_preset(state: &mut State, path: &Path, slot: u16) -> Result<(), String> 
     start_io(state, Io::ReadPreset { slot, body: parsed.body }, move || {
         IoDone::Preset(preset_files(&path).map_err(|e| format!("{}: {e}", file_name(&path))))
     })
+}
+
+/// The `.p00` LOAD PRESET… loads from the folder `dir`: the only one in its `Patch` folder, or in
+/// `dir` itself when that is the `Patch` folder (it has no `Patch` folder of its own).
+fn preset_folder_patch(dir: &Path) -> Result<PathBuf, String> {
+    let name = file_name(dir);
+    let patch_dir = sub_dir(dir, PATCH_DIR).unwrap_or_else(|| dir.to_path_buf());
+    let mut patches = std::fs::read_dir(&patch_dir)
+        .map_err(|e| format!("{name}: {e}"))?
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entry.file_type().is_ok_and(|t| t.is_file()) && has_extension(&name, &["p00"]) && !name.starts_with('.')
+        })
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    patches.sort();
+    match patches.len() {
+        0 => Err(format!("{name} has no .p00 patch. Nothing was loaded.")),
+        1 => Ok(patches.remove(0)),
+        n => Err(format!(
+            "{name} holds {n} patches; use LOAD PROJECT\u{2026} for a whole project, or LOAD PRESET\u{2026} \u{2192} .p00 file\u{2026} \
+             for one of them. Nothing was loaded."
+        )),
+    }
 }
 
 /// A `.p00` whose folder has no samples, through the `.p00` loader, into `slot` (1-based).
@@ -1078,6 +1109,49 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
     });
 }
 
+/// What the LOAD PRESET… menu gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadChoice {
+    Folder,
+    File,
+}
+
+/// The menu under LOAD PRESET… (`open` holds the button's rectangle while it shows). A click
+/// outside it closes it; the button itself toggles it.
+fn load_menu(ctx: &egui::Context, open: &mut Option<egui::Rect>) -> Option<LoadChoice> {
+    const ITEMS: [(&str, LoadChoice); 2] =
+        [("PRESET FOLDER (.PRJ)\u{2026}", LoadChoice::Folder), (".P00 FILE\u{2026}", LoadChoice::File)];
+    let button = (*open)?;
+    let mut chosen = None;
+    let area = egui::Area::new(egui::Id::new("sounds_load_menu"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(button.left_bottom() + Vec2::new(0.0, 3.0))
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(176.0, 52.0), Sense::hover());
+            ui.painter().rect_filled(rect, egui::CornerRadius::same(4), theme::CARD);
+            ui.painter().rect_stroke(rect, egui::CornerRadius::same(4), egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI), egui::StrokeKind::Inside);
+            let mut top = rect.min.y + 2.0;
+            for (i, (label, choice)) in ITEMS.into_iter().enumerate() {
+                let item = egui::Rect::from_min_size(egui::pos2(rect.min.x + 2.0, top), Vec2::new(rect.width() - 4.0, 24.0));
+                top += 24.0;
+                let response = ui.interact(item, ui.id().with(i), Sense::click());
+                if response.hovered() {
+                    ui.painter().rect_filled(item, egui::CornerRadius::same(3), theme::CARD_HEADER);
+                }
+                let colour = if response.hovered() { theme::INK } else { theme::INK_SEC };
+                let _ = kit::spaced_label(ui.painter(), item.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, 9.0, 1.0, colour);
+                if response.clicked() {
+                    chosen = Some(choice);
+                }
+            }
+        });
+    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !button.contains(p)));
+    if chosen.is_some() || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = None;
+    }
+    chosen
+}
+
 fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
     let current = state.native_ui.has_state.then_some(state.native_ui.local.patch_num);
     let patch_name = state.native_ui.has_state.then(|| state.native_ui.local.patch_name.clone());
@@ -1098,17 +1172,39 @@ fn preset_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool) {
             }
             ui.add_space(8.0);
             let slot = state.sounds.slot.unwrap_or_else(|| default_slot(current));
+            let at = ui.next_widget_position();
+            let button = egui::Rect::from_min_size(
+                egui::pos2(at.x, at.y - 10.0),
+                Vec2::new(outline_width(ui.painter(), "LOAD PRESET\u{2026}"), 20.0),
+            );
             if outline_button(ui, "LOAD PRESET\u{2026}", !busy && vsynth) {
-                state.sounds.open(Dialog::LoadPreset { slot }, || {
-                    Box::pin(async move {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Load a preset (.p00; the samples in its folder come with it)")
-                            .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
-                            .pick_file()
-                            .await
-                            .map(|h| vec![h])
-                    })
-                });
+                state.sounds.load_menu = if state.sounds.load_menu.is_some() { None } else { Some(button) };
+            }
+            if busy || !vsynth {
+                state.sounds.load_menu = None;
+            }
+            if let Some(choice) = load_menu(ui.ctx(), &mut state.sounds.load_menu) {
+                match choice {
+                    LoadChoice::Folder => state.sounds.open(Dialog::LoadPresetFolder { slot }, || {
+                        Box::pin(async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Load a preset folder (.prj)")
+                                .pick_folder()
+                                .await
+                                .map(|h| vec![h])
+                        })
+                    }),
+                    LoadChoice::File => state.sounds.open(Dialog::LoadPreset { slot }, || {
+                        Box::pin(async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Load a preset (.p00; the samples in its folder come with it)")
+                                .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
+                                .pick_file()
+                                .await
+                                .map(|h| vec![h])
+                        })
+                    }),
+                }
             }
             ui.add_space(8.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 20.0), Sense::hover());
