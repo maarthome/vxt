@@ -543,6 +543,9 @@ const fn decode_slow(raw: u16) -> Op {
     let lo8 = raw & 0xFF;
     match raw >> 12 {
         0x0 => match lo4 {
+            // The V-Synth XT OS executes this halfword as ordinary code and carries on; the real
+            // chip does not raise an illegal-instruction exception for it, so run it as a no-op.
+            0x0 if raw == 0 => Nop,
             0x2 => match (raw >> 4) & 0xF {
                 0x0 => StcSr,
                 0x1 => StcGbr,
@@ -858,6 +861,8 @@ mod tests {
     #[test]
     fn spot_checks() {
         assert_eq!(decode(0x0009), Op::Nop);
+        assert_eq!(decode(0x0000), Op::Nop);
+        assert_eq!(decode(0x0010), Op::Illegal);
         assert_eq!(decode(0x000B), Op::Rts);
         assert_eq!(decode(0x002B), Op::Rte);
         assert_eq!(decode(0x6123), Op::MovRR);

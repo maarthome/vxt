@@ -192,17 +192,45 @@ jobs:
     permissions:
       contents: write
     steps:
+      # For CHANGELOG.md and the script that reads it.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           pattern: VXT-Emulator-*
           merge-multiple: true
           path: dist
 
+      # The two standing lines, then the CHANGELOG.md section headed `## <version>`. A CHANGELOG.md
+      # without that section fails the release: rename `## Unreleased` to `## <version>` in the
+      # commit that bumps the version.
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          README_URL: ${{ github.server_url }}/${{ github.repository }}#readme
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "VXT Emulator runs your own V-Synth XT OS package (VSYNTHXTv202.zip) from Roland's support page. That package is not included here."
+            echo "Setup and details: $README_URL"
+          } > "$notes"
+          section=$(bash .github/scripts/changelog-section.sh "$VERSION" CHANGELOG.md)
+          if [ -n "$section" ]; then
+            printf '\n%s\n' "$section" >> "$notes"
+          elif [ -f CHANGELOG.md ]; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md has no '## $VERSION' section. Rename '## Unreleased' to '## $VERSION' in the commit that bumps the version."
+            exit 1
+          else
+            echo "No CHANGELOG.md: the notes are the standing lines only."
+          fi
+          cat "$notes"
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: VXT Emulator ${{ needs.version.outputs.version }}
           files: dist/*.zip
-          body: |
-            VXT Emulator runs your own V-Synth XT OS package (VSYNTHXTv202.zip) from Roland's support page. That package is not included here.
-            Setup and details: ${{ github.server_url }}/${{ github.repository }}#readme
+          body_path: ${{ runner.temp }}/release-notes.md

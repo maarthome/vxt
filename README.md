@@ -42,6 +42,18 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 
 ![The LCD skin](docs/media/lcd-panel.png)
 
+## Samples, presets and projects
+
+SETUP → SOUNDS loads your own samples, saves and loads presets and projects, and handles the PC card:
+
+- **LOAD SAMPLES…** imports WAV or AIFF files through the synth's own Disk screens, into the project it has open. They are saved with your DAW project; **SAVE TO DISK** also writes them to the synth's disk.
+- **SAVE PRESET…** writes the current patch and the samples it plays to a `Name.prj` folder. **LOAD PRESET…** loads one into the patch number next to the button, with its samples.
+- **SAVE PROJECT…** and **LOAD PROJECT…** do the same for all 512 patches and the samples. Loading a project replaces what the synth holds.
+- **NEW CARD…** makes a card image file (128 MB to 2 GB, 256 MB by default) that the synth sees in its PC card slot; **CHOOSE…** and **EJECT** swap it. The DAW project only remembers where that file is, so keep it with the project.
+- **RESET TO FACTORY…** puts the instance back to the package's own patches and disk. The card file stays as it is.
+
+The internal disk has 18.7 MB free on a fresh instance, the same figure the synth's Disk screen shows. Sample memory is 22.9 MB whatever the disk: 272.7 s of mono audio at 44.1 kHz, about half that in stereo. A load that doesn't fit stops with a message and changes nothing.
+
 ## Good to know
 
 - Latency is set under SETUP → BUFFER: about 93 ms on NORMAL, 46 ms on LOW and 23 ms on LOWEST, plus the resampler. The lower settings can drop out on a busy machine; after a dropout the plugin adds a little margin by itself.

@@ -318,8 +318,7 @@ fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, 
     let words = cv.fit(words, 14.0, 2.0, SOURCE_LABEL_W);
     cv.text(SOURCE_X, row.yc + 15.0, 14.0, 2.0, &words, if row.off { theme::INK_MUTED } else { theme::INK_SEC });
     if resp.clicked() {
-        state.picker_search.clear();
-        state.picker = Some(ActivePicker::MatrixSource { slot: row.slot as u8 });
+        state.open_picker(ActivePicker::MatrixSource { slot: row.slot as u8 });
     }
 }
 
@@ -365,8 +364,7 @@ fn dest_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, d:
     let words = cv.fit(words, 14.0, 2.0, DEST_LABEL_W);
     cv.text(x, row.yc + 15.0, 14.0, 2.0, &words, if off { theme::INK_MUTED } else { theme::INK_SEC });
     if resp.clicked() {
-        state.picker_search.clear();
-        state.picker = Some(ActivePicker::MatrixDest { slot: row.slot as u8, second: d == 1 });
+        state.open_picker(ActivePicker::MatrixDest { slot: row.slot as u8, second: d == 1 });
     }
 }
 

@@ -13,6 +13,7 @@ pub mod idle;
 mod lazy;
 pub mod nand;
 pub mod panel;
+pub mod pccard;
 pub mod sh7750;
 mod snapshot;
 pub mod uart16550;
@@ -20,6 +21,8 @@ pub mod delta;
 pub mod video;
 #[cfg(test)]
 mod lazy_tests;
+#[cfg(test)]
+mod pccard_tests;
 #[cfg(test)]
 mod xt_check;
 
@@ -343,7 +346,7 @@ impl Machine {
 
     /// An independent copy of this machine in the same state, without the JIT. The transient
     /// fields that the caller controls (stop point, idle settings, the timing mode a JIT enabled on
-    /// the copy will use, logging) are copied as well.
+    /// the copy will use, logging) are copied as well, and so is the card in the PC card slot.
     ///
     /// # Errors
     /// Fails if the state cannot be encoded or decoded.
@@ -366,6 +369,9 @@ impl Machine {
         m.board.dsp = self.board.dsp.duplicate()?;
         m.board.esp.log_enabled = self.board.esp.log_enabled;
         m.board.esp.log_limit = self.board.esp.log_limit;
+        m.board.card.clone_from(&self.board.card);
+        m.board.ptea = self.board.ptea;
+        m.board.soc.card_present = self.board.soc.card_present;
         Ok(m)
     }
 
@@ -423,6 +429,74 @@ impl Machine {
     pub fn set_knob(&mut self, knob: u8, value: u8) {
         let now = self.cycles;
         self.board.panel.set_knob(now, knob, value);
+    }
+
+    /// Insert a `CompactFlash` card holding `image` (a raw disk image, sector 0 first, as
+    /// `fat16::format` makes) into the PC card slot, between run calls. Card detect goes
+    /// low at once; the XT's OS looks at it at boot and when a DISK screen opens the card. Until
+    /// the first card goes in, card detect keeps the level builds without the slot had (low), so
+    /// boots and card-less states are theirs bit for bit (see [`sh7750::Sh7750::card_present`]).
+    ///
+    /// The card is not part of the machine state: snapshots, [`Machine::state_bytes`] and deltas
+    /// leave it out, and a restored machine has an empty slot. To keep a card across a restore,
+    /// insert its image into the restored machine.
+    ///
+    /// # Errors
+    /// If a card is already inserted, or the image is empty, not whole sectors or too large
+    /// ([`pccard::MAX_CARD_BYTES`]).
+    pub fn insert_card(&mut self, image: Vec<u8>) -> Result<(), pccard::CardError> {
+        if self.board.card.is_some() {
+            return Err(pccard::CardError::SlotOccupied);
+        }
+        let card = pccard::PcCard::new(image)?;
+        // The board follows PTEA from its writes; a machine restored since the last one starts
+        // from the CPU's register.
+        self.board.ptea = self.cpu.ccn.ptea;
+        self.board.card = Some(card);
+        self.board.card_lines();
+        self.board.soc.card_present = Some(true);
+        Ok(())
+    }
+
+    /// Take the card out of the slot, between run calls, and return its image with every write
+    /// the OS made. Card detect goes high (with no card in, nothing changes). Changed sectors not yet taken with
+    /// [`Machine::take_card_writes`] are in the image but no longer reported.
+    pub fn eject_card(&mut self) -> Option<Vec<u8>> {
+        if self.board.card.is_some() {
+            self.board.soc.card_present = Some(false);
+        }
+        self.board.card.take().map(pccard::PcCard::into_image)
+    }
+
+    /// The card in the slot.
+    #[must_use]
+    pub fn card(&self) -> Option<&pccard::PcCard> {
+        self.board.card.as_ref()
+    }
+
+    /// Whether the card is in the data phase of an ATA command (the OS is part-way through a
+    /// sector transfer). That phase is not in the machine state, so a snapshot or delta taken now
+    /// and restored with the card inserted again would find the transfer gone; take snapshots
+    /// while this is false (run on in small steps until it is: a phase lasts microseconds of
+    /// emulated time). False with no card.
+    #[must_use]
+    pub fn card_busy(&self) -> bool {
+        self.board.card.as_ref().is_some_and(pccard::PcCard::busy)
+    }
+
+    /// The sectors the OS wrote to the card since the last call, as contiguous runs with their
+    /// current contents, and forget them. Empty with no card.
+    pub fn take_card_writes(&mut self) -> Vec<pccard::CardWrite> {
+        self.board.card.as_mut().map(pccard::PcCard::take_writes).unwrap_or_default()
+    }
+
+    /// Write `data` into the card's image at byte `offset` from outside the OS (a file put on the
+    /// card between run calls), as if the OS had written those sectors: they are reported by
+    /// [`Machine::take_card_writes`] like the OS's own. Returns `false`, writing nothing, with no
+    /// card, while it is busy ([`Machine::card_busy`]), or when the range is not whole sectors
+    /// inside the image.
+    pub fn write_card(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.board.card.as_mut().is_some_and(|c| c.write_image(offset, data))
     }
 
     pub fn step(&mut self) {

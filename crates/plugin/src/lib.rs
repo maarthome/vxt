@@ -130,7 +130,8 @@ pub struct VxtEmulator {
     /// The largest block the host has sent to this instance (clamped to the current maximum block);
     /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
-    /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
+    /// Mutes the output with click-free ramps while the editor writes a random patch or anything
+    /// loads (see `mute` and `Hub::mute_wanted`).
     mute: OutputMute,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
     perf: Arc<perf::Perf>,
@@ -168,6 +169,9 @@ pub struct VxtParams {
     /// Visual skin: `hd` (default: the graphite face with the native editor) or `lcd` (the hardware-copy panel around the original 320×240 LCD).
     #[persist = "skin"]
     pub skin: Mutex<String>,
+    /// The SETUP page's selected tab: `general` (default, also when empty), `sounds`, `display` or `engine`.
+    #[persist = "setup-tab"]
+    pub setup_tab: Mutex<String>,
     /// Latency: `normal` (default), `low` or `lowest`. See `buffer`.
     #[persist = "buffer"]
     pub buffer: buffer::BufferField,
@@ -177,6 +181,9 @@ pub struct VxtParams {
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
+    /// The PC card image file in the card slot (empty for none). See [`state::PcCardField`].
+    #[persist = "card-file"]
+    pub pc_card: state::PcCardField,
     /// The editor's size. Saved under a new key: the old `editor-state` key holds sizes from earlier
     /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the persisted
     /// skin's size whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
@@ -214,9 +221,11 @@ impl Default for VxtEmulator {
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
+                setup_tab: Mutex::new(String::new()),
                 buffer: buffer::BufferField::new(Arc::clone(&hub)),
                 daw_sync: Mutex::new(String::new()),
                 card: state::CardField::new(Arc::clone(&hub)),
+                pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
                     let (width, height) = default_editor_size(SkinMode::Hd);
                     EguiState::from_size(width, height)
@@ -517,8 +526,9 @@ impl Plugin for VxtEmulator {
             }
             _ => self.scratch[..n].fill([0.0; 2]),
         }
-        // The mute ramps the output (never skipping the pop above, so the engine keeps draining).
-        // The editor waits for the acknowledgement before it rewrites the patch.
+        // The mute ramps the output (never skipping the pop above, so the engine keeps draining):
+        // while anything loads, and while the editor writes a random patch. The editor waits for the
+        // acknowledgement before it rewrites the patch. With neither, the gain is exactly one.
         let fully_muted = self.mute.apply(&mut self.scratch[..n], self.hub.mute_wanted());
         self.hub.set_mute_acknowledged(fully_muted);
         for frame in &mut self.scratch[..n] {

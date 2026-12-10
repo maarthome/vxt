@@ -657,6 +657,19 @@ mod tests {
     }
 
     #[test]
+    fn zero_halfword_is_a_nop_that_advances_pc_by_two() {
+        // The OS runs 0x0000 as code; trapping on it would halt the machine in its fatal loop.
+        let (mut cpu, mut bus) = setup(&[0x0000]);
+        let mut expected = cpu.clone();
+        run(&mut cpu, &mut bus, 1);
+        // Only PC and the step bookkeeping move; every architectural register is untouched.
+        expected.pc += 2;
+        expected.cur_pc = cpu.cur_pc;
+        expected.retired = cpu.retired;
+        assert_eq!(format!("{cpu:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
     fn mov_immediate_register_and_movt() {
         let (mut cpu, mut bus) = setup(&[0xE3FE, nm(0x6000, 4, 3) | 3, 0x0529]);
         cpu.set_t(true);

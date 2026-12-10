@@ -13,11 +13,15 @@ use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
+use crate::disk::DiskWorker;
+use crate::flow::FlowRunner;
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
+use crate::load_mute::{Load, LoadHold, LoadHolds};
 use crate::p00::{PatchFile, PatchLoadResult};
+use crate::pc_card::CardSlot;
 use crate::port::TimedMidi;
 use crate::setup;
 use crate::shared::Shared;
@@ -81,8 +85,17 @@ pub(crate) fn run(
     frames: &mut rtrb::Producer<[f32; 2]>,
     inputs: &mut Inputs<'_>,
     ring_capacity: usize,
+    boot: LoadHold,
 ) {
     let started = Instant::now();
+    // Dropped with everything else here when the worker ends, however it ends.
+    let mut holds = LoadHolds::starting(boot);
+    // The card's file is read on a helper thread while the machine is loaded.
+    let mut card_slot = CardSlot::new(config.pc_card.clone());
+    card_slot.publish(&shared.card_status, &shared.card_results);
+    if config.pc_card.is_some() {
+        shared.card_pending_in.fetch_sub(1, Ordering::AcqRel);
+    }
     let outcome = (|| -> Result<()> {
         let hash = cache::hash_file(&config.package)
             .with_context(|| format!("hashing {}", config.package.display()))?;
@@ -160,9 +173,13 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, learner);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner);
+        // The card's last changes reach its file, and the file is released, before the engine ends.
+        card_slot.shutdown(Some(&mut m));
         Ok(())
     })();
+    card_slot.shutdown(None);
+    card_slot.publish(&shared.card_status, &shared.card_results);
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
@@ -575,6 +592,8 @@ fn play(
     ring: Ring,
     synth_sync: &mut SynthSync,
     card: &mut CardSync,
+    card_slot: &mut CardSlot,
+    holds: &mut LoadHolds,
     mut learner: Option<Learner>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
@@ -600,6 +619,12 @@ fn play(
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
+    // Disk operations: started once the OS leaves the NAND alone, worked on by a helper thread.
+    let mut disk = DiskWorker::new();
+    // Flows through the OS's Disk screens: one at a time, never while a disk operation runs.
+    let mut flows = FlowRunner::new();
+    // `.p00` patches were written and their Program Change has not left the outbox yet.
+    let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
@@ -626,13 +651,42 @@ fn play(
         }
         feed_ext_audio(m, in_frames, ext_keep);
         take_midi(midi, &mut pending, origin, card, shared);
+        let mut card_commands = 0u64;
         while let Ok(input) = panel.try_recv() {
-            if let PanelInput::LoadPatches(patches) = input {
-                load_patches(m, card, shared, &patches);
-                continue;
-            }
+            let input = match input {
+                PanelInput::PcCard(command) => {
+                    holds.begin(Load::Card);
+                    card_slot.submit(command);
+                    card_commands += 1;
+                    continue;
+                }
+                PanelInput::LoadPatches(patches) => {
+                    holds.begin(Load::Patches);
+                    load_patches(m, card, shared, &patches);
+                    patches_pending = true;
+                    continue;
+                }
+                PanelInput::Disk { target, request } => {
+                    disk.submit(target, request);
+                    continue;
+                }
+                PanelInput::Flow { target, request } => {
+                    holds.begin(Load::Flow);
+                    match target {
+                        Some(target) => flows.submit(target, request),
+                        None => flows.submit_current(request),
+                    }
+                    continue;
+                }
+                // A running flow owns the panel: the user's touches, switches and dial wait out.
+                other if flows.intercept(&other) => continue,
+                other => other,
+            };
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
             let is_file = matches!(input, PanelInput::SysexFile(_) | PanelInput::CancelSysexFile);
+            if matches!(input, PanelInput::SysexFile(_)) {
+                holds.begin(Load::SysexFile);
+            }
             let file_count = match &input {
                 PanelInput::SysexFile(messages) => messages.len() as u64,
                 _ => 0,
@@ -647,12 +701,51 @@ fn play(
                 shared.file_pending_in.fetch_sub(file_count, Ordering::Release);
             }
         }
+        // A flow and a disk operation never overlap: each waits for the other to finish.
+        let flow_running = flows.is_running();
+        if !flow_running && let Some(done) = disk.poll(m) {
+            if let Some(slot) = done.select {
+                // Queued like any host message, so it goes out after SysEx already waiting.
+                card.midi_raw(m, synth_state::midi_select_patch(slot));
+            }
+            // Success or failure: a failed operation can leave samples in RAM.
+            SynthSync::refresh_catalog(m, shared);
+            if let Ok(mut results) = shared.disk_results.lock() {
+                results.push_back(done.result);
+            }
+        }
+        if (flow_running || !disk.is_busy())
+            && let Some(done) = flows.poll(m)
+        {
+            if let Some(slot) = done.select {
+                card.midi_raw(m, synth_state::midi_select_patch(slot));
+            }
+            // Success or failure: a failed flow can leave samples in RAM.
+            SynthSync::refresh_catalog(m, shared);
+            if let Ok(mut results) = shared.flow_results.lock() {
+                results.push_back(done.result);
+            }
+            shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
+        }
+        card_slot.poll(m);
+        card_slot.publish(&shared.card_status, &shared.card_results);
+        if card_commands > 0 {
+            shared.card_pending_in.fetch_sub(card_commands, Ordering::AcqRel);
+        }
         if card.catalog_at.is_some_and(|at| m.cycles >= at) {
             card.catalog_at = None;
             SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
-        state::serve(m, &state);
+        state::serve(m, &state, card_slot);
+        // The patches' Program Change has gone out once the outbox is empty.
+        patches_pending &= !card.outbox.is_empty();
+        note_loads(holds, m.cycles, shared, ring.capacity - frames.slots(), [
+            (Load::Flow, flows.is_busy()),
+            (Load::Patches, patches_pending),
+            (Load::SysexFile, card.file_loading || shared.file_pending_in.load(Ordering::Acquire) > 0),
+            (Load::Card, card_slot.is_busy() || shared.card_pending_in.load(Ordering::Acquire) > 0),
+        ]);
         fill.set_base(shared.fill_setting.load(Ordering::Relaxed));
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
         let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
@@ -667,9 +760,15 @@ fn play(
                 // buffers are not silence while the JIT is still compiling.
                 prerolled = true;
                 shared.ready.store(true, Ordering::Release);
+                // After `ready`: the audio side unmutes onto the OS's first audio, never onto silence.
+                holds.started();
             }
             let since = *full_since.get_or_insert_with(Instant::now);
-            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && card.wants_time(m.cycles) {
+            // A flow needs emulated time too: the OS draws and reads its disk only while it runs.
+            if prerolled
+                && since.elapsed() >= HOST_IDLE_AFTER
+                && (card.wants_time(m.cycles) || flows.is_busy() || card_slot.wants_time())
+            {
                 // The host has stopped pulling audio, so the ring stays full and no audio is
                 // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
                 // one chunk here instead of sleeping. Its audio is discarded, and the MIDI origin is
@@ -679,7 +778,9 @@ fn play(
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
                 let _ = m.board.dsp.take_capture();
                 origin += m.cycles - start;
-                state::serve(m, &state);
+                card_slot.poll(m);
+                card_slot.publish(&shared.card_status, &shared.card_results);
+                state::serve(m, &state, card_slot);
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
                 publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
@@ -707,7 +808,9 @@ fn play(
                 l.step(m);
             }
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
-            state::serve(m, &state);
+            card_slot.poll(m);
+            card_slot.publish(&shared.card_status, &shared.card_results);
+            state::serve(m, &state, card_slot);
             card.pump(m, shared);
             let mut produced = 0u64;
             for [l, r] in m.board.dsp.take_capture() {
@@ -776,9 +879,19 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::MidiRaw(bytes) => card.midi_raw(m, bytes),
         PanelInput::SysexFile(messages) => card.load_file(messages),
         PanelInput::CancelSysexFile => card.outbox.clear_file(),
-        // Handled by `load_patches` in the panel loop, before this is reached.
-        PanelInput::LoadPatches(_) => {}
+        // Handled in the panel loop, before this is reached.
+        PanelInput::LoadPatches(_) | PanelInput::Disk { .. } | PanelInput::Flow { .. } | PanelInput::PcCard(_) => {}
     }
+}
+
+/// Bring the load holds up to date at machine cycle `now` with whether each load is under way (see
+/// [`crate::load_mute`]), with `in_ring` frames still queued for the audio side.
+fn note_loads(holds: &mut LoadHolds, now: u64, shared: &Shared, in_ring: usize, loads: [(Load, bool); 4]) {
+    let queued = shared.produced_frames.load(Ordering::Relaxed);
+    for (load, busy) in loads {
+        holds.note(load, busy, now, queued);
+    }
+    holds.played(queued.saturating_sub(in_ring as u64));
 }
 
 /// Write `.p00` patches into their user patch slots, select the lowest so the OS loads it, and refresh
@@ -790,8 +903,9 @@ fn load_patches(m: &mut Machine, card: &mut CardSync, shared: &Shared, patches: 
     } else if let Some(lowest) = patches.iter().map(|p| p.slot).min() {
         let mut written = 0;
         for patch in patches {
-            written +=
-                usize::from(synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch.slot), &patch.body));
+            // The file's body layout is not the OS's: a slot written with it plays wrong.
+            let Some(ram_body) = patch.ram_body() else { continue };
+            written += usize::from(synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch.slot), &ram_body));
         }
         // Queued like any host message, so it goes out after SysEx already waiting.
         card.midi_raw(m, synth_state::midi_select_patch(lowest));

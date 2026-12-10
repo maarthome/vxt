@@ -22,10 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use vxt_engine::disk::{DiskRequest, DiskResult};
+use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
-    AudioPort, CardMode, Config, Engine, EngineHandle, Options, PanelInput, RestoreReport,
-    StateRequester, Stats, Status, SynthCatalog, SynthState,
+    AudioPort, CardFileResult, CardMode, CardStatus, Config, Engine, EngineHandle, LoadHold, LoadMute, Options,
+    PanelInput, RestoreReport, StateRequester, Stats, Status, SynthCatalog, SynthState,
 };
 
 use crate::config;
@@ -56,6 +58,33 @@ struct Slot {
     engine_card: CardMode,
     engine: Option<EngineHandle>,
     error: Option<String>,
+    /// The project's PC card image file: the card the next engine start inserts and the project
+    /// saves (see [`Hub::pc_card_path`]). Only an eject, or a card that went in, changes it; a card
+    /// that could not go in (its drive not mounted, its file held by another instance) stays the
+    /// project's card, so a save does not drop it.
+    pc_card: Option<PathBuf>,
+}
+
+impl Slot {
+    /// Bring `pc_card` up to date with the running engine's card slot (see [`wanted_pc_card`]).
+    fn note_pc_card(&mut self) -> Option<PathBuf> {
+        if let Some(engine) = &self.engine
+            && matches!(engine.status(), Status::Ready { .. })
+        {
+            self.pc_card = wanted_pc_card(self.pc_card.take(), &engine.card_status());
+        }
+        self.pc_card.clone()
+    }
+}
+
+/// The project's card after looking at the engine's slot: the card in the slot once no card
+/// operation is under way, and otherwise the card the project had. An empty slot does not clear
+/// it: only an eject does (see [`Hub::eject_pc_card`]).
+fn wanted_pc_card(wanted: Option<PathBuf>, status: &CardStatus) -> Option<PathBuf> {
+    match &status.path {
+        Some(path) if !status.busy => Some(path.clone()),
+        _ => wanted,
+    }
 }
 
 /// Ports moving between the lifecycle and the audio thread. See the module docs.
@@ -111,6 +140,11 @@ pub struct Hub {
     mute_begin_ns: AtomicU64,
     /// Set by the audio thread while the output is fully muted.
     mute_acknowledged: AtomicBool,
+    /// Held while anything loads: an engine start, a flow, a `.p00` or `.syx` load, a PC card
+    /// operation (see `vxt_engine::load_mute`). Every engine this hub starts shares it. Unlike the
+    /// random-patch mute it has no cap: it ends when the load ends, and every hold is dropped with
+    /// the engine or thread that keeps it.
+    load_mute: LoadMute,
     /// Every helper thread this instance starts (refresher, park, flush, perf log, engine stops),
     /// joined by [`Hub::stop`]. See `helpers`.
     pub(crate) helpers: Helpers,
@@ -145,6 +179,7 @@ impl Hub {
             mute_deadline_ns: AtomicU64::new(0),
             mute_begin_ns: AtomicU64::new(0),
             mute_acknowledged: AtomicBool::new(false),
+            load_mute: LoadMute::new(),
             helpers: Helpers::default(),
         }
     }
@@ -212,13 +247,18 @@ impl Hub {
         if self.saved.is_stopping() {
             return;
         }
+        // The output fades out before the old engine goes, and stays muted until the new engine's
+        // own start hold (taken in `Engine::start`) has taken over.
+        let _restart = self.hold_load_mute();
         self.unpark();
-        let old = {
+        let (old, pc_card) = {
             let mut slot = self.lock_slot();
             slot.package = Some(package.to_path_buf());
             slot.card = card;
             slot.error = None;
-            slot.engine.take()
+            // The new engine takes over the card; it waits for the old one to release the file.
+            let pc_card = slot.note_pc_card();
+            (slot.engine.take(), pc_card)
         };
         self.generation.fetch_add(1, Ordering::Relaxed);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
@@ -230,7 +270,7 @@ impl Hub {
 
         let pending = self.saved.take_pending();
         let restore = if discard_pending_restore { None } else { pending };
-        match Self::start(package, card, restore, self.fill_frames()) {
+        match Self::start(package, card, restore, self.fill_frames(), pc_card, self.load_mute.clone()) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -298,6 +338,7 @@ impl Hub {
                 return;
             }
             self.saved.keep_newest_for_restart();
+            slot.note_pc_card();
             slot.engine.take()
         };
         drop(engine);
@@ -314,11 +355,117 @@ impl Hub {
         self.parked.load(Ordering::Acquire)
     }
 
-    fn start(package: &Path, card: CardMode, restore: Option<Vec<u8>>, fill: usize) -> Result<EngineHandle, String> {
+    fn start(
+        package: &Path,
+        card: CardMode,
+        restore: Option<Vec<u8>>,
+        fill: usize,
+        pc_card: Option<PathBuf>,
+        load_mute: LoadMute,
+    ) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
         let options = Options { target_fill_frames: fill, ..Options::default() };
-        let config = Config { card, options, restore, ..Config::new(package, cache) };
+        let config = Config { card, options, restore, pc_card, load_mute, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
+    }
+
+    /// The PC card image file in the slot: the running engine's card, or while a card operation is
+    /// under way (or no engine runs) the file last asked for. Saved with the project.
+    #[must_use]
+    pub fn pc_card_path(&self) -> Option<PathBuf> {
+        self.lock_slot().note_pc_card()
+    }
+
+    /// The project's PC card file (or none), restored before its machine state. Recorded for the
+    /// next engine start; a running engine with another card swaps it now (the restore that
+    /// usually follows restarts the engine anyway, and the new engine reads the file again).
+    pub fn prefer_pc_card(&self, path: Option<PathBuf>) {
+        let mut slot = self.lock_slot();
+        let current = slot.note_pc_card();
+        slot.pc_card.clone_from(&path);
+        if current == path {
+            return;
+        }
+        if let Some(engine) = &slot.engine {
+            if current.is_some() {
+                engine.eject_card();
+            }
+            if let Some(path) = path {
+                engine.insert_card(path);
+            }
+        }
+    }
+
+    /// Format a new card image file of `size_bytes` at `path` and insert it (see
+    /// [`EngineHandle::create_card`]). It becomes the project's card once it is in. `false` with
+    /// no engine.
+    pub fn create_pc_card(&self, path: &Path, size_bytes: u64) -> bool {
+        let slot = self.lock_slot();
+        slot.engine.as_ref().is_some_and(|e| e.create_card(path, size_bytes))
+    }
+
+    /// Insert the card image file at `path` (see [`EngineHandle::insert_card`]). It becomes the
+    /// project's card once it is in; a file that cannot go in leaves the project's card as it
+    /// was. `false` with no engine.
+    pub fn insert_pc_card(&self, path: &Path) -> bool {
+        let slot = self.lock_slot();
+        slot.engine.as_ref().is_some_and(|e| e.insert_card(path))
+    }
+
+    /// Eject the card (see [`EngineHandle::eject_card`]): the project has no card from now on. With
+    /// no engine, the slot is just emptied. A card the engine keeps because its file could not be
+    /// written stays the project's card.
+    pub fn eject_pc_card(&self) -> bool {
+        let mut slot = self.lock_slot();
+        slot.pc_card = None;
+        slot.engine.as_ref().is_none_or(EngineHandle::eject_card)
+    }
+
+    /// Forget the project's card without touching the slot: for a card that could not go in (see
+    /// [`Hub::pc_card_missing`]).
+    pub fn forget_pc_card(&self) {
+        self.lock_slot().pc_card = None;
+    }
+
+    /// The project's card file when it is not in the slot: the engine is ready, no card operation
+    /// is under way, and the file could not be inserted (it is missing, or another instance holds
+    /// it). The SOUNDS tab shows it, and CHOOSE… or EJECT resolves it.
+    #[must_use]
+    pub fn pc_card_missing(&self) -> Option<PathBuf> {
+        let mut slot = self.lock_slot();
+        let wanted = slot.note_pc_card()?;
+        let engine = slot.engine.as_ref()?;
+        if !matches!(engine.status(), Status::Ready { .. }) {
+            return None;
+        }
+        let status = engine.card_status();
+        (!status.busy && status.path.is_none()).then_some(wanted)
+    }
+
+    /// The card slot as the engine shows it (empty with no engine).
+    #[must_use]
+    pub fn pc_card_status(&self) -> CardStatus {
+        self.lock_slot().engine.as_ref().map(EngineHandle::card_status).unwrap_or_default()
+    }
+
+    /// The outcome of the oldest finished card operation, if any.
+    #[must_use]
+    pub fn take_pc_card_result(&self) -> Option<CardFileResult> {
+        self.lock_slot().engine.as_ref()?.take_card_result()
+    }
+
+    /// Return the instance to the factory state: a new engine from the clean boot snapshot, with no
+    /// saved state (the internal disk as the package builds it, factory user patches). The card
+    /// stays in the slot; the new engine reads its file again. The state saved from now on is the
+    /// factory state until the machine changes. `false` with no package.
+    pub fn reset_to_factory(&self) -> bool {
+        let Some(package) = self.package() else { return false };
+        let card = self.card();
+        // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
+        self.saved.store(&[]);
+        self.saved.note_change();
+        self.set_package_and_card(&package, card, true);
+        true
     }
 
     /// Whether an engine handle is held (started or starting).
@@ -443,15 +590,27 @@ impl Hub {
         self.mute_deadline_ns.store(self.mute_ns(now), Ordering::Release);
     }
 
-    /// Whether the output should be muted now: a request is still within its hold.
+    /// Whether the output should be muted now: something loads, or a random-patch request is still
+    /// within its hold. Called by the audio thread: atomics and the clock only, no lock.
     #[must_use]
     pub fn mute_wanted(&self) -> bool {
-        self.mute_wanted_at(Instant::now())
+        self.load_mute.is_held() || self.mute_wanted_at(Instant::now())
     }
 
-    /// [`Hub::mute_wanted`] at the clock time `now`.
+    /// Whether the random-patch request is still within its hold at the clock time `now`.
     fn mute_wanted_at(&self, now: Instant) -> bool {
         self.mute_ns(now) < self.mute_deadline_ns.load(Ordering::Acquire)
+    }
+
+    /// Mute the output until the returned hold is dropped (see `load_mute`).
+    pub(crate) fn hold_load_mute(&self) -> LoadHold {
+        self.load_mute.hold()
+    }
+
+    /// Whether anything that loads holds the mute now.
+    #[must_use]
+    pub fn loading(&self) -> bool {
+        self.load_mute.is_held()
     }
 
     /// Set by the audio thread: `true` once the output is fully muted, `false` while it is not.
@@ -534,6 +693,48 @@ impl Hub {
     /// The outcome of the last [`Hub::load_patches`], once. `None` with no engine running or none waiting.
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.lock_slot().engine.as_ref()?.take_patch_load()
+    }
+
+    /// Run a flow through the OS's Disk screens on the project the OS has open (see
+    /// [`EngineHandle::run_flow`]). `false` with no engine running.
+    pub fn run_flow(&self, request: FlowRequest) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow(request))
+    }
+
+    /// Run a flow on the project folder at `target`, for tests that set up a card project the
+    /// way the OS's own Save Project does. `false` with no engine running.
+    #[cfg(test)]
+    pub fn run_flow_on(&self, target: vxt_engine::disk::DiskTarget, request: FlowRequest) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow_on(target, request))
+    }
+
+    /// Whether a flow is queued or running (false with no engine).
+    pub fn flow_busy(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(EngineHandle::flow_busy)
+    }
+
+    /// The outcome of the oldest finished flow, once. The machine changed, so the saved state is
+    /// refreshed once it settles.
+    pub fn take_flow_result(&self) -> Option<FlowResult> {
+        let result = self.lock_slot().engine.as_ref()?.take_flow_result();
+        if result.is_some() {
+            self.saved.note_input();
+        }
+        result
+    }
+
+    /// Ask for the internal disk's free space, the OS's open project and its free sample memory
+    /// ([`DiskRequest::Info`], read-only). The answer comes from [`Hub::take_disk_result`]. `false`
+    /// with no engine running.
+    pub fn request_disk_info(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::Info))
+    }
+
+    /// The outcome of the oldest finished disk request, once.
+    pub fn take_disk_result(&self) -> Option<DiskResult> {
+        self.lock_slot().engine.as_ref()?.take_disk_result()
     }
 
     /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.
@@ -699,6 +900,36 @@ pub(crate) mod tests {
         assert!(!hub.has_engine());
     }
 
+    /// A card that could not go in (its drive not mounted, its file held elsewhere) stays the
+    /// project's card, so the next host save keeps `card-file`; only a card that went in, or an
+    /// eject, changes it.
+    #[test]
+    fn a_card_that_did_not_go_in_stays_the_projects_card() {
+        let gone = Some(PathBuf::from("/Volumes/Gone/Song.img"));
+        let other = Some(PathBuf::from("/cards/Other.img"));
+        let empty = CardStatus::default();
+        assert_eq!(wanted_pc_card(gone.clone(), &empty), gone, "an empty slot does not clear it");
+        let busy = CardStatus { busy: true, ..CardStatus::default() };
+        assert_eq!(wanted_pc_card(gone.clone(), &busy), gone);
+        let inserted = CardStatus { path: other.clone(), size_bytes: 8 << 20, ..CardStatus::default() };
+        assert_eq!(wanted_pc_card(gone.clone(), &inserted), other, "a card in the slot is the project's");
+        assert_eq!(wanted_pc_card(None, &inserted), other, "a card the engine kept after a failed eject");
+        let ejecting = CardStatus { busy: true, ..inserted };
+        assert_eq!(wanted_pc_card(None, &ejecting), None, "an eject under way stands");
+
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        hub.prefer_pc_card(gone.clone());
+        let field = crate::state::PcCardField::new(Arc::clone(&hub));
+        let saved = || nih_plug::params::persist::PersistentField::map(&field, Clone::clone);
+        assert_eq!(saved(), "/Volumes/Gone/Song.img");
+        let _ = hub.insert_pc_card(Path::new("/cards/Other.img"));
+        assert_eq!(hub.pc_card_path(), gone, "a choice that has not gone in does not replace it");
+        hub.forget_pc_card();
+        assert_eq!(saved(), "");
+        hub.stop();
+    }
+
     /// The refresher sleeps between ticks; a stop wakes it and joins it.
     #[test]
     fn stop_joins_the_refresher_at_once() {
@@ -810,9 +1041,11 @@ pub(crate) mod tests {
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new(String::new()),
+            setup_tab: Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             daw_sync: Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(hub)),
+            pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
         }
@@ -1102,6 +1335,54 @@ pub(crate) mod tests {
         assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(101)));
         hub.extend_mute_at(t0 + Duration::from_millis(200), Duration::from_millis(500));
         assert!(hub.mute_wanted_at(t0 + Duration::from_millis(201)), "a later request starts a new mute");
+    }
+
+    /// A load mutes the output from its start to its end, with no cap; overlapping loads keep it
+    /// until the last one ends.
+    #[test]
+    fn a_load_holds_the_mute_until_it_ends() {
+        let hub = Hub::new();
+        assert!(!hub.mute_wanted(), "nothing loads, no random patch: no mute");
+        let first = hub.hold_load_mute();
+        assert!(hub.mute_wanted() && hub.loading());
+        let second = hub.hold_load_mute();
+        drop(first);
+        assert!(hub.mute_wanted(), "the second load still runs");
+        drop(second);
+        assert!(!hub.mute_wanted() && !hub.loading(), "both loads ended");
+    }
+
+    /// The random-patch mute and a load mute add up: either keeps the output muted, and releasing
+    /// one leaves the other.
+    #[test]
+    fn the_random_patch_mute_and_a_load_mute_combine() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.extend_mute_at(t0, Duration::from_mins(1));
+        let load = hub.hold_load_mute();
+        hub.release_mute();
+        assert!(hub.mute_wanted(), "the load keeps the output muted after the random patch is written");
+        hub.extend_mute(Duration::from_mins(1));
+        drop(load);
+        assert!(hub.mute_wanted(), "the random patch keeps it muted after the load");
+        hub.release_mute();
+        assert!(!hub.mute_wanted());
+        // The 30 s cap is the random patch's alone: a load lasts as long as it runs.
+        let load = hub.hold_load_mute();
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_mins(10)) && hub.mute_wanted());
+        drop(load);
+    }
+
+    /// An engine start holds the mute until the engine is ready; one that fails (here its package
+    /// is missing) lets it go when its worker ends, and so does a stop.
+    #[test]
+    fn a_failed_engine_start_does_not_keep_the_mute() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        wait_until("the failed start to release the mute", || !hub.mute_wanted());
+        hub.set_package(Path::new(MISSING));
+        hub.stop();
+        assert!(!hub.mute_wanted(), "a stopped hub holds no mute");
     }
 
     #[test]

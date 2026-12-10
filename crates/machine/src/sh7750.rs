@@ -65,6 +65,8 @@ const PDTRA: u32 = 0xFF80_0030;
 const PORTA_NAND_READY: u16 = 1 << 14;
 /// Port A bit 8 is the DSP ready input (high = ready); the firmware waits for it after DSP init.
 const PORTA_DSP_READY: u16 = 1 << 8;
+/// Port A bit 9: PC card detect, low while a card is in the slot.
+const PORTA_CARD_DETECT: u16 = 1 << 9;
 
 // Interrupt priority registers.
 const IPRA: u32 = 0xFFD0_0004;
@@ -173,6 +175,15 @@ pub struct Sh7750 {
     wdt_frac: u64,
     /// DMA controller (channels 0..=3). The board performs the copies, see [`Sh7750::dmac`].
     pub dmac: Dmac,
+    /// The PC card slot as card detect (port A bit 9) shows it: `Some(true)` while a card is in
+    /// (the pin reads low), `Some(false)` once one has been taken out (high). `None` until a card
+    /// has been inserted in this machine's life: the pin then keeps the level of `porta_inputs`
+    /// (low), the level every build before the card slot booted with, so a boot and every state
+    /// without a card stay bit-identical to theirs and their saved states restore on each other's
+    /// boot snapshots. Transient, like the card itself (see [`crate::Machine::insert_card`]); a
+    /// restored machine starts at `None`.
+    #[serde(skip)]
+    pub card_present: Option<bool>,
 }
 
 impl Default for Sh7750 {
@@ -226,6 +237,7 @@ impl Sh7750 {
             wdt_csr: 0,
             wdt_frac: 0,
             dmac: Dmac::default(),
+            card_present: None,
         }
     }
 
@@ -266,6 +278,11 @@ impl Sh7750 {
             inputs |= PORTA_NAND_READY;
         } else {
             inputs &= !PORTA_NAND_READY;
+        }
+        match self.card_present {
+            Some(true) => inputs &= !PORTA_CARD_DETECT,
+            Some(false) => inputs |= PORTA_CARD_DETECT,
+            None => {}
         }
         (latch & out) | (inputs & !out)
     }
@@ -871,9 +888,29 @@ mod tests {
     fn porta_defaults_all_inputs_nand_and_dsp_ready() {
         let mut s = Sh7750::new();
         assert_eq!(s.read(PCTRA, 4), 0);
+        // The level every build before the card slot had: card detect low.
         assert_eq!(s.read(PDTRA, 2), 0x4100);
         assert_eq!(s.read(PDTRA, 4), 0x4100);
         assert_eq!(s.read(PDTRA, 2) & (1 << 8), 1 << 8);
+    }
+
+    #[test]
+    fn porta_bit_nine_keeps_its_old_level_until_a_card_goes_in_then_follows_the_slot() {
+        let mut s = Sh7750::new();
+        // Never a card: bit 9 is an ordinary input, low as before.
+        assert_eq!(s.card_present, None);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9);
+        s.set_porta_input(9, false);
+        s.card_present = Some(true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        // The pin follows the slot, not porta_inputs.
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.card_present = Some(false);
+        s.set_porta_input(9, false);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9, "a card was taken out: empty slot reads high");
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! The output mute the editor raises while a random patch is written, with click-free ramps.
+//! The output mute raised while a random patch is written or anything loads (see `Hub::mute_wanted`),
+//! with click-free ramps.
 //!
 //! The gain moves linearly: 1 to 0 over 10 ms when the mute starts, 0 to 1 over 30 ms when it
 //! ends. The engine keeps running underneath, so its ring is still drained; only the level
@@ -134,6 +135,27 @@ mod tests {
         let mut frames = vec![[1.0_f32, 1.0]; 4];
         assert!(!mute.apply(&mut frames, false), "an unmuted block is not at zero");
         assert_eq!(frames, vec![[1.0, 1.0]; 4], "the gain stays at one while unmuted");
+    }
+
+    /// With no mute ever asked for, the output is bit for bit what came in: the gain is exactly one,
+    /// so every sample, sign of zero and subnormal included, is multiplied by one.
+    #[test]
+    fn with_no_mute_every_sample_passes_bit_identical() {
+        let mut mute = OutputMute::new(SR);
+        // A spread of bit patterns: every exponent, both signs, a few mantissas.
+        let samples: Vec<f32> = (0..4096_u32)
+            .map(|i| f32::from_bits((i.wrapping_mul(0x9E37_79B9) & !0x7F80_0000) | ((i % 255) << 23)))
+            .chain([0.0, -0.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, f32::from_bits(1), f32::MAX, f32::MIN, f32::INFINITY])
+            .collect();
+        let input: Vec<[f32; 2]> = samples.chunks(2).map(|c| [c[0], c.get(1).copied().unwrap_or(0.5)]).collect();
+        for block in [1, 64, 511] {
+            let mut frames = input.clone();
+            for chunk in frames.chunks_mut(block) {
+                assert!(!mute.apply(chunk, false));
+            }
+            let bits = |f: &[[f32; 2]]| f.iter().flat_map(|s| [s[0].to_bits(), s[1].to_bits()]).collect::<Vec<_>>();
+            assert_eq!(bits(&frames), bits(&input), "block {block}: the output changed with no mute");
+        }
     }
 
     #[test]

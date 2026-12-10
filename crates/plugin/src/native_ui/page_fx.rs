@@ -253,8 +253,7 @@ fn draw_column(ui: &mut egui::Ui, x: f32, w: f32, top: f32, fx: Fx, state: &mut 
         name_color,
     );
     if fx == Fx::Mfx && name_resp.clicked() {
-        state.picker_search.clear();
-        state.picker = Some(ActivePicker::MfxType);
+        state.open_picker(ActivePicker::MfxType);
     }
 
     // Level: big numeral, thin bar underneath

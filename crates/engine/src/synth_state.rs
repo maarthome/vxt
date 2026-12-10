@@ -449,16 +449,89 @@ fn last_nibble(xt_ram: &[u8], pid: usize) -> Option<usize> {
 
 /// The value as stored (unclamped, unbiased bits) for descriptor `d` in the block at `block_va`.
 fn stored_bits(xt_ram: &[u8], block_va: u32, d: &Desc) -> Option<u32> {
-    let aw = u32::from(d.width.unsigned_abs());
-    if aw == 0 || aw > 24 {
+    let base = block_va.checked_sub(XT_RAM_BASE)? as usize;
+    bits_in(xt_ram.get(base..)?, d.boff, u32::from(d.width.unsigned_abs()), d.bpos)
+}
+
+/// The `width` bits that start `bpos` bits into byte `boff` of `block`, most significant first, as
+/// the firmware packs its parameters. `None` for a width the table does not use or bits past the end.
+fn bits_in(block: &[u8], boff: usize, width: u32, bpos: u32) -> Option<u32> {
+    if width == 0 || width > 24 {
         return None;
     }
-    let nbytes = (d.bpos + aw).div_ceil(8) as usize;
-    let base = block_va.checked_sub(XT_RAM_BASE)? as usize + d.boff;
-    let bytes = xt_ram.get(base..base + nbytes)?;
+    let nbytes = (bpos + width).div_ceil(8) as usize;
+    let bytes = block.get(boff..boff + nbytes)?;
     let acc = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
-    let rshift = (nbytes as u32 * 8) - (d.bpos + aw);
-    Some((acc >> rshift) & ((1u32 << aw) - 1))
+    let rshift = (nbytes as u32 * 8) - (bpos + width);
+    Some((acc >> rshift) & ((1u32 << width) - 1))
+}
+
+/// Where one parameter sits in a patch block and how its bits map to a value, as the OS's descriptor
+/// table says. It reads and writes a copy of a patch body (a user slot, a `.p00` body converted to the
+/// RAM layout) the way [`read_param`] reads the live temporary patch, so the OS's own layout decides
+/// the offsets and nothing about them is hard-coded here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParamField {
+    boff: usize,
+    width: u32,
+    bpos: u32,
+    zoff: i32,
+    defv: i32,
+    mn: i32,
+    mx: i32,
+}
+
+impl ParamField {
+    /// The field of parameter `pid` (for a value sent as nibbles, any of its ids), from the table in
+    /// `xt_ram`. `None` when the table has no usable entry for it.
+    pub(crate) fn from_table(xt_ram: &[u8], pid: usize) -> Option<Self> {
+        let d = desc(xt_ram, last_nibble(xt_ram, pid)?)?;
+        let width = u32::from(d.width.unsigned_abs());
+        (1..=24).contains(&width).then_some(Self {
+            boff: d.boff,
+            width,
+            bpos: d.bpos,
+            zoff: d.zoff,
+            defv: d.defv,
+            mn: d.mn,
+            mx: d.mx,
+        })
+    }
+
+    /// A field from its parts, for tests that build patch bodies without the OS's table.
+    #[cfg(test)]
+    pub(crate) const fn new(boff: usize, width: u32, bpos: u32, zoff: i32, mn: i32, mx: i32) -> Self {
+        Self { boff, width, bpos, zoff, defv: mn + zoff, mn, mx }
+    }
+
+    /// The value in `block` (the bytes of the block the parameter belongs to), clamped like
+    /// [`read_param`]: a stored value outside the range reads as the default.
+    pub(crate) fn read(&self, block: &[u8]) -> Option<i32> {
+        let raw = bits_in(block, self.boff, self.width, self.bpos)? as i32;
+        let clamped = if self.mn != self.mx && !(self.mn..=self.mx).contains(&raw) { self.defv } else { raw };
+        Some(clamped - self.zoff)
+    }
+
+    /// Store `value` in `block`, leaving every other bit as it was. Returns `false` and writes
+    /// nothing when the value is outside the parameter's range or the bits lie past the end.
+    pub(crate) fn write(&self, block: &mut [u8], value: i32) -> bool {
+        let stored = value + self.zoff;
+        if stored < 0 || stored >= 1 << self.width || (self.mn != self.mx && !(self.mn..=self.mx).contains(&stored)) {
+            return false;
+        }
+        let nbytes = (self.bpos + self.width).div_ceil(8) as usize;
+        let Some(bytes) = block.get_mut(self.boff..self.boff + nbytes) else {
+            return false;
+        };
+        let shift = nbytes as u32 * 8 - (self.bpos + self.width);
+        let mask = ((1u32 << self.width) - 1) << shift;
+        let acc = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+        let acc = (acc & !mask) | ((stored as u32) << shift);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (acc >> (8 * (nbytes - 1 - i))) as u8;
+        }
+        true
+    }
 }
 
 /// Read one bit-packed parameter from `xt_ram` using the firmware's master descriptor table.
@@ -815,6 +888,118 @@ pub fn user_slot_names(m: &Machine) -> Option<Vec<String>> {
     (0..SLOTS).map(|slot| slot_name(&m.board.xt_ram, slot)).collect()
 }
 
+/// Offset in `xt_ram` of the temporary patch, laid out like a user slot.
+pub(crate) const EDIT_BUFFER: usize = (PATCH_BASE_VA - XT_RAM_BASE) as usize;
+/// Offset of zone 0's record inside a patch body in RAM layout, and the stride of the 16 records.
+pub(crate) const BODY_ZONE_OFFSET: usize = (ZONE_BASE_VA - PATCH_BASE_VA) as usize;
+pub(crate) const BODY_ZONE_STRIDE: usize = ZONE_STRIDE as usize;
+const _: () = assert!(BODY_ZONE_OFFSET == crate::p00::HEAD_LEN && BODY_ZONE_STRIDE == crate::p00::RAM_ZONE_LEN);
+
+/// The temporary patch (what the OS plays and edits) as a body in RAM layout. `None` if `xt_ram` is
+/// too small.
+#[must_use]
+pub fn edit_buffer(xt_ram: &[u8]) -> Option<[u8; BODY_LEN]> {
+    xt_ram.get(EDIT_BUFFER..EDIT_BUFFER + BODY_LEN)?.try_into().ok()
+}
+
+/// User patch `slot` (0-based) as a body in RAM layout. `None` past the last slot or the end of `xt_ram`.
+#[must_use]
+pub fn user_slot(xt_ram: &[u8], slot: usize) -> Option<[u8; BODY_LEN]> {
+    if slot >= SLOTS {
+        return None;
+    }
+    let start = SLOT_BASE + slot * BODY_LEN;
+    xt_ram.get(start..start + BODY_LEN)?.try_into().ok()
+}
+
+/// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
+const SAMPLE_ID_BASE: u32 = 2999;
+/// Bytes from a sample record's id to its edited flag, and to its NUL-terminated name.
+const SAMPLE_EDITED_AT: usize = 0x30;
+const SAMPLE_NAME_AT: usize = 0x34;
+const SAMPLE_NAME_LEN: usize = 16;
+/// Words of a sample record that are always zero, words that hold `SDRAM` pointers, and words that
+/// hold pointers only for a sample encoded for `VariPhrase` (zero otherwise).
+const SAMPLE_ZERO_WORDS: [usize; 3] = [0x04, 0x28, 0x2C];
+const SAMPLE_POINTER_WORDS: [usize; 2] = [0x08, 0x10];
+const SAMPLE_ENCODED_WORDS: [usize; 3] = [0x0C, 0x14, 0x1C];
+/// Words of a sample record that hold the start and the end of its audio in `SDRAM`. For a plain
+/// sample the span is the WAV's `data` chunk plus about 150 bytes (measured on the real OS).
+const SAMPLE_START_AT: usize = 0x18;
+const SAMPLE_END_AT: usize = 0x24;
+/// The SH-4 P1 addresses of `SDRAM`.
+const SDRAM_P1: std::ops::Range<u32> = 0x8C00_0000..0x9000_0000;
+
+/// A sample the OS holds in sample RAM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserSample {
+    /// Its wave number.
+    pub number: u16,
+    pub name: String,
+    /// The OS's "edited" mark (the `*` before the number in its sample list): set on an imported
+    /// or sampled take until the project is saved, clear on one loaded from the disk.
+    pub edited: bool,
+    /// Bytes of audio the OS holds for it (0 when the record's pointers do not say): about the
+    /// size of the WAV file Save Project writes for a plain sample, less its header.
+    pub bytes: u64,
+}
+
+/// The samples the OS holds in sample RAM (`SDRAM`), by wave number: imported, sampled, or loaded
+/// from the project. Preset waves are not included.
+///
+/// The OS keeps one record per sample on its heap: a 32-bit id (`2999 + number`), zero words and
+/// `SDRAM` pointers at fixed places (three more pointers for an encoded sample, zero for a plain
+/// one), the edited flag at `+0x30` and the name at `+0x34`. No table of
+/// the records was found, so this scans `SDRAM` for that shape. On the real OS it found exactly
+/// the imported and the loaded samples and nothing else; the shape (an id in a narrow range, six
+/// zero words, two pointers, a 0/1 flag and a printable name) does not occur in audio data by
+/// chance in practice. A record of a sample the OS has since deleted could still match, so callers
+/// use the result only to avoid numbers and to warn, never to delete.
+#[must_use]
+pub fn user_samples(sdram: &[u8]) -> Vec<UserSample> {
+    let mut found = BTreeMap::new();
+    let end = sdram.len().saturating_sub(SAMPLE_NAME_AT + SAMPLE_NAME_LEN);
+    for at in (0..end).step_by(4) {
+        let word = |o: usize| u32::from_le_bytes([sdram[at + o], sdram[at + o + 1], sdram[at + o + 2], sdram[at + o + 3]]);
+        let Some(number) = word(0).checked_sub(SAMPLE_ID_BASE).filter(|n| (1..=999).contains(n)) else { continue };
+        let edited = match word(SAMPLE_EDITED_AT) {
+            0 => false,
+            1 => true,
+            _ => continue,
+        };
+        if SAMPLE_ZERO_WORDS.iter().any(|&o| word(o) != 0)
+            || SAMPLE_POINTER_WORDS.iter().any(|&o| !SDRAM_P1.contains(&word(o)))
+            || SAMPLE_ENCODED_WORDS.iter().any(|&o| word(o) != 0 && !SDRAM_P1.contains(&word(o)))
+        {
+            continue;
+        }
+        let raw = &sdram[at + SAMPLE_NAME_AT..at + SAMPLE_NAME_AT + SAMPLE_NAME_LEN];
+        let Some(len) = raw.iter().position(|&b| b == 0).filter(|&l| l > 0) else { continue };
+        if !raw[..len].iter().all(|b| (0x20..=0x7E).contains(b)) {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&raw[..len]).trim_end().to_owned();
+        let (start, end) = (word(SAMPLE_START_AT), word(SAMPLE_END_AT));
+        let bytes = if SDRAM_P1.contains(&start) && SDRAM_P1.contains(&end) { u64::from(end.saturating_sub(start)) } else { 0 };
+        found.entry(number as u16).or_insert(UserSample { number: number as u16, name, edited, bytes });
+    }
+    found.into_values().collect()
+}
+
+/// Where the OS 2.02 keeps its count of free sample RAM in bytes (its Sampling screen shows it as
+/// REMAIN TIME, at 88 200 bytes a second). Found by diffing memory around an import: it drops by
+/// the sample's frames plus about 1.3 KB of the OS's own per sample.
+const SAMPLE_FREE_VA: u32 = 0x89CE_87F4;
+
+/// Free sample RAM in bytes, as the OS counts it. `None` when the word does not hold a plausible
+/// count (another OS, or the OS still starting).
+#[must_use]
+pub fn sample_memory_free(xt_ram: &[u8]) -> Option<u64> {
+    let at = (SAMPLE_FREE_VA - XT_RAM_BASE) as usize;
+    let word = u32::from_le_bytes(xt_ram.get(at..at + 4)?.try_into().ok()?);
+    (u64::from(word) <= crate::disk::SAMPLE_MEMORY_BYTES).then_some(u64::from(word))
+}
+
 /// Copy the `.p00` body `body` into user patch `slot` of `xt_ram`. Returns `false` and writes nothing
 /// when `slot` is not a user slot, `body` is not `BODY_LEN` bytes, or the slot lies outside `xt_ram`.
 #[must_use]
@@ -848,8 +1033,62 @@ pub fn read_catalog(m: &Machine) -> SynthCatalog {
             .collect(),
         None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
     };
-    let waves = if is_vsynth_os_active(m) { scan_xt_waves(&m.board.xt_ram) } else { Vec::new() };
+    let waves = if is_vsynth_os_active(m) {
+        merge_user_waves(scan_xt_waves(&m.board.xt_ram), &user_samples(&m.board.sdram))
+    } else {
+        Vec::new()
+    };
     SynthCatalog { patches, waves }
+}
+
+/// Add every user sample whose wave number the preset table `waves` does not already list, and
+/// keep the result sorted by wave number without duplicates.
+fn merge_user_waves(mut waves: Vec<WaveEntry>, samples: &[UserSample]) -> Vec<WaveEntry> {
+    for s in samples {
+        if !waves.iter().any(|w| w.index == s.number) {
+            waves.push(WaveEntry { index: s.number, name: s.name.clone() });
+        }
+    }
+    waves.sort_by_key(|w| w.index);
+    waves
+}
+
+#[cfg(test)]
+mod merge_user_waves_tests {
+    use super::*;
+
+    fn wave(index: u16, name: &str) -> WaveEntry {
+        WaveEntry { index, name: name.to_owned() }
+    }
+    fn sample(number: u16, name: &str) -> UserSample {
+        UserSample { number, name: name.to_owned(), edited: false, bytes: 0 }
+    }
+
+    #[test]
+    fn adds_samples_in_order() {
+        let merged = merge_user_waves(vec![wave(1, "A"), wave(224, "Z")], &[sample(226, "Two"), sample(225, "One")]);
+        let got: Vec<_> = merged.iter().map(|w| (w.index, w.name.as_str())).collect();
+        assert_eq!(got, [(1, "A"), (224, "Z"), (225, "One"), (226, "Two")]);
+    }
+
+    #[test]
+    fn keeps_the_preset_entry_on_a_clash() {
+        let merged = merge_user_waves(vec![wave(5, "Preset")], &[sample(5, "Mine"), sample(5, "Again")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Preset");
+    }
+
+    #[test]
+    fn no_duplicate_samples() {
+        let merged = merge_user_waves(Vec::new(), &[sample(7, "X"), sample(7, "X")]);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn empty_sample_list_changes_nothing() {
+        let merged = merge_user_waves(vec![wave(2, "B"), wave(1, "A")], &[]);
+        assert_eq!(merged.iter().map(|w| w.index).collect::<Vec<_>>(), [1, 2]);
+    }
 }
 
 fn scan_xt_waves(xt_ram: &[u8]) -> Vec<WaveEntry> {
@@ -1295,6 +1534,47 @@ mod tests {
         assert_eq!(matrix_pid(7, MatrixField::Sens2), 0x0174);
         assert_eq!(addr_patch_common(0x014D), [0x10, 0x00, 0x00, 0x4A]);
         assert_eq!(addr_patch_common(0x0174), [0x10, 0x00, 0x00, 0x71]);
+    }
+
+    #[test]
+    fn user_samples_are_found_by_their_record_shape() {
+        let mut sdram = vec![0u8; 4096];
+        let mut record = |at: usize, id: u32, edited: u32, name: &[u8]| {
+            sdram[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            for o in SAMPLE_POINTER_WORDS {
+                sdram[at + o..at + o + 4].copy_from_slice(&0x8E90_F000u32.to_le_bytes());
+            }
+            sdram[at + SAMPLE_START_AT..at + SAMPLE_START_AT + 4].copy_from_slice(&0x8E90_F600u32.to_le_bytes());
+            sdram[at + SAMPLE_END_AT..at + SAMPLE_END_AT + 4].copy_from_slice(&0x8E91_0000u32.to_le_bytes());
+            sdram[at + 0x30..at + 0x34].copy_from_slice(&edited.to_le_bytes());
+            sdram[at + 0x34..at + 0x34 + name.len()].copy_from_slice(name);
+        };
+        record(0x100, 3224, 1, b"SawA\0");
+        record(0x200, 3008, 0, b"Grand C4\0\x06\0\xFB");
+        record(0x300, 3225, 0, b"\x01bad\0");
+        record(0x400, 5000, 0, b"OutOfRange\0");
+        record(0x500, 3226, 2, b"BadFlag\0");
+        record(0x600, 3224, 0, b"Later Copy\0");
+        // An encoded sample has three more pointers; anything else there is not a record.
+        record(0x800, 3000, 0, b"Garage2_B\0");
+        record(0x900, 3001, 0, b"NotPointer\0");
+        sdram[0x700..0x704].copy_from_slice(&3227u32.to_le_bytes());
+        sdram[0x730..0x734].copy_from_slice(&0u32.to_le_bytes());
+        sdram[0x734..0x738].copy_from_slice(b"NoP\0");
+        for o in SAMPLE_ENCODED_WORDS {
+            sdram[0x800 + o..0x804 + o].copy_from_slice(&0x8E4E_B058u32.to_le_bytes());
+            sdram[0x900 + o..0x904 + o].copy_from_slice(&0x0000_1234u32.to_le_bytes());
+        }
+        let found = user_samples(&sdram);
+        assert_eq!(
+            found,
+            [
+                UserSample { number: 1, name: "Garage2_B".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 9, name: "Grand C4".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 225, name: "SawA".into(), edited: true, bytes: 0xA00 },
+            ]
+        );
+        assert!(user_samples(&[0; 10]).is_empty());
     }
 
     #[test]

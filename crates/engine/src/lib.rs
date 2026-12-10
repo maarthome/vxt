@@ -10,9 +10,14 @@
 
 pub mod card_sysex;
 pub mod controllers;
+pub mod disk;
+pub mod flow;
 pub mod cache;
 pub mod hd_render;
+pub mod load_mute;
 pub mod p00;
+pub mod pc_card;
+pub mod patch_waves;
 pub mod setup;
 pub mod synth_state;
 pub mod syx;
@@ -21,18 +26,22 @@ pub mod framebuffer;
 mod port;
 pub mod qos;
 pub mod usage;
+pub mod wavefile;
 pub mod resample;
+pub mod screen;
 mod shared;
 mod state;
 mod warm;
 mod worker;
 
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
+pub use pc_card::{CardCommand, CardFileError, CardFileReply, CardFileResult, CardStatus};
 pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
 #[cfg(feature = "profiling")]
 pub use engine::ProfileCounters;
 pub use synth_state::{SynthCatalog, SynthState, SysexImage};
 pub use state::{release_snapshot_base, RestoreReport, StateRequester, StateTiming};
 pub use framebuffer::Framebuffer;
+pub use load_mute::{LoadHold, LoadMute};
 pub use port::{AudioPort, MidiTap};
 pub use resample::{ENGINE_RATE, HostResampler, InputResampler};

@@ -43,6 +43,8 @@ use crate::skin::layout::{self, Area, Backlight, SkinMode};
 use crate::skin::{self, Readouts};
 use crate::VxtParams;
 
+mod sounds;
+
 /// LCD size in pixels, as the engine's default framebuffer.
 pub const LCD_WIDTH: usize = 320;
 pub const LCD_HEIGHT: usize = 240;
@@ -95,10 +97,6 @@ type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
 /// The several-file dialog's future (LOAD .P00 lets the user pick a whole project at once).
 type PickManyFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
 
-/// How long the synth catalog is re-read after a V-Synth `.syx` load, so the firmware's re-read
-/// (about a second after the last message) reaches the editor.
-const CATALOG_REFRESH: Duration = Duration::from_secs(5);
-
 /// How long a `.p00` load waits for the engine. The engine answers in about 1 ms, but can take about
 /// 2 s right after it starts while it warms up, so this is generous.
 const P00_TIMEOUT: Duration = Duration::from_secs(15);
@@ -113,8 +111,6 @@ struct SyxLoad {
     cancelled: bool,
     /// The note under the PATCHES row, and whether it is an error.
     message: Option<(String, bool)>,
-    /// Until this time the synth catalog is taken from the engine whenever it changes.
-    catalog_refresh_until: Option<Instant>,
 }
 
 /// A LOAD .P00 in progress: the patch numbers sent, the files skipped, and when it was sent.
@@ -184,6 +180,8 @@ pub struct State {
     pending_p00_pick: Arc<Mutex<Option<PickManyFuture>>>,
     /// The `.p00` load waiting for the engine's answer, if any.
     p00_load: Option<P00Load>,
+    /// The SOUNDS tab's samples, presets, projects, PC card and reset.
+    sounds: sounds::Sounds,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
@@ -228,6 +226,7 @@ impl State {
             syx: SyxLoad::default(),
             pending_p00_pick: Arc::new(Mutex::new(None)),
             p00_load: None,
+            sounds: sounds::Sounds::default(),
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
         }
@@ -324,6 +323,7 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
     poll_syx_load(ctx, state);
     poll_p00_pick(ctx, state);
     poll_p00_load(ctx, state);
+    sounds::poll(ctx, state);
     refresh_lcd(ctx, state);
     sample_rates(state);
     let snap = state.hub.snapshot();
@@ -373,8 +373,12 @@ fn send_analog(hub: &Hub, ch: usize, value: u16) {
 /// texture whenever the LCD skin or a V-Card (VC-1 / VC-2) is active.
 fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     adopt_hub_card(state);
-    if state.catalog.is_none() {
-        state.catalog = state.hub.synth_catalog();
+    // Every frame: the hub call takes the slot lock and the catalog mutex only to clone an `Arc`.
+    // The engine publishes a new catalog after a flow, a disk operation or a `.syx` load.
+    if let Some(catalog) = state.hub.synth_catalog()
+        && !state.catalog.as_ref().is_some_and(|held| Arc::ptr_eq(held, &catalog))
+    {
+        state.catalog = Some(catalog);
     }
     let incoming = state.hub.synth_state(state.native_ui.engine_generation);
     let pointer_down = ctx.input(|i| i.pointer.any_down());
@@ -540,6 +544,8 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
         state.card_ui.engine = engine;
     }
 
+    // While SETUP is open no picker opens on the screen around it.
+    state.native_ui.overlays_locked = state.setup_open;
     let mut native_actions = Vec::new();
     match &loading {
         Some(view) => skin::draw_loading(ui.painter(), rect, view, state.backlight),
@@ -562,7 +568,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
                 state.hub.send_midi_raw(bytes);
             }
             NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
-            NativeAction::ToggleSetup => state.setup_open = !state.setup_open,
+            NativeAction::ToggleSetup => toggle_setup(state),
             NativeAction::Panic => state.hub.request_all_notes_off(),
             NativeAction::HoldMute => state.hub.extend_mute(Duration::from_millis(500)),
             NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
@@ -909,8 +915,60 @@ fn readout(ui: &mut egui::Ui, caption: &str, value: &str, hover: Option<String>)
     }
 }
 
-/// The SETUP popover: the package, the V-Card, skin and backlight, the engine's numbers and the
-/// analog channels.
+/// The tabs of the SETUP page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SetupTab {
+    #[default]
+    General,
+    Sounds,
+    Display,
+    Engine,
+}
+
+impl SetupTab {
+    /// The tabs in the order the tab bar shows them.
+    const ALL: [Self; 4] = [Self::General, Self::Sounds, Self::Display, Self::Engine];
+
+    /// The caption on the tab bar.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::General => "GENERAL",
+            Self::Sounds => "SOUNDS",
+            Self::Display => "DISPLAY",
+            Self::Engine => "ENGINE",
+        }
+    }
+
+    /// The name saved in the plugin state.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Sounds => "sounds",
+            Self::Display => "display",
+            Self::Engine => "engine",
+        }
+    }
+
+    /// The tab a saved name stands for; none for a name this build doesn't know.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.name() == name)
+    }
+
+    /// The saved tab, GENERAL when the state has none (an older save) or an unknown one. Read from
+    /// the params each time, so the choice outlives closing SETUP and the editor.
+    fn read(params: &VxtParams) -> Self {
+        params.setup_tab.lock().ok().and_then(|name| Self::from_name(&name)).unwrap_or_default()
+    }
+
+    /// Save this tab as the chosen one.
+    fn save(self, params: &VxtParams) {
+        if let Ok(mut saved) = params.setup_tab.lock() {
+            self.name().clone_into(&mut saved);
+        }
+    }
+}
+
+/// The SETUP popover: a status header over four tabs (GENERAL, SOUNDS, DISPLAY, ENGINE).
 fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
     let mut open = state.setup_open;
     egui::Window::new("Setup")
@@ -927,7 +985,28 @@ fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
             ui.set_width(POPOVER_WIDTH);
             setup_contents(ui, state, snap);
         });
-    state.setup_open = state.setup_open && open;
+    // Closed by its window (or already closed): the menus inside it do not come back with it.
+    if !open {
+        set_setup_open(state, false);
+    }
+}
+
+/// Open or close SETUP. Opening it closes every other overlay (the screen's pickers, BANK), and
+/// none opens while it is open (see `NativeUiState::overlays_locked`). Closing it closes the SOUNDS
+/// tab's menus, which live inside it. Pending file dialogs are left alone.
+pub(crate) fn set_setup_open(state: &mut State, open: bool) {
+    if open {
+        state.native_ui.close_overlays();
+        state.bank_open = false;
+    } else {
+        state.sounds.close_menus();
+    }
+    state.setup_open = open;
+}
+
+/// The SETUP key: open SETUP if it is closed, close it if it is open.
+pub(crate) fn toggle_setup(state: &mut State) {
+    set_setup_open(state, !state.setup_open);
 }
 
 /// The PACKAGE row: the file name and CHOOSE.
@@ -1020,7 +1099,7 @@ fn update_section(ui: &mut egui::Ui) {
 
 fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     if popover_header(ui, "SETUP") {
-        state.setup_open = false;
+        set_setup_open(state, false);
     }
     rule(ui);
     // The body fills the window below its header and scrolls when it is taller (the analog
@@ -1037,83 +1116,108 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         }
         rule(ui);
 
-        package_section(ui, state, snap);
+        let labels: Vec<String> = SetupTab::ALL.iter().map(|tab| tab.label().to_owned()).collect();
+        if let Some(i) = segment_row(ui, "setup_tab", &labels, SetupTab::read(&state.params) as usize) {
+            SetupTab::ALL[i].save(&state.params);
+        }
+        ui.add_space(10.0);
         rule(ui);
 
-        row(ui, "V-CARD", |ui| {
-            let before = state.card;
-            let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
-            let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "card", &labels, selected) {
-                state.card = CardMode::ALL[i];
-            }
-            if state.card != before {
-                if let Ok(mut saved) = state.params.card.lock() {
-                    state.card.name().clone_into(&mut saved);
-                }
-                state.native_ui.reset();
-                state.card_ui.reset();
-                state.lcd_shown.clear();
-                state.hub.set_card(state.card);
-            }
-        });
-        ui.add_space(10.0);
-
-        patches_row(ui, state);
-        ui.add_space(10.0);
-
-        row(ui, "SKIN", |ui| {
-            let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
-            let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "skin", &labels, selected) {
-                set_skin_mode(state, SkinMode::ALL[i]);
-            }
-        });
-        ui.add_space(10.0);
-
-        row(ui, "BACKLIGHT", |ui| {
-            const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
-            let before = state.backlight;
-            let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
-            let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
-                state.backlight = COLOURS[i];
-            }
-            if state.backlight != before
-                && let Ok(mut saved) = state.params.backlight.lock()
-            {
-                state.backlight.name().clone_into(&mut saved);
-            }
-        });
-        ui.add_space(10.0);
-
-        row(ui, "DAW SYNC", |ui| {
-            let on = daw_sync_on(&state.params);
-            let labels = ["ON".to_owned(), "OFF".to_owned()];
-            if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
-                && let Ok(mut saved) = state.params.daw_sync.lock()
-            {
-                (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
-            }
-        });
-        ui.add_space(10.0);
-
-        update_section(ui);
-        rule(ui);
-
-        row(ui, "BUFFER", |ui| {
-            let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
-            let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
-            if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
-                state.params.buffer.choose(Buffer::ALL[i]);
-            }
-        });
-        ui.add_space(10.0);
-
-        engine_section(ui, state, snap);
-        rule(ui);
-        adc_section(ui, state);
+        match SetupTab::read(&state.params) {
+            SetupTab::General => general_tab(ui, state, snap),
+            SetupTab::Sounds => sounds_tab(ui, state, snap),
+            SetupTab::Display => display_tab(ui, state),
+            SetupTab::Engine => engine_tab(ui, state, snap),
+        }
     });
+}
+
+/// GENERAL: the package, the V-Card, DAW sync and the update check.
+fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    package_section(ui, state, snap);
+    rule(ui);
+
+    row(ui, "V-CARD", |ui| {
+        let before = state.card;
+        let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
+        let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "card", &labels, selected) {
+            state.card = CardMode::ALL[i];
+        }
+        if state.card != before {
+            if let Ok(mut saved) = state.params.card.lock() {
+                state.card.name().clone_into(&mut saved);
+            }
+            state.native_ui.reset();
+            state.card_ui.reset();
+            state.lcd_shown.clear();
+            state.hub.set_card(state.card);
+        }
+    });
+    ui.add_space(10.0);
+
+    row(ui, "DAW SYNC", |ui| {
+        let on = daw_sync_on(&state.params);
+        let labels = ["ON".to_owned(), "OFF".to_owned()];
+        if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
+            && let Ok(mut saved) = state.params.daw_sync.lock()
+        {
+            (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
+        }
+    });
+    ui.add_space(10.0);
+
+    update_section(ui);
+}
+
+/// SOUNDS: the patches, then the samples, presets, projects, PC card, memory and reset.
+fn sounds_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    patches_row(ui, state);
+    sounds::rows(ui, state, snap);
+}
+
+/// DISPLAY: the skin and the backlight.
+fn display_tab(ui: &mut egui::Ui, state: &mut State) {
+    row(ui, "SKIN", |ui| {
+        let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
+        let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "skin", &labels, selected) {
+            set_skin_mode(state, SkinMode::ALL[i]);
+        }
+    });
+    ui.add_space(10.0);
+
+    row(ui, "BACKLIGHT", |ui| {
+        const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
+        let before = state.backlight;
+        let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
+        let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
+            state.backlight = COLOURS[i];
+        }
+        if state.backlight != before
+            && let Ok(mut saved) = state.params.backlight.lock()
+        {
+            state.backlight.name().clone_into(&mut saved);
+        }
+    });
+    ui.add_space(10.0);
+}
+
+/// ENGINE: the buffer, the engine's numbers and the analog channels.
+fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    row(ui, "BUFFER", |ui| {
+        let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
+        let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
+        if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
+            state.params.buffer.choose(Buffer::ALL[i]);
+        }
+    });
+    ui.add_space(10.0);
+
+    engine_section(ui, state, snap);
+    rule(ui);
+    adc_section(ui, state);
 }
 
 /// Whether DAW SYNC is on: the saved setting, on unless it says `off`.
@@ -1153,7 +1257,8 @@ fn bank_window(ctx: &egui::Context, state: &mut State) {
                 }
             });
         });
-    state.bank_open = state.bank_open && open;
+    // BANK never shows over SETUP: SETUP closes it when it opens, and it stays closed meanwhile.
+    state.bank_open = state.bank_open && open && !state.setup_open;
 }
 
 /// A popover key that sends a switch while it is held.
@@ -1347,7 +1452,7 @@ fn patches_row(ui: &mut egui::Ui, state: &mut State) {
             ui.horizontal(|ui| {
                 let picking = lock_syx_pick(state).is_some();
                 let label = if picking { "CHOOSING\u{2026}" } else { "LOAD .SYX" };
-                if outline_button(ui, label, !picking) {
+                if outline_button(ui, label, !picking && !sounds::holds_engine(state)) {
                     start_load_syx(state);
                 }
                 if state.card == CardMode::VSynth {
@@ -1379,7 +1484,7 @@ fn start_load_syx(state: &mut State) {
 fn patch_p00_button(ui: &mut egui::Ui, state: &mut State) {
     let choosing = lock_p00_pick(state).is_some();
     let label = if choosing { "CHOOSING\u{2026}" } else { "LOAD .P00" };
-    if outline_button(ui, label, !choosing && state.p00_load.is_none()) {
+    if outline_button(ui, label, !choosing && state.p00_load.is_none() && !sounds::holds_engine(state)) {
         start_load_p00(state);
     }
 }
@@ -1469,13 +1574,26 @@ fn load_p00(state: &mut State, paths: &[&Path]) {
 /// Read one `.p00` file and parse it. The error text is `"{file name}: {error}"`. A file larger than a
 /// patch is refused without being read whole.
 fn read_p00(path: &Path) -> Result<PatchFile, String> {
+    let (name, bytes) = read_p00_bytes(path)?;
+    p00::parse(&name, &bytes).map_err(|error| format!("{name}: {error}"))
+}
+
+/// Read one `.p00` file's body whatever its name (for a load into a slot the user picks), with the
+/// errors of [`read_p00`].
+fn read_p00_body(path: &Path) -> Result<Vec<u8>, String> {
+    let (name, bytes) = read_p00_bytes(path)?;
+    p00::parse_body(&bytes).map_err(|error| format!("{name}: {error}"))
+}
+
+/// A `.p00` file's name and bytes; a file larger than a patch is refused without being read whole.
+fn read_p00_bytes(path: &Path) -> Result<(String, Vec<u8>), String> {
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let oversized = std::fs::metadata(path).is_ok_and(|meta| meta.len() > 2 * FILE_LEN as u64);
     if oversized {
         return Err(format!("{name}: {}", P00Error::WrongSize));
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
-    p00::parse(&name, &bytes).map_err(|error| format!("{name}: {error}"))
+    Ok((name, bytes))
 }
 
 /// The `.wav` files in the project's `Wave` folder, when `first` sits in a project's `Patch` folder. Zero
@@ -1519,9 +1637,6 @@ fn poll_p00_load(ctx: &egui::Context, state: &mut State) {
     };
     let (text, error) = p00_note(&load, result);
     state.syx.message = Some((text, error));
-    if matches!(result, PatchLoadResult::Loaded(_)) {
-        state.syx.catalog_refresh_until = Some(Instant::now() + CATALOG_REFRESH);
-    }
 }
 
 /// The note for a `.p00` load's outcome, and whether it is an error.
@@ -1622,8 +1737,8 @@ fn cancel_syx(state: &mut State) {
     state.hub.cancel_sysex_file();
 }
 
-/// Follow a running `.syx` load: its progress while it runs (repainting every 100 ms), its note when
-/// the last message has started on the wire, and the synth catalog the V-Synth re-reads after it.
+/// Follow a running `.syx` load: its progress while it runs (repainting every 100 ms) and its note
+/// when the last message has started on the wire.
 fn poll_syx_load(ctx: &egui::Context, state: &mut State) {
     if state.syx.loading {
         let remaining = state.hub.sysex_file_remaining();
@@ -1637,21 +1752,9 @@ fn poll_syx_load(ctx: &egui::Context, state: &mut State) {
                 (format!("Sent {total} messages."), false)
             });
             state.syx.cancelled = false;
-            if state.card == CardMode::VSynth {
-                state.syx.catalog_refresh_until = Some(Instant::now() + CATALOG_REFRESH);
-            }
         } else {
             state.syx.sent = state.syx.total - remaining.min(state.syx.total);
             ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
-    if let Some(until) = state.syx.catalog_refresh_until {
-        if Instant::now() >= until {
-            state.syx.catalog_refresh_until = None;
-        } else if let Some(catalog) = state.hub.synth_catalog()
-            && !state.catalog.as_ref().is_some_and(|held| Arc::ptr_eq(held, &catalog))
-        {
-            state.catalog = Some(catalog);
         }
     }
 }
@@ -1732,7 +1835,7 @@ impl Drop for OpenWindow {
 mod tests {
     use super::*;
 
-    fn state() -> State {
+    pub(super) fn state() -> State {
         let hub = Arc::new(Hub::new());
         let params = VxtParams {
             input_gain: crate::gain::input_param(),
@@ -1745,13 +1848,66 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
+            pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
+    }
+
+    /// SETUP opening closes the screen's wave picker and BANK, by either of its keys (the screen's
+    /// SETUP key and the XT panel's); closing and opening it again brings neither back.
+    #[test]
+    fn opening_setup_closes_the_other_overlays() {
+        let mut s = state();
+        s.native_ui.picker = Some(native_ui::ActivePicker::PcmWave { osc2: false });
+        s.bank_open = true;
+        dispatch(&mut s, vec![NativeAction::ToggleSetup]);
+        assert!(s.setup_open);
+        assert_eq!(s.native_ui.picker, None, "the sample selector closed");
+        assert!(!s.bank_open, "BANK closed");
+        dispatch(&mut s, vec![NativeAction::ToggleSetup]);
+        assert!(!s.setup_open);
+        assert_eq!(s.native_ui.picker, None);
+
+        s.native_ui.picker = Some(native_ui::ActivePicker::MatrixDest { slot: 2, second: true });
+        toggle_setup(&mut s);
+        assert!(s.setup_open && s.native_ui.picker.is_none(), "the XT panel's SETUP key closes it too");
+    }
+
+    /// While SETUP is open the screen is drawn with its overlays locked, so no picker opens (see
+    /// `native_ui::tests::no_picker_opens_while_setup_is_open`), and BANK stays closed.
+    #[test]
+    fn while_setup_is_open_no_overlay_opens() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let mut s = state();
+        let snap = s.hub.snapshot();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let frame = |s: &mut State| {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| screen_area(ui, s, &snap, screen));
+                bank_window(ctx, s);
+            });
+        };
+        toggle_setup(&mut s);
+        s.bank_open = true;
+        frame(&mut s);
+        assert!(s.native_ui.overlays_locked, "the screen is told SETUP is open");
+        assert!(!s.bank_open, "BANK does not open over SETUP");
+        s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
+        assert_eq!(s.native_ui.picker, None);
+
+        toggle_setup(&mut s);
+        frame(&mut s);
+        assert!(!s.native_ui.overlays_locked);
+        s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
+        assert_eq!(s.native_ui.picker, Some(native_ui::ActivePicker::PcmWave { osc2: true }), "SETUP closed: pickers open again");
     }
 
     /// Issue #2: on macOS the dialog must not be created inside the frame (`make` would attach a sheet
@@ -1823,9 +1979,11 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
+            pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         });
@@ -1886,6 +2044,31 @@ mod tests {
     }
 
     #[test]
+    fn setup_tabs_are_named_in_order() {
+        let labels: Vec<_> = SetupTab::ALL.iter().map(|tab| tab.label()).collect();
+        assert_eq!(labels, ["GENERAL", "SOUNDS", "DISPLAY", "ENGINE"]);
+    }
+
+    #[test]
+    fn setup_tab_saved_name_parses_back() {
+        for tab in SetupTab::ALL {
+            assert_eq!(SetupTab::from_name(tab.name()), Some(tab));
+        }
+        assert_eq!(SetupTab::from_name("bogus"), None);
+        assert_eq!(SetupTab::from_name(""), None);
+    }
+
+    #[test]
+    fn setup_tab_defaults_to_general_and_is_remembered() {
+        let params = state().params;
+        assert_eq!(SetupTab::read(&params), SetupTab::General, "an old save has no tab");
+        "bogus".clone_into(&mut params.setup_tab.lock().expect("not poisoned"));
+        assert_eq!(SetupTab::read(&params), SetupTab::General, "an unknown name opens GENERAL");
+        SetupTab::Engine.save(&params);
+        assert_eq!(SetupTab::read(&params), SetupTab::Engine);
+    }
+
+    #[test]
     fn backlight_is_restored_from_the_saved_setting() {
         let hub = Arc::new(Hub::new());
         let card = crate::state::CardField::new(Arc::clone(&hub));
@@ -1901,9 +2084,11 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),
+            setup_tab: std::sync::Mutex::new(String::new()),
             buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             daw_sync: std::sync::Mutex::new(String::new()),
             card,
+            pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
@@ -1970,7 +2155,7 @@ mod tests {
     }
 
     /// A `.p00`-shaped file of `len` bytes with the header fields `p00::parse` checks.
-    fn p00_bytes(len: usize) -> Vec<u8> {
+    pub(super) fn p00_bytes(len: usize) -> Vec<u8> {
         let mut bytes = vec![0x5A; len];
         bytes[2..6].copy_from_slice(b"SVD0");
         bytes[16..24].copy_from_slice(b"PATaKATE");

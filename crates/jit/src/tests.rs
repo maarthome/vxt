@@ -333,12 +333,32 @@ fn delayed_branch_and_subroutine_match_interpreter() {
 }
 
 #[test]
+fn zero_halfword_matches_interpreter() {
+    // 0x0000 runs as a no-op, in straight-line code and in a delay slot.
+    let code = vec![
+        0xE005, // mov #5,r0          0x10000
+        0x0000, //                    0x10002
+        0x7001, // add #1,r0          0x10004
+        0xA001, // bra 0x1000C        0x10006
+        0x0000, // slot               0x10008
+        0xE202, // mov #2,r2          0x1000A (skipped)
+        0xE301, // mov #1,r3          0x1000C
+        0xAFFE, // bra self           0x1000E
+        NOP,
+    ];
+    let (cpu, _) = compare(&[(0x1_0000, code)], |_, _| {}, 200);
+    assert_eq!(cpu.r[0], 6);
+    assert_eq!(cpu.r[2], 0);
+    assert_eq!(cpu.r[3], 1);
+}
+
+#[test]
 fn exception_in_delay_slot_matches_interpreter() {
     // bra with an illegal instruction in its slot: SlotIllegal, handler at VBR + 0x100.
     let code = vec![
         0xE001, // mov #1,r0          0x10000
         0xA002, // bra 0x10008        0x10002
-        0x0000, // illegal, in slot   0x10004
+        0x0001, // illegal, in slot   0x10004
         NOP,    // 0x10006
         0xE202, // mov #2,r2          0x10008 (never reached)
         0xAFFE, // bra self           0x1000A

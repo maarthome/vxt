@@ -194,7 +194,7 @@ fn pair_rows(items: Vec<(u16, String)>) -> Vec<PickerRow> {
 
 /// The entries of the PCM wave and MFX type pickers, filtered by the lower-case query `q`. Each is
 /// its value and its label.
-fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<(u16, String)> {
+pub(super) fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<(u16, String)> {
     match picker {
         ActivePicker::MatrixSource { .. } | ActivePicker::MatrixDest { .. } => Vec::new(),
         ActivePicker::PcmWave { .. } => {

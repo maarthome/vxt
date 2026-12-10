@@ -12,7 +12,11 @@ pub use machine::panel::Switch;
 
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
+use crate::load_mute::LoadMute;
+use crate::disk::{DiskRequest, DiskResult, DiskTarget};
+use crate::flow::{FlowRequest, FlowResult};
 use crate::p00::{PatchFile, PatchLoadResult};
+use crate::pc_card::{CardCommand, CardFileResult, CardStatus};
 use crate::port::AudioPort;
 use crate::shared::Shared;
 use crate::state::{RestoreReport, StateRequest, StateRequester};
@@ -162,6 +166,14 @@ pub struct Config {
     /// [`EngineHandle::request_state`]). Used only if it matches this package and the cached boot
     /// snapshot; otherwise the engine starts fresh and [`EngineHandle::restore_report`] says why.
     pub restore: Option<Vec<u8>>,
+    /// A PC card image file to insert at start (the card the saved state was made with, or the one
+    /// the engine this replaces had). The card is not part of the saved state: its file is read
+    /// again. A file that is gone (or held by another instance) leaves the slot empty, and
+    /// [`EngineHandle::card_status`] and [`EngineHandle::take_card_result`] say why.
+    pub pc_card: Option<PathBuf>,
+    /// The output mute the engine holds while it starts and while a load runs (see
+    /// [`crate::load_mute`]). The plugin passes its own, so the mute outlives an engine restart.
+    pub load_mute: LoadMute,
 }
 
 impl Config {
@@ -174,6 +186,8 @@ impl Config {
             options: Options::default(),
             framebuffer: Framebuffer::default(),
             restore: None,
+            pc_card: None,
+            load_mute: LoadMute::new(),
         }
     }
 }
@@ -274,6 +288,16 @@ pub enum PanelInput {
     /// `.p00` patches to write into their user patch slots on the V-Synth, then select the lowest one
     /// so the OS loads it. The outcome is read back with [`EngineHandle::take_patch_load`].
     LoadPatches(Vec<PatchFile>),
+    /// A disk operation on a project folder (see [`crate::disk`]). It runs once the OS leaves the
+    /// disk alone, and its outcome is read back with [`EngineHandle::take_disk_result`].
+    Disk { target: DiskTarget, request: DiskRequest },
+    /// A flow through the OS's Disk screens on a project folder, or on the project the OS has
+    /// current when `target` is `None` (see [`crate::flow`]). Its outcome is read back with
+    /// [`EngineHandle::take_flow_result`].
+    Flow { target: Option<DiskTarget>, request: FlowRequest },
+    /// An operation on the PC card slot's file (see [`crate::pc_card`]). Its outcome is read back
+    /// with [`EngineHandle::take_card_result`].
+    PcCard(CardCommand),
 }
 
 /// Entry point: `Engine::start(config)` returns a running engine.
@@ -302,6 +326,18 @@ impl Engine {
         let worker_stop = Arc::clone(&stop);
         let worker_qos = config.options.worker_qos;
         let card = config.card;
+        // What a reset starts from: everything but the saved state (not copied).
+        let mut config = config;
+        let restore = config.restore.take();
+        let kept = config.clone();
+        config.restore = restore;
+        if config.pc_card.is_some() {
+            // The card given at start shows as under way until the worker reports on it.
+            shared.card_pending_in.fetch_add(1, Ordering::AcqRel);
+        }
+        // Held from here, so the mute starts before the worker does; the worker lets it go once
+        // the OS runs and its first audio is queued (dropped with the closure if no thread starts).
+        let boot = config.load_mute.hold();
         let thread = std::thread::Builder::new().name("vxt-engine".into()).spawn(move || {
             if worker_qos {
                 // User-interactive: in VCV Rack a user-initiated worker ran at about 0.6x the speed
@@ -315,7 +351,7 @@ impl Engine {
                 panel: &panel_rx,
                 state: &state_rx,
             };
-            worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity);
+            worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity, boot);
         })?;
         let audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
         Ok(EngineHandle {
@@ -327,6 +363,7 @@ impl Engine {
             state: state_tx,
             started: Instant::now(),
             card,
+            config: kept,
         })
     }
 }
@@ -354,6 +391,9 @@ pub struct EngineHandle {
     state: mpsc::Sender<StateRequest>,
     started: Instant,
     card: CardMode,
+    /// What the engine was started with, without the saved state: [`EngineHandle::reset`] starts
+    /// from it again.
+    config: Config,
 }
 
 impl EngineHandle {
@@ -492,6 +532,119 @@ impl EngineHandle {
     #[must_use]
     pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
         self.shared.patch_load.lock().ok()?.take()
+    }
+
+    /// Queue a disk operation on the internal project (`INTERNAL.PRJ` on the internal disk). Each
+    /// request gives one result, in order, through [`EngineHandle::take_disk_result`]. Returns
+    /// `false` if the worker has stopped.
+    pub fn run_disk(&self, request: DiskRequest) -> bool {
+        self.run_disk_on(DiskTarget::internal(), request)
+    }
+
+    /// Queue a disk operation on the project folder at `target` (see [`EngineHandle::run_disk`]).
+    pub fn run_disk_on(&self, target: DiskTarget, request: DiskRequest) -> bool {
+        self.panel.send(PanelInput::Disk { target, request }).is_ok()
+    }
+
+    /// The outcome of the oldest finished disk operation, or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_disk_result(&self) -> Option<DiskResult> {
+        self.shared.disk_results.lock().ok()?.pop_front()
+    }
+
+    /// Queue a flow through the OS's Disk screens on the project the OS has current (the one its
+    /// Disk screens show as `Current:`, on the internal disk or the card), read when the flow
+    /// starts; the internal project when that cannot be read. Each request gives one result, in
+    /// order, through [`EngineHandle::take_flow_result`]. While it runs, panel input sent to the
+    /// engine is dropped (see [`crate::flow`]). Returns `false` if the worker has stopped.
+    pub fn run_flow(&self, request: FlowRequest) -> bool {
+        self.send_flow(None, request)
+    }
+
+    /// Queue a flow on the project folder at `target` (see [`EngineHandle::run_flow`]).
+    pub fn run_flow_on(&self, target: DiskTarget, request: FlowRequest) -> bool {
+        self.send_flow(Some(target), request)
+    }
+
+    fn send_flow(&self, target: Option<DiskTarget>, request: FlowRequest) -> bool {
+        self.shared.flow_busy.store(true, Ordering::Relaxed);
+        self.panel.send(PanelInput::Flow { target, request }).is_ok()
+    }
+
+    /// Format a new card image of `size_bytes` (see [`crate::pc_card::DEFAULT_CARD_BYTES`]), write
+    /// it to `path` (an existing file is never overwritten) and insert it. The outcome comes from
+    /// [`EngineHandle::take_card_result`]. Returns `false` if the worker has stopped.
+    pub fn create_card(&self, path: impl Into<PathBuf>, size_bytes: u64) -> bool {
+        self.send_card(CardCommand::Create { path: path.into(), size_bytes })
+    }
+
+    /// Read the card image at `path` (whole sectors, at most 2 GiB, a FAT16 volume), lock the file
+    /// for this instance and insert the card into the slot. The outcome comes from
+    /// [`EngineHandle::take_card_result`]; a file another instance holds gives
+    /// [`crate::CardFileError::InUse`]. Returns `false` if the worker has stopped.
+    pub fn insert_card(&self, path: impl Into<PathBuf>) -> bool {
+        self.send_card(CardCommand::Insert(path.into()))
+    }
+
+    /// Take the card out once the OS is not in the middle of a sector transfer, write its last
+    /// changes to its file and release the file. The outcome comes from
+    /// [`EngineHandle::take_card_result`]. Returns `false` if the worker has stopped.
+    pub fn eject_card(&self) -> bool {
+        self.send_card(CardCommand::Eject)
+    }
+
+    fn send_card(&self, command: CardCommand) -> bool {
+        // Counted before the send, so the status shows the operation from now on.
+        self.shared.card_pending_in.fetch_add(1, Ordering::AcqRel);
+        if self.panel.send(PanelInput::PcCard(command)).is_ok() {
+            true
+        } else {
+            self.shared.card_pending_in.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+
+    /// The outcome of the oldest finished card operation, or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_card_result(&self) -> Option<CardFileResult> {
+        self.shared.card_results.lock().ok()?.pop_front()
+    }
+
+    /// The PC card slot: the inserted card's file, size and free space, whether an operation is
+    /// under way, and the last error. Never waits for the worker.
+    #[must_use]
+    pub fn card_status(&self) -> CardStatus {
+        let mut status = self.shared.card_status.lock().map(|s| s.clone()).unwrap_or_default();
+        status.busy |= self.shared.card_pending_in.load(Ordering::Acquire) > 0;
+        status
+    }
+
+    /// Return the instance to the factory state: stop this engine (its card's changes are written
+    /// and its file released) and start a new one from the cached clean boot snapshot, with no
+    /// saved state, so the internal disk is the package's and the user patches are the factory
+    /// ones. The card stays in the slot: the new engine reads its file again. The returned engine
+    /// has a new audio port ([`EngineHandle::take_audio`]); the state a host saves from it is the
+    /// factory state.
+    ///
+    /// # Errors
+    /// Fails only if the new worker thread cannot be spawned.
+    pub fn reset(mut self) -> io::Result<EngineHandle> {
+        let card = self.card_status().path;
+        let config = Config { restore: None, pc_card: card, ..std::mem::replace(&mut self.config, Config::new("", "")) };
+        drop(self);
+        Engine::start(config)
+    }
+
+    /// Whether a flow is queued or running: the synth's screen and panel are the flow's then.
+    #[must_use]
+    pub fn flow_busy(&self) -> bool {
+        self.shared.flow_busy.load(Ordering::Relaxed)
+    }
+
+    /// The outcome of the oldest finished flow, or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_flow_result(&self) -> Option<FlowResult> {
+        self.shared.flow_results.lock().ok()?.pop_front()
     }
 
     /// File messages not yet sent: those still in the channel from `send_sysex_file`, plus those waiting
