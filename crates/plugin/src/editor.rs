@@ -97,10 +97,6 @@ type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
 /// The several-file dialog's future (LOAD .P00 lets the user pick a whole project at once).
 type PickManyFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
 
-/// How long the synth catalog is re-read after a V-Synth `.syx` load, so the firmware's re-read
-/// (about a second after the last message) reaches the editor.
-const CATALOG_REFRESH: Duration = Duration::from_secs(5);
-
 /// How long a `.p00` load waits for the engine. The engine answers in about 1 ms, but can take about
 /// 2 s right after it starts while it warms up, so this is generous.
 const P00_TIMEOUT: Duration = Duration::from_secs(15);
@@ -115,8 +111,6 @@ struct SyxLoad {
     cancelled: bool,
     /// The note under the PATCHES row, and whether it is an error.
     message: Option<(String, bool)>,
-    /// Until this time the synth catalog is taken from the engine whenever it changes.
-    catalog_refresh_until: Option<Instant>,
 }
 
 /// A LOAD .P00 in progress: the patch numbers sent, the files skipped, and when it was sent.
@@ -379,8 +373,12 @@ fn send_analog(hub: &Hub, ch: usize, value: u16) {
 /// texture whenever the LCD skin or a V-Card (VC-1 / VC-2) is active.
 fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     adopt_hub_card(state);
-    if state.catalog.is_none() {
-        state.catalog = state.hub.synth_catalog();
+    // Every frame: the hub call takes the slot lock and the catalog mutex only to clone an `Arc`.
+    // The engine publishes a new catalog after a flow, a disk operation or a `.syx` load.
+    if let Some(catalog) = state.hub.synth_catalog()
+        && !state.catalog.as_ref().is_some_and(|held| Arc::ptr_eq(held, &catalog))
+    {
+        state.catalog = Some(catalog);
     }
     let incoming = state.hub.synth_state(state.native_ui.engine_generation);
     let pointer_down = ctx.input(|i| i.pointer.any_down());
@@ -1602,9 +1600,6 @@ fn poll_p00_load(ctx: &egui::Context, state: &mut State) {
     };
     let (text, error) = p00_note(&load, result);
     state.syx.message = Some((text, error));
-    if matches!(result, PatchLoadResult::Loaded(_)) {
-        state.syx.catalog_refresh_until = Some(Instant::now() + CATALOG_REFRESH);
-    }
 }
 
 /// The note for a `.p00` load's outcome, and whether it is an error.
@@ -1705,8 +1700,8 @@ fn cancel_syx(state: &mut State) {
     state.hub.cancel_sysex_file();
 }
 
-/// Follow a running `.syx` load: its progress while it runs (repainting every 100 ms), its note when
-/// the last message has started on the wire, and the synth catalog the V-Synth re-reads after it.
+/// Follow a running `.syx` load: its progress while it runs (repainting every 100 ms) and its note
+/// when the last message has started on the wire.
 fn poll_syx_load(ctx: &egui::Context, state: &mut State) {
     if state.syx.loading {
         let remaining = state.hub.sysex_file_remaining();
@@ -1720,21 +1715,9 @@ fn poll_syx_load(ctx: &egui::Context, state: &mut State) {
                 (format!("Sent {total} messages."), false)
             });
             state.syx.cancelled = false;
-            if state.card == CardMode::VSynth {
-                state.syx.catalog_refresh_until = Some(Instant::now() + CATALOG_REFRESH);
-            }
         } else {
             state.syx.sent = state.syx.total - remaining.min(state.syx.total);
             ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
-    if let Some(until) = state.syx.catalog_refresh_until {
-        if Instant::now() >= until {
-            state.syx.catalog_refresh_until = None;
-        } else if let Some(catalog) = state.hub.synth_catalog()
-            && !state.catalog.as_ref().is_some_and(|held| Arc::ptr_eq(held, &catalog))
-        {
-            state.catalog = Some(catalog);
         }
     }
 }

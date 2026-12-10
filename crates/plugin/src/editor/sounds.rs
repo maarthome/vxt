@@ -340,7 +340,6 @@ fn poll_running(ctx: &egui::Context, state: &mut State) {
                 state.sounds.running = None;
                 let (text, error) = patch_note(slot, result);
                 state.sounds.set_note(Place::Preset, text, error);
-                state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
             } else if since.elapsed() >= PATCH_TIMEOUT {
                 state.sounds.running = None;
                 state.sounds.set_note(Place::Preset, "The synth did not answer.", true);
@@ -749,7 +748,6 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
         }
         (Job::SaveToDisk, FlowReply::Saved) => (format!("Saved the samples on {}.", disk_name(current.as_ref())), false),
         (Job::LoadPreset, FlowReply::PresetLoaded { slot, waves, .. }) => {
-            state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
             (preset_note(slot, &waves), false)
         }
         (Job::SavePreset { dir } | Job::SaveProject { dir }, FlowReply::Exported { export, saved_first }) => {
@@ -761,7 +759,6 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
             }
         }
         (Job::LoadProject { name }, FlowReply::ProjectLoaded(load)) => {
-            state.syx.catalog_refresh_until = Some(Instant::now() + super::CATALOG_REFRESH);
             project_note(&name, &load)
         }
         (_, reply) => (format!("Unexpected answer from the synth: {reply:?}"), true),

@@ -454,6 +454,13 @@ fn import_samples_and_save() {
     let Ok(FlowReply::Imported(waves)) = &done.result else { panic!("import failed") };
     assert_eq!(waves.iter().map(|w| w.number).collect::<Vec<_>>(), [225, 226, 227]);
     say!(rep, "sample RAM 225+: {:?}", rig.ram_waves(225));
+    // The oscillator's wave picker lists the catalog: the imported samples must be in it.
+    let catalog = synth_state::read_catalog(&rig.m);
+    let listed: Vec<(u16, &str)> = catalog.waves.iter().filter(|w| w.index >= 220).map(|w| (w.index, w.name.as_str())).collect();
+    say!(rep, "catalog waves 220+: {listed:?} ({} waves in all)", catalog.waves.len());
+    for w in waves {
+        assert!(catalog.waves.iter().any(|c| c.index == w.number), "wave {} is not in the catalog", w.number);
+    }
     let disk_after = info(&mut rig);
     say!(
         rep,
@@ -468,6 +475,26 @@ fn import_samples_and_save() {
     let remain1 = rig.remain_time();
     say!(rep, "after import: OS free-RAM count {free1} B = {:.2} s (used {} B); REMAIN TIME {remain1:?}", free1 as f64 / 88_200.0, free0 - free1);
     rig.shot(&env.out.join("after-import.png"));
+
+    // The number the picker lists is the number the oscillator takes: the same DT1 bytes the
+    // picker sends, with OSC 1 type PCM, sound unlike wave OFF, and the OS's own state reads it.
+    rig.play_wave(0);
+    let off_note = rig.note();
+    rig.play_wave(225);
+    let on_note = rig.note();
+    let os = synth_state::SynthState::read_from_machine(&rig.m).expect("the OS state");
+    say!(
+        rep,
+        "OSC 1 wave OFF: RMS {:.4}; wave 225: RMS {:.4}; the OS reads OSC 1 type {} (PCM), wave {}",
+        rms(&off_note),
+        rms(&on_note),
+        os.zones[0].osc1.osc_type,
+        os.zones[0].osc1.wave_num
+    );
+    assert_eq!(os.zones[0].osc1.wave_num, 225, "the OS holds the picked wave number");
+    assert_eq!(os.zones[0].osc1.osc_type, 1, "OSC 1 is PCM");
+    assert!(rms(&on_note) > rms(&off_note) * 10.0 + 0.001, "wave 225 sounds unlike OFF");
+    assert!(catalog.waves.iter().any(|c| c.index == 225), "225 is what the picker lists");
 
     for (n, hz) in [(225, 330.0), (226, 440.0), (227, 550.0)] {
         rig.play_wave(n);

@@ -465,6 +465,16 @@ fn sounds_against_the_os() {
     assert!(!note.error && note.text.starts_with("Loaded 1 sample: 225 "), "{note:?}");
     assert!(s.sounds.offer_save);
 
+    // The editor adopts the engine's new catalog on its next frame, and the oscillator's PCM wave
+    // picker lists the imported sample by its number and name.
+    crate::editor::refresh_lcd(&ctx, &mut s);
+    let held = s.catalog.clone().expect("the editor holds a catalog");
+    assert!(!Arc::ptr_eq(&held, &factory), "a new catalog was published after the import");
+    assert_eq!(held.waves.iter().find(|w| w.index == 225).map(|w| w.name.as_str()), Some("Test Tone"));
+    assert!(held.waves.windows(2).all(|p| p[0].index < p[1].index), "sorted, no duplicates");
+    let items = crate::native_ui::pcm_wave_items(Some(&held));
+    assert!(items.contains(&(225, "225: Test Tone".to_owned())), "the picker lists the sample: {:?}", &items[items.len().saturating_sub(3)..]);
+
     // SAVE TO DISK.
     s.sounds.begin();
     start_flow(&mut s, Job::SaveToDisk, FlowRequest::SaveProject);

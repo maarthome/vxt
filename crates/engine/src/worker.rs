@@ -693,8 +693,9 @@ fn play(
             if let Some(slot) = done.select {
                 // Queued like any host message, so it goes out after SysEx already waiting.
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
-                SynthSync::refresh_catalog(m, shared);
             }
+            // Success or failure: a failed operation can leave samples in RAM.
+            SynthSync::refresh_catalog(m, shared);
             if let Ok(mut results) = shared.disk_results.lock() {
                 results.push_back(done.result);
             }
@@ -704,8 +705,9 @@ fn play(
         {
             if let Some(slot) = done.select {
                 card.midi_raw(m, synth_state::midi_select_patch(slot));
-                SynthSync::refresh_catalog(m, shared);
             }
+            // Success or failure: a failed flow can leave samples in RAM.
+            SynthSync::refresh_catalog(m, shared);
             if let Ok(mut results) = shared.flow_results.lock() {
                 results.push_back(done.result);
             }

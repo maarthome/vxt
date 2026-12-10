@@ -85,6 +85,12 @@ pub enum CosmSel {
     Two,
 }
 
+/// The entries the PCM wave picker lists for `catalog`, as value and label (for the editor's tests).
+#[cfg(test)]
+pub(crate) fn pcm_wave_items(catalog: Option<&vxt_engine::SynthCatalog>) -> Vec<(u16, String)> {
+    picker::picker_items(ActivePicker::PcmWave { osc2: false }, catalog, "")
+}
+
 /// Overlay picker popup currently open inside the `640×480` synth viewport (if any).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActivePicker {

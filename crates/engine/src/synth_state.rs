@@ -1033,8 +1033,62 @@ pub fn read_catalog(m: &Machine) -> SynthCatalog {
             .collect(),
         None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
     };
-    let waves = if is_vsynth_os_active(m) { scan_xt_waves(&m.board.xt_ram) } else { Vec::new() };
+    let waves = if is_vsynth_os_active(m) {
+        merge_user_waves(scan_xt_waves(&m.board.xt_ram), &user_samples(&m.board.sdram))
+    } else {
+        Vec::new()
+    };
     SynthCatalog { patches, waves }
+}
+
+/// Add every user sample whose wave number the preset table `waves` does not already list, and
+/// keep the result sorted by wave number without duplicates.
+fn merge_user_waves(mut waves: Vec<WaveEntry>, samples: &[UserSample]) -> Vec<WaveEntry> {
+    for s in samples {
+        if !waves.iter().any(|w| w.index == s.number) {
+            waves.push(WaveEntry { index: s.number, name: s.name.clone() });
+        }
+    }
+    waves.sort_by_key(|w| w.index);
+    waves
+}
+
+#[cfg(test)]
+mod merge_user_waves_tests {
+    use super::*;
+
+    fn wave(index: u16, name: &str) -> WaveEntry {
+        WaveEntry { index, name: name.to_owned() }
+    }
+    fn sample(number: u16, name: &str) -> UserSample {
+        UserSample { number, name: name.to_owned(), edited: false, bytes: 0 }
+    }
+
+    #[test]
+    fn adds_samples_in_order() {
+        let merged = merge_user_waves(vec![wave(1, "A"), wave(224, "Z")], &[sample(226, "Two"), sample(225, "One")]);
+        let got: Vec<_> = merged.iter().map(|w| (w.index, w.name.as_str())).collect();
+        assert_eq!(got, [(1, "A"), (224, "Z"), (225, "One"), (226, "Two")]);
+    }
+
+    #[test]
+    fn keeps_the_preset_entry_on_a_clash() {
+        let merged = merge_user_waves(vec![wave(5, "Preset")], &[sample(5, "Mine"), sample(5, "Again")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Preset");
+    }
+
+    #[test]
+    fn no_duplicate_samples() {
+        let merged = merge_user_waves(Vec::new(), &[sample(7, "X"), sample(7, "X")]);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn empty_sample_list_changes_nothing() {
+        let merged = merge_user_waves(vec![wave(2, "B"), wave(1, "A")], &[]);
+        assert_eq!(merged.iter().map(|w| w.index).collect::<Vec<_>>(), [1, 2]);
+    }
 }
 
 fn scan_xt_waves(xt_ram: &[u8]) -> Vec<WaveEntry> {
