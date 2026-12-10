@@ -795,6 +795,9 @@ mod tests {
 
     fn proof_fixture() -> (Board, Cpu, CachedProof) {
         let mut board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        // `add r3,r0; nop`: the proof depends on r3, so a different r3 must reject it.
+        sh4::Bus::write16(&mut board, 0x0C00_1000, 0x303C);
+        sh4::Bus::write16(&mut board, 0x0C00_1002, 0x0009);
         sh4::Bus::write32(&mut board, 0x0C00_2000, 0x1122_3344);
         let mut cpu = Cpu::new();
         cpu.pc = 0x0C00_1000;

@@ -375,7 +375,8 @@ mod tests {
     fn illegal_opcodes() {
         assert_eq!(disassemble(0xFFFF, 0), ".word 0xffff");
         assert_eq!(disassemble(0xF17D, 0), ".word 0xf17d");
-        assert_eq!(disassemble(0x0000, 0), ".word 0x0000");
+        assert_eq!(disassemble(0x0001, 0), ".word 0x0001");
+        assert_eq!(disassemble(0x0000, 0), "nop");
     }
 
     #[test]

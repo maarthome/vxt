@@ -790,8 +790,9 @@ fn load_patches(m: &mut Machine, card: &mut CardSync, shared: &Shared, patches: 
     } else if let Some(lowest) = patches.iter().map(|p| p.slot).min() {
         let mut written = 0;
         for patch in patches {
-            written +=
-                usize::from(synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch.slot), &patch.body));
+            // The file's body layout is not the OS's: a slot written with it plays wrong.
+            let Some(ram_body) = patch.ram_body() else { continue };
+            written += usize::from(synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch.slot), &ram_body));
         }
         // Queued like any host message, so it goes out after SysEx already waiting.
         card.midi_raw(m, synth_state::midi_select_patch(lowest));
