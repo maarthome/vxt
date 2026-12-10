@@ -17,7 +17,11 @@ use vxt_engine::synth_state::{addr_env, addr_patch_common, dt1_nib2, dt1_nib4_u1
 use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Status};
 
 /// Patch tempo the tests give the arpeggio patch, in BPM. Both clock tempos differ from it clearly.
-const PATCH_BPM: f64 = 120.0;
+///
+/// The patch tempo plays about 10% slower than a MIDI clock of the same BPM (measured: 120 BPM gives
+/// 7.20 onsets/s, 140 BPM 8.41/s; a 90 BPM clock 6.2-6.6/s, 150 BPM 10.0-10.5/s). At 120 the 90 BPM
+/// clock rate sat within noise of the 0.9 margin the tests ask for; 140 leaves about 20% on each side.
+const PATCH_BPM: f64 = 140.0;
 /// Pid of the patch tempo (`DT1` value in tenths of a BPM).
 const TEMPO_PID: usize = 0x011A;
 /// `DT1` address of the arpeggio switch.
