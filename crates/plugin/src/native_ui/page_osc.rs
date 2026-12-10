@@ -602,8 +602,7 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     }
     let name_resp = ui.interact(name_r, ui.id().with(("osc_name", osc2)), Sense::click());
     if pickable && name_resp.clicked() {
-        state.picker_search.clear();
-        state.picker = Some(ActivePicker::PcmWave { osc2 });
+        state.open_picker(ActivePicker::PcmWave { osc2 });
     }
     if o.osc_type != 2 && name_resp.hovered() {
         let scroll = ui.input_mut(|i| {

@@ -544,6 +544,8 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
         state.card_ui.engine = engine;
     }
 
+    // While SETUP is open no picker opens on the screen around it.
+    state.native_ui.overlays_locked = state.setup_open;
     let mut native_actions = Vec::new();
     match &loading {
         Some(view) => skin::draw_loading(ui.painter(), rect, view, state.backlight),
@@ -566,7 +568,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
                 state.hub.send_midi_raw(bytes);
             }
             NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
-            NativeAction::ToggleSetup => state.setup_open = !state.setup_open,
+            NativeAction::ToggleSetup => toggle_setup(state),
             NativeAction::Panic => state.hub.request_all_notes_off(),
             NativeAction::HoldMute => state.hub.extend_mute(Duration::from_millis(500)),
             NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
@@ -983,7 +985,28 @@ fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
             ui.set_width(POPOVER_WIDTH);
             setup_contents(ui, state, snap);
         });
-    state.setup_open = state.setup_open && open;
+    // Closed by its window (or already closed): the menus inside it do not come back with it.
+    if !open {
+        set_setup_open(state, false);
+    }
+}
+
+/// Open or close SETUP. Opening it closes every other overlay (the screen's pickers, BANK), and
+/// none opens while it is open (see `NativeUiState::overlays_locked`). Closing it closes the SOUNDS
+/// tab's menus, which live inside it. Pending file dialogs are left alone.
+pub(crate) fn set_setup_open(state: &mut State, open: bool) {
+    if open {
+        state.native_ui.close_overlays();
+        state.bank_open = false;
+    } else {
+        state.sounds.close_menus();
+    }
+    state.setup_open = open;
+}
+
+/// The SETUP key: open SETUP if it is closed, close it if it is open.
+pub(crate) fn toggle_setup(state: &mut State) {
+    set_setup_open(state, !state.setup_open);
 }
 
 /// The PACKAGE row: the file name and CHOOSE.
@@ -1076,7 +1099,7 @@ fn update_section(ui: &mut egui::Ui) {
 
 fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     if popover_header(ui, "SETUP") {
-        state.setup_open = false;
+        set_setup_open(state, false);
     }
     rule(ui);
     // The body fills the window below its header and scrolls when it is taller (the analog
@@ -1234,7 +1257,8 @@ fn bank_window(ctx: &egui::Context, state: &mut State) {
                 }
             });
         });
-    state.bank_open = state.bank_open && open;
+    // BANK never shows over SETUP: SETUP closes it when it opens, and it stays closed meanwhile.
+    state.bank_open = state.bank_open && open && !state.setup_open;
 }
 
 /// A popover key that sends a switch while it is held.
@@ -1833,6 +1857,57 @@ mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
+    }
+
+    /// SETUP opening closes the screen's wave picker and BANK, by either of its keys (the screen's
+    /// SETUP key and the XT panel's); closing and opening it again brings neither back.
+    #[test]
+    fn opening_setup_closes_the_other_overlays() {
+        let mut s = state();
+        s.native_ui.picker = Some(native_ui::ActivePicker::PcmWave { osc2: false });
+        s.bank_open = true;
+        dispatch(&mut s, vec![NativeAction::ToggleSetup]);
+        assert!(s.setup_open);
+        assert_eq!(s.native_ui.picker, None, "the sample selector closed");
+        assert!(!s.bank_open, "BANK closed");
+        dispatch(&mut s, vec![NativeAction::ToggleSetup]);
+        assert!(!s.setup_open);
+        assert_eq!(s.native_ui.picker, None);
+
+        s.native_ui.picker = Some(native_ui::ActivePicker::MatrixDest { slot: 2, second: true });
+        toggle_setup(&mut s);
+        assert!(s.setup_open && s.native_ui.picker.is_none(), "the XT panel's SETUP key closes it too");
+    }
+
+    /// While SETUP is open the screen is drawn with its overlays locked, so no picker opens (see
+    /// `native_ui::tests::no_picker_opens_while_setup_is_open`), and BANK stays closed.
+    #[test]
+    fn while_setup_is_open_no_overlay_opens() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let mut s = state();
+        let snap = s.hub.snapshot();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let frame = |s: &mut State| {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| screen_area(ui, s, &snap, screen));
+                bank_window(ctx, s);
+            });
+        };
+        toggle_setup(&mut s);
+        s.bank_open = true;
+        frame(&mut s);
+        assert!(s.native_ui.overlays_locked, "the screen is told SETUP is open");
+        assert!(!s.bank_open, "BANK does not open over SETUP");
+        s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
+        assert_eq!(s.native_ui.picker, None);
+
+        toggle_setup(&mut s);
+        frame(&mut s);
+        assert!(!s.native_ui.overlays_locked);
+        s.native_ui.open_picker(native_ui::ActivePicker::PcmWave { osc2: true });
+        assert_eq!(s.native_ui.picker, Some(native_ui::ActivePicker::PcmWave { osc2: true }), "SETUP closed: pickers open again");
     }
 
     /// Issue #2: on macOS the dialog must not be created inside the frame (`make` would attach a sheet

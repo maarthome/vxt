@@ -16,6 +16,30 @@ fn wave(number: u16, name: &str) -> ImportedWave {
     ImportedWave { file: format!("{name}.wav"), staged: number, number, name: name.to_owned(), from: None }
 }
 
+/// The SAVE PRESET… and LOAD PRESET… menus live inside SETUP: closing SETUP, by its key or by its
+/// window, closes them, so opening it again shows neither.
+#[test]
+fn closing_setup_closes_the_sounds_menus() {
+    let button = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(80.0, 20.0));
+    let mut s = state();
+    crate::editor::set_setup_open(&mut s, true);
+    s.sounds.save_menu = Some(button);
+    crate::editor::toggle_setup(&mut s);
+    assert!(!s.setup_open);
+    assert_eq!(s.sounds.save_menu, None, "the SAVE PRESET\u{2026} menu closed with SETUP");
+    crate::editor::toggle_setup(&mut s);
+    assert_eq!(s.sounds.save_menu, None, "and does not come back when SETUP opens again");
+
+    // The header's close key or the window: SETUP's flag drops, the next frame closes the menu.
+    s.sounds.load_menu = Some(button);
+    s.setup_open = false;
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::skin::fonts());
+    let snap = s.hub.snapshot();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| crate::editor::setup_window(ctx, &mut s, &snap));
+    assert_eq!(s.sounds.load_menu, None, "the LOAD PRESET\u{2026} menu closed with SETUP");
+}
+
 #[test]
 fn the_preset_slot_defaults_to_the_selected_user_patch_else_1() {
     assert_eq!(default_slot(None), 1, "no state from the synth yet");

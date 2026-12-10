@@ -263,6 +263,12 @@ impl Sounds {
         self.lock_dialog().as_ref().map(|(dialog, _)| dialog.place())
     }
 
+    /// Close the SAVE PRESET… and LOAD PRESET… menus (SETUP, which holds them, has closed).
+    pub(crate) fn close_menus(&mut self) {
+        self.save_menu = None;
+        self.load_menu = None;
+    }
+
     /// Start an action: the last outcome, the offer and any confirm go.
     fn begin(&mut self) {
         self.note = None;

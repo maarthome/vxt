@@ -191,6 +191,9 @@ pub struct NativeUiState {
     pub picker_search: String,
     /// Currently open inline picker overlay, if any.
     pub picker: Option<ActivePicker>,
+    /// Set by the editor before each frame while SETUP is open: no picker opens, and an open one
+    /// closes (see [`NativeUiState::open_picker`]).
+    pub overlays_locked: bool,
     /// Last raw MIDI packet sent (to avoid duplicating identical consecutive messages).
     last_sent_midi: Vec<u8>,
     /// The engine's state, set by the editor before each frame.
@@ -223,6 +226,7 @@ impl Default for NativeUiState {
             patch_search: String::new(),
             picker_search: String::new(),
             picker: None,
+            overlays_locked: false,
             last_sent_midi: Vec::new(),
             engine: EngineInfo::default(),
             random_amount: random::AMOUNT_DEFAULT,
@@ -245,6 +249,21 @@ impl NativeUiState {
         self.loading_patch
             .filter(|&(_, since)| now.saturating_duration_since(since) < PATCH_LOAD_TIMEOUT)
             .map(|(patch, _)| patch)
+    }
+
+    /// Open `picker` with an empty search, unless the overlays are locked (SETUP is open): then the
+    /// click that asked for it is ignored.
+    pub fn open_picker(&mut self, picker: ActivePicker) {
+        if self.overlays_locked {
+            return;
+        }
+        self.picker_search.clear();
+        self.picker = Some(picker);
+    }
+
+    /// Close every overlay of the screen (the open picker).
+    pub fn close_overlays(&mut self) {
+        self.picker = None;
     }
 
     /// Clear cached state when a new engine starts (e.g. package or card switch).
@@ -402,7 +421,10 @@ pub fn draw(
         Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
     }
 
-    // Inline overlay picker (PCM waveform or MFX list), if open
+    // Inline overlay picker (PCM waveform or MFX list), if open. None shows while SETUP is open.
+    if state.overlays_locked {
+        state.close_overlays();
+    }
     if let Some(picker) = state.picker {
         picker::draw_picker_overlay(&mut child, body_r, state, catalog, picker, &mut actions);
     }
@@ -922,6 +944,65 @@ pub(crate) mod tests {
         frame(&mut st, vec![press(false)]);
         assert!(st.picker.is_none(), "the click picked an entry");
         if source { st.local.matrix[0].source } else { st.local.matrix[0].dest1 }
+    }
+
+    /// One click at `at` on a fresh context, after the pointer has rested there.
+    fn click_at(st: &mut NativeUiState, catalog: &SynthCatalog, at: Pos2) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let _ = draw(ui, screen, st, Some(catalog));
+                });
+            });
+        };
+        frame(st, vec![egui::Event::PointerMoved(at)]);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(st, vec![press(true)]);
+        frame(st, vec![press(false)]);
+    }
+
+    /// While SETUP is open (the editor locks the overlays), a click on the oscillator's wave name
+    /// opens no wave picker, and a picker that was open is gone by the next frame. The same click
+    /// opens it once SETUP is closed.
+    #[test]
+    fn no_picker_opens_while_setup_is_open() {
+        let fresh = || {
+            let (mut st, catalog) = sample_state();
+            set_view(&mut st, Page::Osc, OscSel::One, CosmSel::One);
+            (st, catalog)
+        };
+        // Find the wave name: the spot whose click opens the PCM wave picker. Each try starts
+        // afresh, since a click elsewhere can change the page's state.
+        let spots = (40..440).step_by(6).flat_map(|y| (24..616).step_by(12).map(move |x| Pos2::new(x as f32, y as f32)));
+        let name = spots
+            .into_iter()
+            .find(|&at| {
+                let (mut st, catalog) = fresh();
+                click_at(&mut st, &catalog, at);
+                matches!(st.picker, Some(ActivePicker::PcmWave { osc2: false }))
+            })
+            .expect("a click on the wave name opens the picker");
+
+        let (mut st, catalog) = fresh();
+        st.overlays_locked = true;
+        click_at(&mut st, &catalog, name);
+        assert_eq!(st.picker, None, "the click is ignored while SETUP is open");
+        st.open_picker(ActivePicker::MfxType);
+        assert_eq!(st.picker, None, "nothing opens a picker while SETUP is open");
+
+        st.overlays_locked = false;
+        st.picker = Some(ActivePicker::MfxType);
+        st.overlays_locked = true;
+        click_at(&mut st, &catalog, Pos2::new(5.0, 5.0));
+        assert_eq!(st.picker, None, "an open picker closes while SETUP is open");
+
+        st.overlays_locked = false;
+        click_at(&mut st, &catalog, name);
+        assert_eq!(st.picker, Some(ActivePicker::PcmWave { osc2: false }), "SETUP closed: the click opens it again");
     }
 
     #[test]

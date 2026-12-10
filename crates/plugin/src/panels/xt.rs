@@ -212,7 +212,7 @@ fn extras(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, origin: Pos2) {
     let setup_area = Area::new(EXTRA_X, 150.0, EXTRA_W, 22.0);
     let setup = editor::hit(ui, origin, setup_area, "xt-setup");
     if setup.clicked() {
-        state.setup_open = !state.setup_open;
+        editor::toggle_setup(state);
     }
     let lit = state.setup_open;
     small_button(ui.painter(), origin, setup_area, "SETUP", lit, EXTRA_TEXT);
