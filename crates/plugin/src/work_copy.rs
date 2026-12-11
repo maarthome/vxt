@@ -25,7 +25,9 @@
 //! the pin goes when the delta turns out restored, or after a rebuild that brought everything
 //! back. A rebuild that did not keeps the copy pinned (the samples that failed stay in it).
 //! Switching the V-Card, choosing another package, Reset to factory and later restarts never
-//! rebuild. The editor's SETUP shows what happened ([`Hub::restore_note`]).
+//! rebuild. The host setting again the state the engine was started from is no load at all: the
+//! phase, the copy and the pin stay as they are (see `MachineState::set`). The editor's SETUP
+//! shows what happened ([`Hub::restore_note`]).
 //!
 //! **The pin is saved with the copy** (`WorkCopy::pinned`): once a rebuild is decided the saved
 //! text is the loaded copy marked pinned, so a rebuild that fails, stops part way or never ends
@@ -386,6 +388,9 @@ pub struct WorkCopyState {
     rebuild: Mutex<Rebuild>,
     /// The samples read back from the internal disk, or flagged.
     read_back: Mutex<HubReadBack>,
+    /// Set by a `machine-state` set that is the running engine's state again: the `work-copy`
+    /// set that follows it changes nothing (see `MachineState::set`).
+    same_load: AtomicBool,
     #[cfg(test)]
     record_encodes: AtomicU64,
     #[cfg(test)]
@@ -403,6 +408,11 @@ impl WorkCopyState {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Whether the `machine-state` set just made was the running engine's state again.
+    pub(crate) fn note_same_load(&self, same: bool) {
+        self.same_load.store(same, Ordering::Release);
     }
 
     pub(crate) fn pinned(&self) -> bool {
@@ -936,6 +946,10 @@ impl WorkCopyField {
 
 impl PersistentField<'_, String> for WorkCopyField {
     fn set(&self, text: String) {
+        // The state the engine runs, set again: its copy, the rebuild and the pin stay as they are.
+        if self.hub.work.same_load.swap(false, Ordering::AcqRel) {
+            return;
+        }
         if text.trim().is_empty() {
             self.hub.clear_work_copy();
             return;
@@ -1354,6 +1368,49 @@ mod tests {
             save_error: None,
             renumbered: Vec::new(),
         }))
+    }
+
+    /// The host sets both fields again, as [`loaded`] set them.
+    fn set_again(hub: &Arc<Hub>, text: &str) {
+        MachineState::new(Arc::clone(hub)).set(encode_base64(&[7u8; 32]));
+        WorkCopyField::new(Arc::clone(hub)).set(text.to_owned());
+    }
+
+    /// The host sets the state the engine was started from again (some hosts set it twice when a
+    /// project opens; an undo, an A/B compare): the engine keeps running it, so nothing changes.
+    /// Before the decision the rebuild is still due and the copy still pinned; while the rebuild
+    /// runs its answer is still taken; after a partial rebuild the copy stays pinned, even when
+    /// the text set again is the loaded one, saved unpinned.
+    #[test]
+    fn the_same_state_set_again_changes_nothing() {
+        let text = encode_base64(&copy().encode());
+        let hub = loaded(Some(&copy()));
+        let generation = hub.generation();
+        set_again(&hub, &text);
+        assert_eq!(hub.generation(), generation, "no restart");
+        assert!(hub.work_copy_pinned(), "before the decision");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "the rebuild is still due");
+        let pinned = hub.work_copy_text();
+        set_again(&hub, &text);
+        assert!(hub.work_copy_pinned(), "while the rebuild runs");
+        assert_eq!(hub.work_copy_text(), pinned, "the saved copy stays the pinned one");
+        hub.finish_rebuild(rebuilt(1));
+        assert!(hub.rebuild_note().is_some_and(|n| n.contains("could not be rebuilt")), "the rebuild's answer is taken");
+        set_again(&hub, &text);
+        assert!(hub.work_copy_pinned(), "after a partial rebuild");
+        assert_eq!(hub.work_copy_text(), pinned);
+        assert!(!hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        hub.stop();
+
+        // Another state is a load as any: the engine restarts for it.
+        let hub = loaded(Some(&copy()));
+        let generation = hub.generation();
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[8u8; 32]));
+        assert!(hub.generation() > generation);
+        WorkCopyField::new(Arc::clone(&hub)).set(text);
+        assert!(hub.work_copy_pinned());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()));
+        hub.stop();
     }
 
     /// The delta restored: the copy is not applied, and is no longer kept from the refresher.

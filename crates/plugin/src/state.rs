@@ -86,13 +86,26 @@ impl MachineState {
 
 impl PersistentField<'_, String> for MachineState {
     fn set(&self, text: String) {
+        let decoded = decode_base64(&text);
+        // The state the running engine was started from, set again (some hosts set it twice when
+        // a project opens; an undo, an A/B compare): the engine keeps running as it is, so its
+        // work copy, the rebuild and the pin stay as they are, and the `work-copy` set that
+        // follows is passed over.
+        let same = decoded.as_ref().is_ok_and(|delta| self.hub.runs_state(delta));
+        self.hub.work.note_same_load(same);
+        if same {
+            if let Ok(delta) = &decoded {
+                self.hub.offer_restore(delta);
+            }
+            return;
+        }
         // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
         self.hub.clear_work_copy();
         // The engine start this load brings is the one that may rebuild the work.
         self.hub.note_host_load();
-        match decode_base64(&text) {
+        match decoded {
             Ok(delta) if delta.is_empty() => {
                 // No delta, but the card was restored just before (`card` sorts before this field:
                 // the host restores fields in key order, see `Hub::prefer_card`). The engine must
@@ -529,6 +542,12 @@ impl Hub {
                 hub.run_refresh(Instant::now());
             }
         });
+    }
+
+    /// Whether an engine runs that was started from `delta` (not empty): setting it again
+    /// restarts nothing.
+    pub(crate) fn runs_state(&self, delta: &[u8]) -> bool {
+        !delta.is_empty() && self.has_engine() && self.saved.applied_is(delta)
     }
 
     /// The host gave the plugin a saved state: restore the engine from it now if it runs another
