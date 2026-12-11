@@ -924,15 +924,27 @@ impl Hub {
     /// The refresher's work on the copy, each tick (at `now`): the rebuild (send it once due, take
     /// its answer), then the read-back. Never on a host callback.
     pub(crate) fn tend_work_copy(&self, now: Instant) {
-        let running = matches!(lock(&self.work.rebuild).phase, Phase::Running { .. });
-        if running {
-            if let Some(result) = self.take_flow(Owner::Hub) {
-                self.finish_rebuild(result);
-            }
-        } else if let Some(copy) = self.rebuild_due() {
+        if !self.take_rebuild_answer()
+            && let Some(copy) = self.rebuild_due()
+        {
             self.send_rebuild(copy);
         }
         self.tend_read_back(now);
+    }
+
+    /// While a rebuild runs, take its answer if it came, and finish the rebuild with it
+    /// ([`Hub::finish_rebuild`]). Only an answer of the engine running now is taken (see
+    /// [`Hub::take_flow`]). Whether a rebuild was running. The refresher's tend calls it, and so
+    /// does a release after a long deactivation, before its refresh: the refresher does not tend
+    /// while the plugin is parked.
+    pub(crate) fn take_rebuild_answer(&self) -> bool {
+        if !matches!(lock(&self.work.rebuild).phase, Phase::Running { .. }) {
+            return false;
+        }
+        if let Some(result) = self.take_flow(Owner::Hub) {
+            self.finish_rebuild(result);
+        }
+        true
     }
 
     /// Send the rebuild [`Hub::rebuild_due`] decided, to the engine it was decided for. With that
@@ -1443,12 +1455,12 @@ mod tests {
 
     const REASON: &str = "snapshot format version 9, this build is version 8";
 
-    #[allow(clippy::unnecessary_wraps, reason = "as `rebuild_due_with` takes the engine's report")]
     /// `copy` as a decision to rebuild leaves it: pinned in the saved text, and so as offered.
     fn pinned(copy: WorkCopy) -> WorkCopy {
         WorkCopy { pinned: true, ..copy }
     }
 
+    #[allow(clippy::unnecessary_wraps, reason = "as `rebuild_due_with` takes the engine's report")]
     fn fresh() -> Option<RestoreReport> {
         Some(RestoreReport::Fresh(REASON.into()))
     }
@@ -1754,6 +1766,31 @@ mod tests {
         hub.saved.note_change();
         hub.run_refresh(std::time::Instant::now());
         assert_eq!(*hub.saved_state_text(), encode_base64(&[9u8; 32]), "refreshes are kept again");
+        hub.stop();
+    }
+
+    /// A rebuild that answered while the plugin was parked (the refresher does not tend then):
+    /// the release finishes it before its refresh, so it keeps the rebuilt machine's delta, and
+    /// the start on reactivation restores that and rebuilds nothing.
+    #[test]
+    fn a_rebuild_answered_while_parked_is_kept_by_the_release() {
+        let rebuilt_machine = [9u8; 32];
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "decided, and running");
+        hub.plant_flow_answer(Owner::Hub, rebuilt(0));
+        *lock(&hub.saved.stand_in) = Some(rebuilt_machine.to_vec());
+        hub.park_for(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        while hub.has_engine() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the parked engine was not released");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!hub.rebuild_pending(), "the release took the answer: the rebuild finished");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&rebuilt_machine), "the release keeps the rebuilt machine's delta");
+        *lock(&hub.saved.stand_in) = None;
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert!(hub.saved.applied_is(&rebuilt_machine), "the restart starts from it");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "no rebuild on reactivation");
         hub.stop();
     }
 

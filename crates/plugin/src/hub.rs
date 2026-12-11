@@ -460,6 +460,11 @@ impl Hub {
         if self.park_generation.load(Ordering::Acquire) != generation || self.saved.is_stopping() {
             return;
         }
+        // A rebuild that answered while the plugin was parked is finished first (the refresher
+        // does not tend then): the refresh below then keeps the rebuilt machine. Left running,
+        // the guard would keep nothing, the engine holding the work would go, and the next start
+        // would rebuild it all again.
+        self.take_rebuild_answer();
         // Take the newest state while the engine still runs, if it changed since the last delta.
         if self.saved.is_dirty() {
             self.run_refresh(Instant::now());
@@ -1137,6 +1142,15 @@ impl Hub {
 
     fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
         self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An answer for `owner` from the engine running now, waiting to be taken (tests only).
+    #[cfg(test)]
+    pub(crate) fn plant_flow_answer(&self, owner: Owner, answer: FlowResult) {
+        let mut routed = lock(&self.flows);
+        routed.sync(self.generation());
+        routed.sent(owner);
+        routed.arrived(answer);
     }
 
     /// Run `step` once, when a host load or a reset reaches the point `name` (tests only).
