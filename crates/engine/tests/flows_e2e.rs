@@ -1290,3 +1290,40 @@ fn restore_work_refuses_another_os_or_layout() {
         assert_eq!(info(&mut rig).user_waves, disk_before.user_waves, "the disk as it was");
     }
 }
+
+/// Saved work with an edit in progress (the copy says the project was saved, the edit buffer is
+/// edited, every sample comes back): Save Project ends the rebuild, and the edit buffer is still
+/// the saved edit, marked edited, after the OS's DISK screens.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn restore_work_keeps_the_edit_through_save_project() {
+    let Some(env) = env("restore_work_saved_edit") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+    let (mut copy, slot, edit_note) = work_on_patch_18(&env, &mut rep);
+    copy.project_saved = true;
+
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let r = restore(&mut rig, &mut rep, copy.clone(), "1");
+    let disk = info(&mut rig);
+    let xt = &rig.m.board.xt_ram;
+    let edit = synth_state::edit_buffer(xt).expect("edit buffer");
+    say!(
+        rep,
+        "[1] sample RAM 225+: {:?}; disk user waves {:?}; edit buffer mark {}, {} bytes differ from the saved edit",
+        rig.ram_waves(225),
+        disk.user_waves.iter().map(|w| &w.file_name).collect::<Vec<_>>(),
+        edit[0],
+        edit.iter().zip(&moved(&rig, copy.edit_buffer, 226, 225)).filter(|(a, b)| a != b).count()
+    );
+    assert_eq!((r.patches, r.samples, r.remapped, r.failed.len(), r.saved, r.save_error.as_deref()), (1, 1, 2, 0, true, None));
+    assert_eq!(disk.user_waves.iter().map(|w| w.number).collect::<Vec<_>>(), [225], "Save Project wrote the sample");
+    assert!(synth_state::user_slot(xt, usize::from(WORK_PATCH)) == Some(moved(&rig, slot, 226, 225)), "slot 018 is the saved one");
+    assert!(edit == moved(&rig, copy.edit_buffer, 226, 225), "the edit buffer is the saved edit, marked edited");
+    let note = rig.note();
+    say!(rep, "[1] note: RMS {:.4}, pitch {:.1} Hz (the edit: {:.1} Hz)", rms(&note), pitch(&note), pitch(&edit_note));
+    assert!((1200.0 * (pitch(&note) / pitch(&edit_note)).log2()).abs() < 20.0, "it is the edit that plays");
+}

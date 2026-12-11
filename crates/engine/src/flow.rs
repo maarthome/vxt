@@ -175,6 +175,8 @@ pub struct WorkRestore {
     pub failed: Vec<(String, String)>,
     /// Whether Save Project ran and succeeded.
     pub saved: bool,
+    /// Why Save Project failed, when it was run and did not succeed.
+    pub save_error: Option<String>,
 }
 
 /// A sample [`FlowRequest::ImportSamples`] imported.
@@ -1089,7 +1091,7 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
         let mut copy = copy;
         let mut samples = std::mem::take(&mut copy.samples);
         samples.sort_by_key(|s| s.number);
-        let mut report = WorkRestore { patches: 0, samples: 0, remapped: 0, failed: Vec::new(), saved: false };
+        let mut report = WorkRestore { patches: 0, samples: 0, remapped: 0, failed: Vec::new(), saved: false, save_error: None };
         let mut room = synth_state::sample_memory_free(xt).unwrap_or(disk::SAMPLE_MEMORY_BYTES);
         let (mut files, mut sent) = (Vec::new(), Vec::new());
         for s in samples {
@@ -1174,9 +1176,18 @@ fn restore_patches() -> Vec<Step> {
             }
         }
         r.report.patches = r.copy.slots.len();
-        let patch = r.copy.current_patch;
+        Ok(edit_back(r.copy.current_patch, &r.copy.edit_buffer, restore_save))
+    })]
+}
+
+/// Select `patch` and put its edit buffer back as `edit` (through the slot when it differs from the
+/// slot's body, see [`restore_patches`]), then go on with `next`. Fails when the edit buffer is not
+/// `edit` afterwards.
+fn edit_back(patch: u16, edit: &[u8; BODY_LEN], next: fn() -> Vec<Step>) -> Vec<Step> {
+    let edit = *edit;
+    vec![then(move |ctx, m, _| {
+        let xt = &mut m.board.xt_ram;
         let stored = synth_state::user_slot(xt, usize::from(patch)).ok_or(DiskError::BadSlot(patch))?;
-        let edit = r.copy.edit_buffer;
         let through_slot = edit[1..] != stored[1..];
         if through_slot && !synth_state::write_user_slot(xt, usize::from(patch), &edit) {
             return Err(DiskError::BadSlot(patch));
@@ -1218,33 +1229,54 @@ fn restore_patches() -> Vec<Step> {
                 if !synth_state::write_edit_mark(xt, edit[0]) || synth_state::edit_buffer(xt) != Some(edit) {
                     return Err(DiskError::Screen(format!("the edit buffer of patch {:03} put back", patch + 1)));
                 }
-                Ok(restore_save())
+                Ok(next())
             }),
         ])
     })]
 }
 
 /// Save Project when the copy says the work was saved and every sample came back; a save that
-/// fails leaves the work unsaved in memory, as an unsaved copy would.
+/// fails leaves the work unsaved in memory, as an unsaved copy would, and its reason goes in the
+/// reply. Either way the edit buffer is checked afterwards ([`edit_after_save`]).
 fn restore_save() -> Vec<Step> {
     vec![then(|ctx, _, _| {
         let r = ctx.restore.as_ref().ok_or(DiskError::Internal)?;
         if !r.copy.project_saved || !r.report.failed.is_empty() {
             return Ok(vec![restore_reply()]);
         }
-        ctx.recover = Some(Box::new(|_, _, _| vec![restore_reply()]));
+        ctx.recover = Some(Box::new(|ctx, _, error| {
+            if let Some(r) = ctx.restore.as_mut() {
+                r.report.save_error = Some(error.to_string());
+            }
+            vec![edit_after_save()]
+        }));
         let mut steps = save_room();
         steps.extend(save_screens());
-        steps.push(then(|ctx, m, _| {
+        steps.push(then(|ctx, _, _| {
             ctx.recover = None;
-            let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
-            r.report.saved = true;
-            // Save Project may clear the edit buffer's mark: keep it as saved.
-            let _ = synth_state::write_edit_mark(&mut m.board.xt_ram, r.copy.edit_buffer[0]);
-            Ok(vec![restore_reply()])
+            ctx.restore.as_mut().ok_or(DiskError::Internal)?.report.saved = true;
+            Ok(vec![edit_after_save()])
         }));
         Ok(steps)
     })]
+}
+
+/// After Save Project (done or failed): the OS's DISK screens must not have changed the edit
+/// buffer. Only its mark changed: the mark is written back. Its body changed: it is put back
+/// through the slot again, and the flow fails if even that does not hold (it never reports a
+/// rebuild whose edit is lost).
+fn edit_after_save() -> Step {
+    then(|ctx, m, _| {
+        let r = ctx.restore.as_ref().ok_or(DiskError::Internal)?;
+        let (patch, edit) = (r.copy.current_patch, r.copy.edit_buffer);
+        let xt = &mut m.board.xt_ram;
+        let now = synth_state::edit_buffer(xt).ok_or(DiskError::Internal)?;
+        if now[1..] == edit[1..] {
+            let _ = synth_state::write_edit_mark(xt, edit[0]);
+            return Ok(vec![restore_reply()]);
+        }
+        Ok(edit_back(patch, &edit, || vec![restore_reply()]))
+    })
 }
 
 /// The reply of [`FlowRequest::RestoreWork`].
