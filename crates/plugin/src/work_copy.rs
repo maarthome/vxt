@@ -1482,25 +1482,39 @@ mod tests {
         hub.stop();
     }
 
-    /// The host deactivates the plugin during the fresh boot, before the rebuild is decided (the
-    /// refresher does not tend the copy while parked), for longer than the grace period: the
-    /// release takes one more refresh, which reads the fresh boot. That capture must not replace
-    /// the host's delta: a host save meanwhile gets the host's delta with the copy, and the
-    /// restart on reactivation starts from the host's delta again, so it is fresh again and the
-    /// rebuild is still due. (No OS boots in this test: the release's capture is given.)
+    /// A capture that reads the fresh boot before the rebuild is decided is not kept: a host save
+    /// meanwhile gets the host's delta with the loaded copy.
     #[test]
     fn a_capture_before_the_decision_keeps_the_hosts_delta() {
         let host = [7u8; 32];
         let hub = loaded(Some(&copy()));
-        hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch());
+        assert!(!hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch()));
         assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
         assert_eq!(*hub.work_copy_text(), encode_base64(&copy().encode()), "and the loaded copy");
+        hub.stop();
+    }
+
+    /// The host deactivates the plugin during the fresh boot, before the rebuild is decided (the
+    /// refresher does not tend the copy while parked), for longer than the grace period: the
+    /// release takes one more refresh, which reads the fresh boot (a stand-in capture: no OS
+    /// boots in unit tests), then makes the newest delta the next start's. That refresh keeps
+    /// nothing, so the restart on reactivation starts from the host's delta again: fresh again,
+    /// and the rebuild is still due.
+    #[test]
+    fn a_release_before_the_decision_keeps_the_hosts_delta() {
+        let host = [7u8; 32];
+        let hub = loaded(Some(&copy()));
+        *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
+        hub.saved.note_change();
         hub.park_for(std::time::Duration::from_millis(50));
         let start = std::time::Instant::now();
         while hub.has_engine() {
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "the parked engine was not released");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(hub.saved.is_dirty(), "the release's refresh was asked, and kept nothing");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        *lock(&hub.saved.stand_in) = None;
         hub.ensure_package(Path::new(crate::hub::tests::MISSING));
         assert!(hub.saved.applied_is(&host), "the restart starts from the host's delta");
         assert!(hub.work_copy_pinned());

@@ -240,6 +240,10 @@ pub struct SavedState {
     turn: Mutex<()>,
     refresher_started: AtomicBool,
     stopping: AtomicBool,
+    /// A delta every capture gives, standing in for a booted engine's (no OS boots in unit
+    /// tests): set, a refresh captures it whether or not an engine is ready.
+    #[cfg(test)]
+    pub(crate) stand_in: Mutex<Option<Vec<u8>>>,
 }
 
 impl SavedState {
@@ -474,9 +478,21 @@ impl Hub {
     /// work copy read from the same capture (see `work_copy`). Blocks for up to `timeout`, so only
     /// the refresher and the flush helper call it, never a host callback.
     pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
+        #[cfg(test)]
+        if let Some(delta) = SavedState::lock(&self.saved.stand_in).clone() {
+            return self.take_delta_from(|| Ok((delta, StateTiming::default(), None)));
+        }
         let Some(requester) = self.ready_requester() else {
             return Refresh::NotReady;
         };
+        self.take_delta_from(|| requester.request_work(timeout))
+    }
+
+    /// [`Hub::take_delta`] from a ready engine's `capture`.
+    fn take_delta_from(
+        &self,
+        capture: impl FnOnce() -> Result<(Vec<u8>, StateTiming, Option<vxt_engine::PatchPart>), StateError>,
+    ) -> Refresh {
         // The machine before the rebuild is decided is no state to keep (see `keep_capture`):
         // asked again, like a busy engine, once the decision is made.
         if self.rebuild_pending() {
@@ -484,7 +500,7 @@ impl Hub {
         }
         // Read before the capture: a reset or a load after it keeps its work copy.
         let epoch = self.work.epoch();
-        match requester.request_work(timeout) {
+        match capture() {
             Ok((delta, timing, part)) => {
                 if self.keep_capture(&delta, part.as_ref(), epoch) { Refresh::Taken(timing) } else { Refresh::Busy }
             }
