@@ -905,6 +905,20 @@ pub fn edit_buffer(xt_ram: &[u8]) -> Option<[u8; BODY_LEN]> {
     xt_ram.get(EDIT_BUFFER..EDIT_BUFFER + BODY_LEN)?.try_into().ok()
 }
 
+/// Set the OS's "edited" mark of the temporary patch (byte 0 of the edit buffer; 0 = unedited).
+/// Only the mark: what the OS plays is not changed by writing the edit buffer (it plays a patch as
+/// it loads it from a slot). `false`, writing nothing, if `xt_ram` is too small.
+#[must_use]
+pub fn write_edit_mark(xt_ram: &mut [u8], mark: u8) -> bool {
+    match xt_ram.get_mut(EDIT_BUFFER) {
+        Some(b) => {
+            *b = mark;
+            true
+        }
+        None => false,
+    }
+}
+
 /// User patch `slot` (0-based) as a body in RAM layout. `None` past the last slot or the end of `xt_ram`.
 #[must_use]
 pub fn user_slot(xt_ram: &[u8], slot: usize) -> Option<[u8; BODY_LEN]> {

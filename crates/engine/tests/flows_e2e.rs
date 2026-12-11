@@ -33,10 +33,11 @@ use vxt_engine::disk::{
     AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, PatchSource, ProjectFile,
     WaveNumbers,
 };
-use vxt_engine::flow::{FlowFinished, FlowReply, FlowRequest, FlowRunner};
+use vxt_engine::flow::{FlowFinished, FlowReply, FlowRequest, FlowRunner, WorkRestore};
 use vxt_engine::patch_waves::PatchLayout;
 use vxt_engine::screen::ScreenText;
 use vxt_engine::synth_state;
+use vxt_engine::{SampleFile, WorkCopy};
 
 const CPU_HZ: u64 = machine::dsp::CPU_HZ;
 /// Emulated time per chunk: about the engine's (200 000 cycles).
@@ -987,4 +988,305 @@ fn project_round_trip_keeps_the_edited_wave() {
     let disk = info(&mut rig);
     say!(rep, "[7] internal disk user waves: {:?}", disk.user_waves.iter().map(|w| &w.file_name).collect::<Vec<_>>());
     assert!(disk.user_waves.iter().any(|w| w.number == n), "Save Project wrote {n}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// RestoreWork
+
+/// A sine at `hz` for `secs`, mono 16-bit at 44.1 kHz, at half scale.
+fn sine(hz: f64, secs: f64) -> Vec<u8> {
+    let n = (secs * 44_100.0) as usize;
+    let samples = (0..n)
+        .map(|i| ((i as f64 * hz / 44_100.0 * std::f64::consts::TAU).sin() * 0.5 * 2_147_483_647.0) as i32 & !0xFFFF)
+        .collect();
+    vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples })
+}
+
+/// The patch the work copies below are made on (0-based: patch 018).
+const WORK_PATCH: u16 = 17;
+
+/// The work a user leaves on a fresh boot, as the state capture would copy it: two samples imported
+/// (225 "Other", 226 "Restore", a 440 Hz sine), patch 018's slot written with OSC 1 of zone 0 on
+/// PCM wave 226, then the patch selected and edited further (OSC 2, MFX, chorus and reverb off), so
+/// the edit buffer is marked edited and differs from the slot. The copy keeps the file of 226 only
+/// (225 is a sample the plugin has no file for). Returns the copy, the slot body and the edit's note.
+fn work_on_patch_18(env: &Env, rep: &mut Report) -> (WorkCopy, [u8; vxt_engine::p00::BODY_LEN], Vec<[i32; 2]>) {
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let base = rig.m.board.xt_ram.clone();
+    let tone = sine(440.0, 2.0);
+    let files = vec![
+        AudioFile { name: "Other.wav".into(), bytes: sine(220.0, 1.0) },
+        AudioFile { name: "Restore.wav".into(), bytes: tone.clone() },
+    ];
+    let (done, ..) = rig.flow(FlowRequest::ImportSamples(files), rep);
+    say!(rep, "[work] ImportSamples: {}", describe(&done.result));
+    let Ok(FlowReply::Imported(waves)) = &done.result else { panic!("import failed") };
+    assert_eq!(waves.iter().map(|w| w.number).collect::<Vec<_>>(), [225, 226]);
+
+    rig.select(WORK_PATCH);
+    rig.midi(&synth_state::dt1_u7(synth_state::addr_zone(0, 0x12), 1), 100);
+    rig.midi(&synth_state::dt1_nib4_u16(synth_state::addr_zone(0, 0x28), 226), 300);
+    let mut slot = synth_state::edit_buffer(&rig.m.board.xt_ram).expect("edit buffer");
+    slot[0] = 0;
+    assert!(synth_state::write_user_slot(&mut rig.m.board.xt_ram, usize::from(WORK_PATCH), &slot));
+    rig.select(WORK_PATCH);
+    rig.midi(&synth_state::dt1_u7(synth_state::addr_zone(0, 0x11 + 0x34), 0), 100);
+    for addr in [[0x10, 0x00, 0x00, 0x1D], [0x10, 0x00, 0x00, 0x1E], [0x10, 0x00, 0x00, 0x1F], [0x10, 0x00, 0x50, 0x00], [0x10, 0x00, 0x60, 0x00]] {
+        rig.midi(&synth_state::dt1_u7(addr, 0), 60);
+    }
+    let note = rig.note();
+    let xt = &rig.m.board.xt_ram;
+    let edit = synth_state::edit_buffer(xt).expect("edit buffer");
+    let copy = WorkCopy {
+        current_patch: synth_state::current_patch(xt).expect("current patch"),
+        edit_buffer: edit,
+        edited: edit[0] != 0,
+        project_saved: false,
+        slots: synth_state::changed_slots(xt, &base),
+        samples: vec![SampleFile { number: 226, os_name: "Restore".into(), file_name: "Restore.wav".into(), edited: true, bytes: tone }],
+    };
+    say!(
+        rep,
+        "[work] patch {:03}, edit buffer marked {}, {} bytes differ from the slot; slots {:?}; the edit's note RMS {:.4}, pitch {:.1} Hz",
+        copy.current_patch + 1,
+        edit[0],
+        edit.iter().zip(&slot).filter(|(a, b)| a != b).count(),
+        copy.slots.iter().map(|s| s.0).collect::<Vec<_>>(),
+        rms(&note),
+        pitch(&note)
+    );
+    assert_eq!((copy.current_patch, copy.edited), (WORK_PATCH, true));
+    assert_eq!(copy.slots, [(WORK_PATCH, slot)], "only the written slot differs from the boot");
+    assert_ne!(edit[1..], slot[1..], "the edit buffer differs from the slot");
+    (copy, slot, note)
+}
+
+/// Run `RestoreWork` on `rig` and return its reply.
+fn restore(rig: &mut Rig, rep: &mut Report, copy: WorkCopy, phase: &str) -> WorkRestore {
+    let (done, secs, wall) = rig.flow(FlowRequest::RestoreWork(Box::new(copy)), rep);
+    say!(rep, "[{phase}] RestoreWork: {} ({secs:.1} s, {wall:.1} s wall)", describe(&done.result));
+    assert_eq!(done.select, None, "the flow selects the patch itself");
+    match done.result {
+        Ok(FlowReply::WorkRestored(r)) => r,
+        other => panic!("restore failed: {other:?}"),
+    }
+}
+
+/// `body` with its waves moved as the samples came back: `from` → `to`.
+fn moved(rig: &Rig, mut body: [u8; vxt_engine::p00::BODY_LEN], from: u16, to: u16) -> [u8; vxt_engine::p00::BODY_LEN] {
+    let layout = PatchLayout::from_xt_ram(&rig.m.board.xt_ram).expect("layout");
+    layout.remap_waves(&mut body, &BTreeMap::from([(from, to)]));
+    body
+}
+
+/// A copy with patch 018's written slot and its edit on sample 226 comes back on a fresh boot that
+/// already holds another sample at 225: the sample is imported (at 226, or remapped), the slot and
+/// the edit buffer (with its edited mark) equal the saved ones, patch 018 is selected and the
+/// edit plays.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn restore_work_rebuilds_slots_samples_and_the_edit() {
+    let Some(env) = env("restore_work") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+    let (copy, slot, edit_note) = work_on_patch_18(&env, &mut rep);
+
+    // A fresh boot with one other sample at 225.
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let (done, ..) = rig.flow(FlowRequest::ImportSamples(vec![AudioFile { name: "Before.wav".into(), bytes: sine(330.0, 1.0) }]), &mut rep);
+    let Ok(FlowReply::Imported(waves)) = &done.result else { panic!("import failed") };
+    assert_eq!(waves[0].number, 225);
+
+    let r = restore(&mut rig, &mut rep, copy.clone(), "1");
+    let ram = rig.ram_waves(225);
+    say!(rep, "[1] sample RAM 225+: {ram:?}; current patch {:?}", synth_state::current_patch(&rig.m.board.xt_ram));
+    let (&n, _) = ram.iter().find(|(_, name)| name.ends_with("Restore")).expect("the sample came back");
+    assert_eq!((r.patches, r.samples, r.failed.len(), r.saved), (1, 1, 0, false));
+    assert_eq!(r.remapped, if n == 226 { 0 } else { 2 }, "wave 226 moved in the slot and the edit buffer, if at all");
+    assert_eq!(ram.get(&225).map(String::as_str), Some("*Before"), "the sample already there is kept");
+    let xt = &rig.m.board.xt_ram;
+    assert_eq!(synth_state::current_patch(xt), Some(WORK_PATCH), "patch 018 is selected");
+    assert!(synth_state::user_slot(xt, usize::from(WORK_PATCH)) == Some(moved(&rig, slot, 226, n)), "slot 018 is the saved one");
+    let edit = moved(&rig, copy.edit_buffer, 226, n);
+    assert!(synth_state::edit_buffer(xt) == Some(edit), "the edit buffer is the saved one, marked edited");
+
+    let note = rig.note();
+    say!(
+        rep,
+        "[1] note: RMS {:.4}, pitch {:.1} Hz (the edit before: RMS {:.4}, pitch {:.1} Hz)",
+        rms(&note),
+        pitch(&note),
+        rms(&edit_note),
+        pitch(&edit_note)
+    );
+    assert!(rms(&note) > 1e-4, "a note plays");
+    assert!((1200.0 * (pitch(&note) / pitch(&edit_note)).log2()).abs() < 20.0, "it is the edit that plays");
+    rig.run_ms(2000);
+    assert!(synth_state::edit_buffer(&rig.m.board.xt_ram) == Some(edit), "the OS keeps the edit buffer and its mark");
+}
+
+/// A damaged WAV in the copy is reported in `failed` and skipped; the other sample still comes
+/// back (at 225 on an empty boot, so the patches are remapped from 226) and the patches are
+/// written. Save Project does not run, though the copy says the work was saved. Then an import
+/// that fails part way (no room on the disk to stage the sample) does not stop the rebuild either.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn restore_work_reports_a_sample_that_will_not_import() {
+    let Some(env) = env("restore_work_damaged") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+    let (mut copy, slot, _) = work_on_patch_18(&env, &mut rep);
+    let mut damaged = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+    damaged.extend_from_slice(&[0xAB; 40]);
+    copy.samples.insert(0, SampleFile { number: 230, os_name: "Broken".into(), file_name: "Broken.wav".into(), edited: true, bytes: damaged });
+    copy.project_saved = true;
+
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let r = restore(&mut rig, &mut rep, copy.clone(), "1");
+    let ram = rig.ram_waves(225);
+    say!(rep, "[1] failed {:?}; sample RAM 225+: {ram:?}", r.failed);
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(r.failed[0].0, "Broken.wav");
+    assert!(!r.failed[0].1.is_empty(), "with a reason");
+    assert_eq!((r.patches, r.samples, r.remapped, r.saved), (1, 1, 2, false));
+    assert_eq!(ram, BTreeMap::from([(225, "*Restore".to_owned())]), "226 came back at 225");
+    let xt = &rig.m.board.xt_ram;
+    assert!(synth_state::user_slot(xt, usize::from(WORK_PATCH)) == Some(moved(&rig, slot, 226, 225)), "slot 018 is written, on 225");
+    assert!(synth_state::edit_buffer(xt) == Some(moved(&rig, copy.edit_buffer, 226, 225)), "the edit buffer is back, on 225");
+    let note = rig.note();
+    say!(rep, "[1] note: RMS {:.4}, pitch {:.1} Hz", rms(&note), pitch(&note));
+    assert!(rms(&note) > 1e-4, "a note plays");
+    let disk = info(&mut rig);
+    assert!(disk.user_waves.is_empty(), "Save Project did not run: {:?}", disk.user_waves);
+
+    // An import that fails on the way (the disk too full to stage the sample): the sample is
+    // reported with the import's error, the disk is as before, and the patches are written all
+    // the same, on the saved number.
+    let mut rig = Rig::load(&env.snap);
+    rig.run_ms(500);
+    let free = info(&mut rig).free_bytes;
+    let junk = AudioFile { name: "Junk.wav".into(), bytes: saw(55.0, (free as f64 - 100_000.0) / 88_200.0, 44_100, 1, 16) };
+    let staged = rig.disk(DiskRequest::StageWaves { files: vec![junk], numbers: WaveNumbers::Keep(vec![900]) });
+    let full = info(&mut rig);
+    say!(rep, "[2] junk staged to fill the disk: {:?}; free {} B", staged.map(|_| "ok"), full.free_bytes);
+    copy.samples.remove(0);
+    let r = restore(&mut rig, &mut rep, copy.clone(), "2");
+    say!(rep, "[2] failed {:?}; sample RAM 225+: {:?}", r.failed, rig.ram_waves(225));
+    assert_eq!(r.failed.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["Restore.wav"]);
+    assert_eq!((r.patches, r.samples, r.remapped, r.saved), (1, 0, 0, false));
+    assert!(rig.ram_waves(225).is_empty(), "no sample came in");
+    let after = info(&mut rig);
+    assert_eq!((after.free_bytes, &after.user_waves), (full.free_bytes, &full.user_waves), "the disk is as it was");
+    let xt = &rig.m.board.xt_ram;
+    assert_eq!(synth_state::current_patch(xt), Some(WORK_PATCH));
+    assert!(synth_state::user_slot(xt, usize::from(WORK_PATCH)) == Some(slot), "slot 018 is written, on 226");
+    assert!(synth_state::edit_buffer(xt) == Some(copy.edit_buffer), "the edit buffer is back, on 226");
+}
+
+/// Save Project ends the rebuild only when the copy says the work was saved: then the internal
+/// project holds the samples (and the OS marks them saved); otherwise the disk is left as it was
+/// and the samples stay unsaved in memory.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn restore_work_saves_only_when_the_work_was_saved() {
+    let Some(env) = env("restore_work_saved") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+    for project_saved in [true, false] {
+        let phase = if project_saved { "saved" } else { "unsaved" };
+        let mut rig = Rig::load(&env.snap);
+        rig.run_ms(500);
+        let xt = &rig.m.board.xt_ram;
+        let copy = WorkCopy {
+            current_patch: synth_state::current_patch(xt).expect("current patch"),
+            edit_buffer: synth_state::edit_buffer(xt).expect("edit buffer"),
+            edited: false,
+            project_saved,
+            slots: Vec::new(),
+            samples: vec![
+                SampleFile { number: 225, os_name: "Kept A".into(), file_name: "a.wav".into(), edited: false, bytes: sine(440.0, 1.0) },
+                SampleFile { number: 226, os_name: "Kept B".into(), file_name: "b.wav".into(), edited: false, bytes: sine(550.0, 1.0) },
+            ],
+        };
+        let before = info(&mut rig);
+        let r = restore(&mut rig, &mut rep, copy, phase);
+        let disk = info(&mut rig);
+        let on_disk: Vec<&str> = disk.user_waves.iter().map(|w| w.file_name.as_str()).collect();
+        say!(rep, "[{phase}] sample RAM 225+: {:?}; internal disk user waves {on_disk:?}", rig.ram_waves(225));
+        assert_eq!((r.patches, r.samples, r.remapped, r.failed.len()), (0, 2, 0, 0));
+        assert_eq!(r.saved, project_saved);
+        if project_saved {
+            assert_eq!(on_disk, ["225 Kept A.wav", "226 Kept B.wav"], "the internal project lists the samples");
+            assert_eq!(rig.ram_waves(225), BTreeMap::from([(225, "Kept A".to_owned()), (226, "Kept B".to_owned())]), "saved");
+        } else {
+            assert_eq!(disk.user_waves, before.user_waves, "Save Project did not run");
+            assert_eq!(rig.ram_waves(225), BTreeMap::from([(225, "*Kept A".to_owned()), (226, "*Kept B".to_owned())]), "unsaved");
+        }
+    }
+}
+
+/// `RestoreWork` refuses, with nothing changed, when the running OS is not the V-Synth OS, and when
+/// the OS keeps its patches in a layout the plugin does not know. Both are made by damaging the
+/// OS's descriptor table for the flow's first poll only (the check runs then), and putting it back.
+#[test]
+#[ignore = "needs the user's OS snapshot; see the module docs"]
+fn restore_work_refuses_another_os_or_layout() {
+    let Some(env) = env("restore_work_refused") else {
+        eprintln!("skipped: set VXT_STOCK_SNAP, VXT_JAYB and VXT_E2E_OUT");
+        return;
+    };
+    let mut rep = Report::new(&env);
+    // Descriptors are 12 bytes, by parameter id, from 0x897A_167C (see `synth_state`); byte 2 is
+    // the width. Patch Name char 0 (0x0103) tells the V-Synth OS; 0x02BB is OSC 1's wave number.
+    let table = 0x897A_167C_usize - 0x8800_0000;
+    for (what, pid, ids) in [("another OS", 0x0103, 1), ("an unknown layout", 0x02BB, 8)] {
+        let mut rig = Rig::load(&env.snap);
+        rig.run_ms(500);
+        let base = rig.m.board.xt_ram.clone();
+        let disk_before = info(&mut rig);
+        let xt = &rig.m.board.xt_ram;
+        let copy = WorkCopy {
+            current_patch: WORK_PATCH,
+            edit_buffer: synth_state::user_slot(xt, 0).expect("slot"),
+            edited: true,
+            project_saved: true,
+            slots: vec![(WORK_PATCH, synth_state::user_slot(xt, 0).expect("slot"))],
+            samples: vec![SampleFile { number: 225, os_name: "No".into(), file_name: "no.wav".into(), edited: true, bytes: sine(440.0, 1.0) }],
+        };
+        let range = table + pid * 12..table + (pid + ids) * 12;
+        let kept = rig.m.board.xt_ram[range.clone()].to_vec();
+        for id in 0..ids {
+            rig.m.board.xt_ram[table + (pid + id) * 12 + 2] = 0;
+        }
+        rig.flows.submit(DiskTarget::internal(), FlowRequest::RestoreWork(Box::new(copy)));
+        let first = rig.flows.poll(&mut rig.m);
+        rig.m.board.xt_ram[range].copy_from_slice(&kept);
+        let done = match first {
+            Some(done) => done,
+            None => loop {
+                if let Some(done) = rig.flows.poll(&mut rig.m) {
+                    break done;
+                }
+                rig.chunk();
+            },
+        };
+        for line in rig.flows.take_trace() {
+            rep.say(&format!("    {line}"));
+        }
+        say!(rep, "[{what}] RestoreWork: {}", describe(&done.result));
+        assert!(matches!(done.result, Err(DiskError::NotVSynth)), "refused");
+        let xt = &rig.m.board.xt_ram;
+        assert!(synth_state::changed_slots(xt, &base).is_empty(), "no slot written");
+        assert!(rig.ram_waves(1).is_empty(), "no sample imported");
+        assert_eq!(info(&mut rig).user_waves, disk_before.user_waves, "the disk as it was");
+    }
 }

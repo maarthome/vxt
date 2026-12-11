@@ -22,7 +22,7 @@
 //!
 //! Timings below are the OS 2.02's on the emulator, in emulated time.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use machine::Machine;
@@ -37,6 +37,8 @@ use crate::p00::BODY_LEN;
 use crate::patch_waves::PatchLayout;
 use crate::screen::{ScreenText, row_number};
 use crate::synth_state::{self, UserSample};
+use crate::wavefile;
+use crate::work_copy::WorkCopy;
 
 const CYCLES_PER_MS: u64 = machine::dsp::CPU_HZ / 1000;
 
@@ -148,6 +150,31 @@ pub enum FlowRequest {
     /// work, so a patch that plays unsaved samples is no reason to run Save Project (a `.p00`
     /// holds no samples).
     ExportPatchFile { source: PatchSource },
+    /// Rebuild the user's work from its saved copy on a fresh boot ([`FlowReply::WorkRestored`]):
+    /// import the copy's samples in ascending saved number (as [`FlowRequest::ImportSamples`]),
+    /// point every saved slot and the edit buffer at the numbers the OS gave them where those
+    /// differ, write the slots, select the saved patch, put the edit buffer back with its edited
+    /// mark, and end with Save Project when the copy says the work was saved and every sample
+    /// came back. A sample that does not import is reported and skipped; the patches are written
+    /// all the same. Refused, with nothing changed, when the V-Synth OS is not running or keeps its
+    /// patches in a layout the plugin does not know. Boxed: a copy holds a whole patch body inline,
+    /// and every [`crate::PanelInput`] would carry its size.
+    RestoreWork(Box<WorkCopy>),
+}
+
+/// What [`FlowRequest::RestoreWork`] rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkRestore {
+    /// User slots written.
+    pub patches: usize,
+    /// Samples imported.
+    pub samples: usize,
+    /// Oscillators, in the slots and the edit buffer, pointed at a sample's new number.
+    pub remapped: usize,
+    /// Samples that did not come back: (file name, why).
+    pub failed: Vec<(String, String)>,
+    /// Whether Save Project ran and succeeded.
+    pub saved: bool,
 }
 
 /// A sample [`FlowRequest::ImportSamples`] imported.
@@ -187,6 +214,7 @@ pub enum FlowReply {
     Exported { export: Export, saved_first: bool, written: Option<u16> },
     /// The `.p00` file's bytes, and the wave numbers the patch plays, in order.
     PatchFile { bytes: Vec<u8>, waves: Vec<u16> },
+    WorkRestored(WorkRestore),
 }
 
 pub type FlowResult = Result<FlowReply, DiskError>;
@@ -238,7 +266,15 @@ struct Ctx {
     unstage: Option<ProjectUndo>,
     /// [`FlowRequest::LoadPreset`]: the patch and the numbers its folder gave the samples.
     preset: Option<([u8; BODY_LEN], Vec<u16>)>,
+    /// [`FlowRequest::RestoreWork`]'s work and outcome so far.
+    restore: Option<Box<Restoring>>,
+    /// What to do instead of stopping when a step fails: the runner backs out to PATCH PLAY,
+    /// removes the staged files, and runs the steps this gives (from the failure) in place of the
+    /// rest. Taken once.
+    recover: Option<Recover>,
 }
+
+type Recover = Box<dyn FnOnce(&mut Ctx, &Machine, DiskError) -> Vec<Step>>;
 
 type Then = Box<dyn FnOnce(&mut Ctx, &mut Machine, &ScreenText) -> Result<Vec<Step>, DiskError>>;
 type Check = Box<dyn Fn(&Ctx, &Machine, &ScreenText) -> bool>;
@@ -855,22 +891,7 @@ fn new_samples<'a>(before: &[UserSample], after: &'a [UserSample]) -> Vec<&'a Us
 
 /// Pair the staged files with the samples the OS added: by name first, then in number order.
 fn match_imports(ctx: &Ctx, after: &[UserSample]) -> Result<Vec<ImportedWave>, DiskError> {
-    let mut new = new_samples(&ctx.before, after);
-    new.sort_by_key(|s| s.number);
-    let mut taken = BTreeSet::new();
-    let mut found: Vec<Option<&UserSample>> = ctx
-        .staged
-        .iter()
-        .map(|st| {
-            let s = new.iter().find(|s| !taken.contains(&s.number) && s.name == staged_name(&st.file_name))?;
-            taken.insert(s.number);
-            Some(*s)
-        })
-        .collect();
-    let mut rest = new.iter().filter(|s| !taken.contains(&s.number));
-    for slot in found.iter_mut().filter(|f| f.is_none()) {
-        *slot = rest.next().copied();
-    }
+    let found = pair_imports(ctx, after);
     let missing: Vec<String> =
         ctx.staged.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(st, _)| st.file_name.clone()).collect();
     if !missing.is_empty() {
@@ -889,6 +910,28 @@ fn match_imports(ctx: &Ctx, after: &[UserSample]) -> Result<Vec<ImportedWave>, D
             from: None,
         })
         .collect())
+}
+
+/// The sample the OS added for each staged file, in file order (`None` for a file it has not
+/// taken): by name first, then in number order.
+fn pair_imports<'a>(ctx: &Ctx, after: &'a [UserSample]) -> Vec<Option<&'a UserSample>> {
+    let mut new = new_samples(&ctx.before, after);
+    new.sort_by_key(|s| s.number);
+    let mut taken = BTreeSet::new();
+    let mut found: Vec<Option<&UserSample>> = ctx
+        .staged
+        .iter()
+        .map(|st| {
+            let s = new.iter().find(|s| !taken.contains(&s.number) && s.name == staged_name(&st.file_name))?;
+            taken.insert(s.number);
+            Some(*s)
+        })
+        .collect();
+    let mut rest = new.iter().filter(|s| !taken.contains(&s.number));
+    for slot in found.iter_mut().filter(|f| f.is_none()) {
+        *slot = rest.next().copied();
+    }
+    found
 }
 
 /// DISK → Save Project onto the project.
@@ -1005,6 +1048,211 @@ fn write_edits() -> Step {
                 "the end of PATCH Write",
             ),
         ])
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rebuilding the user's work
+// ---------------------------------------------------------------------------------------------
+
+/// How long the OS gets to take a Program Change before the selected patch is checked (as long as
+/// the `.p00` loads and the flow tests wait).
+const SELECT_MS: u64 = 400;
+
+/// [`FlowRequest::RestoreWork`] under way.
+struct Restoring {
+    /// The copy, its samples' files handed to the import.
+    copy: Box<WorkCopy>,
+    layout: PatchLayout,
+    /// The saved number and file name of each sample sent to the import, in file order.
+    sent: Vec<(u16, String)>,
+    /// Saved number → the number the OS gave the sample.
+    map: BTreeMap<u16, u16>,
+    report: WorkRestore,
+}
+
+/// The steps of [`FlowRequest::RestoreWork`]. Checks the OS and the copy before anything changes,
+/// sets aside the samples that cannot be imported (an unreadable file, no room left in sample
+/// memory), and imports the others in ascending saved number. An import that fails does not stop
+/// the flow: the samples the OS took are kept, the others reported, and the patches written.
+fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
+    vec![then(move |ctx, m, _| {
+        vsynth_running(m)?;
+        let xt = &m.board.xt_ram;
+        let layout = PatchLayout::from_xt_ram(xt).ok_or(DiskError::NotVSynth)?;
+        if let Some(bad) = std::iter::once(copy.current_patch)
+            .chain(copy.slots.iter().map(|(slot, _)| *slot))
+            .find(|&n| synth_state::user_slot(xt, usize::from(n)).is_none())
+        {
+            return Err(DiskError::BadSlot(bad));
+        }
+        let mut copy = copy;
+        let mut samples = std::mem::take(&mut copy.samples);
+        samples.sort_by_key(|s| s.number);
+        let mut report = WorkRestore { patches: 0, samples: 0, remapped: 0, failed: Vec::new(), saved: false };
+        let mut room = synth_state::sample_memory_free(xt).unwrap_or(disk::SAMPLE_MEMORY_BYTES);
+        let (mut files, mut sent) = (Vec::new(), Vec::new());
+        for s in samples {
+            // What the import's staging converts and counts, so a file it would refuse stops only itself.
+            let ram = wavefile::to_os_wav(&s.bytes).map(|wav| wavefile::os_sample_bytes(&wav).unwrap_or(wav.len() as u64));
+            match ram {
+                Err(e) => report.failed.push((s.file_name, e.to_string())),
+                Ok(bytes) if bytes + SAMPLE_OVERHEAD_BYTES > room => {
+                    report.failed.push((s.file_name, "there is no room left for it in sample memory".into()));
+                }
+                Ok(bytes) => {
+                    room -= bytes + SAMPLE_OVERHEAD_BYTES;
+                    // Staged under the name the OS showed, so the sample comes back under it.
+                    let name = if s.os_name.trim().is_empty() { s.file_name.clone() } else { format!("{}.wav", s.os_name) };
+                    files.push(AudioFile { name, bytes: s.bytes });
+                    sent.push((s.number, s.file_name));
+                }
+            }
+        }
+        ctx.restore = Some(Box::new(Restoring { copy, layout, sent, map: BTreeMap::new(), report }));
+        if files.is_empty() {
+            return Ok(restore_patches());
+        }
+        ctx.recover = Some(Box::new(|ctx, m, error| {
+            imports_failed(ctx, m, &error);
+            restore_patches()
+        }));
+        let mut steps = import(files);
+        steps.push(then(|ctx, _, _| {
+            ctx.recover = None;
+            let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
+            for ((saved, _), wave) in r.sent.iter().zip(&ctx.imported) {
+                r.map.insert(*saved, wave.number);
+            }
+            r.report.samples = ctx.imported.len();
+            Ok(restore_patches())
+        }));
+        Ok(steps)
+    })]
+}
+
+/// The import of [`FlowRequest::RestoreWork`] stopped with `error` (the runner has backed out and
+/// removed the staged files): keep the samples the OS took, report the others with the error.
+fn imports_failed(ctx: &mut Ctx, m: &Machine, error: &DiskError) {
+    let after = synth_state::user_samples(&m.board.sdram);
+    let taken: Vec<Option<u16>> = pair_imports(ctx, &after).into_iter().map(|s| s.map(|s| s.number)).collect();
+    let Some(r) = ctx.restore.as_mut() else { return };
+    let reason = error.to_string();
+    for (i, (saved, file)) in r.sent.iter().enumerate() {
+        match taken.get(i).copied().flatten() {
+            Some(number) => {
+                r.map.insert(*saved, number);
+                r.report.samples += 1;
+            }
+            None => r.report.failed.push((file.clone(), reason.clone())),
+        }
+    }
+}
+
+/// Point the copy's slots and edit buffer at the samples' new numbers where they moved, write the
+/// slots, select the saved patch and put its edit buffer back.
+///
+/// The OS plays the edit buffer as it loads it from a slot: bytes written straight into the edit
+/// buffer change what it holds but not what it plays (seen on the real OS 2.02). So an edit buffer
+/// that differs from its slot goes through the slot: written into it, the patch selected (the OS
+/// loads and plays it, and clears the edited mark), then the slot's own body written back. Only the
+/// mark, a flag the OS reads, is then written into the edit buffer directly; the OS keeps it.
+fn restore_patches() -> Vec<Step> {
+    vec![then(|ctx, m, _| {
+        let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
+        let moved: BTreeMap<u16, u16> = r.map.iter().filter(|(saved, new)| saved != new).map(|(a, b)| (*a, *b)).collect();
+        if !moved.is_empty() {
+            for (_, body) in &mut r.copy.slots {
+                r.report.remapped += r.layout.remap_waves(body, &moved);
+            }
+            r.report.remapped += r.layout.remap_waves(&mut r.copy.edit_buffer, &moved);
+        }
+        let xt = &mut m.board.xt_ram;
+        for (slot, body) in &r.copy.slots {
+            if !synth_state::write_user_slot(xt, usize::from(*slot), body) {
+                return Err(DiskError::BadSlot(*slot));
+            }
+        }
+        r.report.patches = r.copy.slots.len();
+        let patch = r.copy.current_patch;
+        let stored = synth_state::user_slot(xt, usize::from(patch)).ok_or(DiskError::BadSlot(patch))?;
+        let edit = r.copy.edit_buffer;
+        let through_slot = edit[1..] != stored[1..];
+        if through_slot && !synth_state::write_user_slot(xt, usize::from(patch), &edit) {
+            return Err(DiskError::BadSlot(patch));
+        }
+        // Should the OS not take the patch, the slot gets its own body back before the flow stops.
+        if through_slot {
+            ctx.recover = Some(Box::new(move |_, _, error| {
+                vec![then(move |_, m, _| {
+                    let _ = synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch), &stored);
+                    Err(error)
+                })]
+            }));
+        }
+        // Straight into MIDI IN, as the worker sends a Program Change when nothing waits before it:
+        // the selection has to be done before the edit buffer's mark is put back.
+        m.board.soc.serial_rx_push(1, &synth_state::midi_select_patch(patch));
+        Ok(vec![
+            Step::Sleep(SELECT_MS),
+            wait(
+                Until::Every(
+                    10,
+                    Box::new(move |_, m, _| {
+                        let xt = &m.board.xt_ram;
+                        synth_state::current_patch(xt) == Some(patch)
+                            && synth_state::edit_buffer(xt)
+                                .zip(synth_state::user_slot(xt, usize::from(patch)))
+                                .is_some_and(|(e, s)| e[1..] == s[1..])
+                    }),
+                ),
+                SCREEN_MS,
+                format!("patch {:03} selected", patch + 1),
+            ),
+            then(move |ctx, m, _| {
+                ctx.recover = None;
+                let xt = &mut m.board.xt_ram;
+                if through_slot && !synth_state::write_user_slot(xt, usize::from(patch), &stored) {
+                    return Err(DiskError::BadSlot(patch));
+                }
+                if !synth_state::write_edit_mark(xt, edit[0]) || synth_state::edit_buffer(xt) != Some(edit) {
+                    return Err(DiskError::Screen(format!("the edit buffer of patch {:03} put back", patch + 1)));
+                }
+                Ok(restore_save())
+            }),
+        ])
+    })]
+}
+
+/// Save Project when the copy says the work was saved and every sample came back; a save that
+/// fails leaves the work unsaved in memory, as an unsaved copy would.
+fn restore_save() -> Vec<Step> {
+    vec![then(|ctx, _, _| {
+        let r = ctx.restore.as_ref().ok_or(DiskError::Internal)?;
+        if !r.copy.project_saved || !r.report.failed.is_empty() {
+            return Ok(vec![restore_reply()]);
+        }
+        ctx.recover = Some(Box::new(|_, _, _| vec![restore_reply()]));
+        let mut steps = save_room();
+        steps.extend(save_screens());
+        steps.push(then(|ctx, m, _| {
+            ctx.recover = None;
+            let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
+            r.report.saved = true;
+            // Save Project may clear the edit buffer's mark: keep it as saved.
+            let _ = synth_state::write_edit_mark(&mut m.board.xt_ram, r.copy.edit_buffer[0]);
+            Ok(vec![restore_reply()])
+        }));
+        Ok(steps)
+    })]
+}
+
+/// The reply of [`FlowRequest::RestoreWork`].
+fn restore_reply() -> Step {
+    then(|ctx, _, _| {
+        let r = ctx.restore.take().ok_or(DiskError::Internal)?;
+        ctx.reply = Some(FlowReply::WorkRestored(r.report));
+        Ok(Vec::new())
     })
 }
 
@@ -1261,6 +1509,7 @@ fn steps(request: FlowRequest) -> Vec<Step> {
             steps.extend(export(DiskRequest::ExportProject, save_first));
             steps
         }
+        FlowRequest::RestoreWork(copy) => restore_work(copy),
     }
 }
 
@@ -1435,6 +1684,8 @@ impl FlowRunner {
                 staged_project: None,
                 unstage: None,
                 preset: None,
+                restore: None,
+                recover: None,
             };
             let (steps, internal) = match job {
                 Job::Request(request) => (steps(request), false),
@@ -1473,7 +1724,8 @@ impl FlowRunner {
                 Poll::Fail(e) => {
                     run.active = Active::Start;
                     if run.failure.is_none() {
-                        run.failure = Some(if run.ctx.import_started { partly_imported(e, &run.ctx, m) } else { e });
+                        let recover = run.ctx.recover.take();
+                        let e = if recover.is_none() && run.ctx.import_started { partly_imported(e, &run.ctx, m) } else { e };
                         run.steps.clear();
                         run.steps.push_back(Step::Home(0));
                         let names = std::mem::take(&mut run.ctx.cleanup);
@@ -1483,6 +1735,14 @@ impl FlowRunner {
                         // A project staged for a load the OS never started: put the disk back.
                         if let Some(undo) = run.ctx.unstage.take() {
                             run.steps.push_back(Step::Disk { request: DiskRequest::UnstageProject(undo), keep_error: true });
+                        }
+                        match recover {
+                            // The flow goes on from where it is: back at PATCH PLAY, the disk as before.
+                            Some(recover) => {
+                                run.ctx.import_started = false;
+                                run.steps.push_back(then(move |ctx, m, _| Ok(recover(ctx, m, e))));
+                            }
+                            None => run.failure = Some(e),
                         }
                     } else {
                         // Backing out: skip what fails.
