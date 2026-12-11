@@ -33,7 +33,7 @@ use vxt_engine::disk::{
     AudioFile, Backing, DiskError, DiskReply, DiskRequest, DiskResult, DiskTarget, DiskWorker, PatchSource, ProjectFile,
     WaveNumbers,
 };
-use vxt_engine::flow::{FlowFinished, FlowReply, FlowRequest, FlowRunner, WorkRestore};
+use vxt_engine::flow::{FlowFinished, FlowReply, FlowRequest, FlowRunner, RestoredSample, WorkRestore};
 use vxt_engine::patch_waves::PatchLayout;
 use vxt_engine::screen::ScreenText;
 use vxt_engine::synth_state;
@@ -1108,7 +1108,7 @@ fn restore_work_rebuilds_slots_samples_and_the_edit() {
     let (&n, _) = ram.iter().find(|(_, name)| name.ends_with("Restore")).expect("the sample came back");
     assert_eq!((r.patches, r.samples, r.failed.len(), r.saved), (1, 1, 0, false));
     assert_eq!(r.remapped, if n == 226 { 0 } else { 2 }, "wave 226 moved in the slot and the edit buffer, if at all");
-    assert_eq!(r.renumbered, if n == 226 { Vec::new() } else { vec![(226, n)] }, "the new number is reported");
+    assert_eq!(r.restored, [RestoredSample { saved: 226, number: n, name: "Restore".into() }], "the number and name the OS gave are reported");
     assert_eq!(ram.get(&225).map(String::as_str), Some("*Before"), "the sample already there is kept");
     let xt = &rig.m.board.xt_ram;
     assert_eq!(synth_state::current_patch(xt), Some(WORK_PATCH), "patch 018 is selected");
@@ -1226,7 +1226,8 @@ fn restore_work_saves_only_when_the_work_was_saved() {
         let on_disk: Vec<&str> = disk.user_waves.iter().map(|w| w.file_name.as_str()).collect();
         say!(rep, "[{phase}] sample RAM 225+: {:?}; internal disk user waves {on_disk:?}", rig.ram_waves(225));
         assert_eq!((r.patches, r.samples, r.remapped, r.failed.len()), (0, 2, 0, 0));
-        assert!(r.renumbered.is_empty(), "the samples kept their numbers");
+        let back: Vec<(u16, u16, &str)> = r.restored.iter().map(|b| (b.saved, b.number, b.name.as_str())).collect();
+        assert_eq!(back, [(225, 225, "Kept A"), (226, 226, "Kept B")], "the samples kept their numbers and names");
         assert_eq!(r.saved, project_saved);
         if project_saved {
             assert_eq!(on_disk, ["225 Kept A.wav", "226 Kept B.wav"], "the internal project lists the samples");

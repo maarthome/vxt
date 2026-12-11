@@ -38,7 +38,7 @@ use crate::patch_waves::PatchLayout;
 use crate::screen::{ScreenText, row_number};
 use crate::synth_state::{self, UserSample};
 use crate::wavefile;
-use crate::work_copy::WorkCopy;
+use crate::work_copy::{SampleFile, WorkCopy};
 
 const CYCLES_PER_MS: u64 = machine::dsp::CPU_HZ / 1000;
 
@@ -177,9 +177,21 @@ pub struct WorkRestore {
     pub saved: bool,
     /// Why Save Project failed, when it was run and did not succeed.
     pub save_error: Option<String>,
-    /// The samples the OS gave another number than the copy's: (saved number, new number), in
-    /// saved number order. A copy of the work keeps its samples' files under the new numbers.
-    pub renumbered: Vec<(u16, u16)>,
+    /// Every sample that came back, in saved number order, with the number and the name the OS
+    /// gave it. A copy of the work keeps its samples' files under these.
+    pub restored: Vec<RestoredSample>,
+}
+
+/// A sample [`FlowRequest::RestoreWork`] brought back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredSample {
+    /// Its number in the copy.
+    pub saved: u16,
+    /// The number the OS gave it: the copy's, unless another sample has that one.
+    pub number: u16,
+    /// The name the OS gave it: the copy's, unless the OS does not keep that name (characters a
+    /// FAT name cannot hold become `_`).
+    pub name: String,
 }
 
 /// A sample [`FlowRequest::ImportSamples`] imported.
@@ -1071,8 +1083,8 @@ struct Restoring {
     layout: PatchLayout,
     /// The saved number and file name of each sample sent to the import, in file order.
     sent: Vec<(u16, String)>,
-    /// Saved number → the number the OS gave the sample.
-    map: BTreeMap<u16, u16>,
+    /// Saved number → the number and the name the OS gave the sample.
+    map: BTreeMap<u16, (u16, String)>,
     report: WorkRestore,
 }
 
@@ -1101,7 +1113,7 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
             failed: Vec::new(),
             saved: false,
             save_error: None,
-            renumbered: Vec::new(),
+            restored: Vec::new(),
         };
         let mut room = synth_state::sample_memory_free(xt).unwrap_or(disk::SAMPLE_MEMORY_BYTES);
         let (mut files, mut sent) = (Vec::new(), Vec::new());
@@ -1115,9 +1127,7 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
                 }
                 Ok(bytes) => {
                     room -= bytes + SAMPLE_OVERHEAD_BYTES;
-                    // Staged under the name the OS showed, so the sample comes back under it.
-                    let name = if s.os_name.trim().is_empty() { s.file_name.clone() } else { format!("{}.wav", s.os_name) };
-                    files.push(AudioFile { name, bytes: s.bytes });
+                    files.push(AudioFile { name: restore_file_name(&s), bytes: s.bytes });
                     sent.push((s.number, s.file_name));
                 }
             }
@@ -1135,7 +1145,7 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
             ctx.recover = None;
             let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
             for ((saved, _), wave) in r.sent.iter().zip(&ctx.imported) {
-                r.map.insert(*saved, wave.number);
+                r.map.insert(*saved, (wave.number, wave.name.clone()));
             }
             r.report.samples = ctx.imported.len();
             Ok(restore_patches())
@@ -1144,17 +1154,29 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
     })]
 }
 
+/// The name a copy's sample is staged under, so that the import gives it its saved OS name. The
+/// import names a sample after its file, less a leading three-digit number, so the name goes
+/// after the saved number, as Save Project names its files (`808 Kick` alone would come back as
+/// `Kick`). With no OS name, the file's own name.
+fn restore_file_name(s: &SampleFile) -> String {
+    if s.os_name.trim().is_empty() {
+        return s.file_name.clone();
+    }
+    let number = if (1..=disk::LAST_WAVE).contains(&s.number) { s.number } else { disk::FIRST_USER_WAVE };
+    format!("{number:03} {}.wav", s.os_name)
+}
+
 /// The import of [`FlowRequest::RestoreWork`] stopped with `error` (the runner has backed out and
 /// removed the staged files): keep the samples the OS took, report the others with the error.
 fn imports_failed(ctx: &mut Ctx, m: &Machine, error: &DiskError) {
     let after = synth_state::user_samples(&m.board.sdram);
-    let taken: Vec<Option<u16>> = pair_imports(ctx, &after).into_iter().map(|s| s.map(|s| s.number)).collect();
+    let taken: Vec<Option<(u16, String)>> = pair_imports(ctx, &after).into_iter().map(|s| s.map(|s| (s.number, s.name.clone()))).collect();
     let Some(r) = ctx.restore.as_mut() else { return };
     let reason = error.to_string();
     for (i, (saved, file)) in r.sent.iter().enumerate() {
-        match taken.get(i).copied().flatten() {
-            Some(number) => {
-                r.map.insert(*saved, number);
+        match taken.get(i).cloned().flatten() {
+            Some(back) => {
+                r.map.insert(*saved, back);
                 r.report.samples += 1;
             }
             None => r.report.failed.push((file.clone(), reason.clone())),
@@ -1173,7 +1195,8 @@ fn imports_failed(ctx: &mut Ctx, m: &Machine, error: &DiskError) {
 fn restore_patches() -> Vec<Step> {
     vec![then(|ctx, m, _| {
         let r = ctx.restore.as_mut().ok_or(DiskError::Internal)?;
-        let moved: BTreeMap<u16, u16> = r.map.iter().filter(|(saved, new)| saved != new).map(|(a, b)| (*a, *b)).collect();
+        let moved: BTreeMap<u16, u16> =
+            r.map.iter().filter(|&(saved, (new, _))| saved != new).map(|(saved, (new, _))| (*saved, *new)).collect();
         if !moved.is_empty() {
             for (_, body) in &mut r.copy.slots {
                 r.report.remapped += r.layout.remap_waves(body, &moved);
@@ -1294,7 +1317,7 @@ fn edit_after_save() -> Step {
 fn restore_reply() -> Step {
     then(|ctx, _, _| {
         let mut r = ctx.restore.take().ok_or(DiskError::Internal)?;
-        r.report.renumbered = r.map.iter().filter(|(saved, new)| saved != new).map(|(&saved, &new)| (saved, new)).collect();
+        r.report.restored = r.map.into_iter().map(|(saved, (number, name))| RestoredSample { saved, number, name }).collect();
         ctx.reply = Some(FlowReply::WorkRestored(r.report));
         Ok(Vec::new())
     })
@@ -1810,5 +1833,31 @@ impl FlowRunner {
         };
         let select = if result.is_ok() { run.ctx.select } else { None };
         Some(FlowFinished { result, select, ignored_input: run.ignored, internal: run.internal })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(number: u16, os_name: &str) -> SampleFile {
+        SampleFile { number, os_name: os_name.into(), file_name: "file.wav".into(), edited: false, bytes: Vec::new() }
+    }
+
+    /// A copy's sample is staged so that the import names it as the copy does, a name that starts
+    /// with three digits too; a name the OS cannot keep is changed by it (the reply says how).
+    #[test]
+    fn a_restored_sample_is_staged_under_its_os_name() {
+        for (number, os_name, staged, name) in [
+            (230, "808 Kick", "230 808 Kick.wav", "808 Kick"),
+            (225, "Pad", "225 Pad.wav", "Pad"),
+            (2000, "100bpm Loop", "225 100bpm Loop.wav", "100bpm Loop"),
+            (231, "Hit:Snare", "231 Hit:Snare.wav", "Hit_Snare"),
+            (232, " ", "file.wav", "file"),
+        ] {
+            let file = restore_file_name(&saved(number, os_name));
+            assert_eq!(file, staged);
+            assert_eq!(disk::sample_name(&file), name, "{os_name:?}");
+        }
     }
 }

@@ -489,7 +489,7 @@ fn clean_name(name: &str, max: usize) -> String {
 
 /// The sample name for an audio file: its name without the extension and without a leading wave
 /// number (`226 Pad.wav` → `Pad`).
-fn sample_name(file_name: &str) -> String {
+pub(crate) fn sample_name(file_name: &str) -> String {
     let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
     let stem = match parse_wave_name(&format!("{stem}.wav")) {
         Some((_, name, _)) if !name.is_empty() => name,

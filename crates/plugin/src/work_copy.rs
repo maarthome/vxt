@@ -117,19 +117,21 @@ impl SampleStore {
         }
     }
 
-    /// The rebuild gave samples new numbers, `(saved, OS name, new)` with the copy's number and
-    /// name: their files move to the new numbers, each keeping its file and that name. Only a
-    /// file that is the copy's sample (the same OS name) moves. A file left on a number another
-    /// one moved to is no longer the OS's sample there and goes.
-    pub fn renumber(&mut self, moves: &[(u16, &str, u16)]) {
+    /// The rebuild gave samples other numbers or names, `(saved, OS name, new, new OS name)`
+    /// with the copy's number and name: their files move to the numbers and names the OS gave
+    /// them, each keeping its file. Only a file that is the copy's sample (the same OS name)
+    /// moves. A file left on a number another one moved to is no longer the OS's sample there and
+    /// goes.
+    pub fn renumber(&mut self, moves: &[(u16, &str, u16, &str)]) {
         if moves.is_empty() {
             return;
         }
-        let taken: BTreeSet<u16> = moves.iter().map(|&(_, _, new)| new).collect();
+        let taken: BTreeSet<u16> = moves.iter().map(|&(_, _, new, _)| new).collect();
         let mut files = std::mem::take(&mut self.files);
-        files.retain_mut(|f| match moves.iter().find(|&&(saved, name, _)| saved == f.number && name == f.os_name) {
-            Some(&(_, _, new)) => {
+        files.retain_mut(|f| match moves.iter().find(|&&(saved, name, _, _)| saved == f.number && name == f.os_name) {
+            Some(&(_, _, new, new_name)) => {
                 f.number = new;
+                new_name.clone_into(&mut f.os_name);
                 true
             }
             None => !taken.contains(&f.number),
@@ -782,12 +784,16 @@ impl Hub {
                 if let Some(e) = &done.save_error {
                     log::warn!("VXT Emulator: the rebuilt work could not be saved on the internal disk: {e}");
                 }
-                // The files follow the samples to the numbers the OS gave them, before the copy is
-                // written again from the store: under the old numbers the next refresh would drop them.
-                let moves: Vec<(u16, &str, u16)> = done
-                    .renumbered
+                // The files follow the samples to the numbers and names the OS gave them, before the
+                // copy is written again from the store: under the copy's the next refresh would
+                // drop them.
+                let moves: Vec<(u16, &str, u16, &str)> = done
+                    .restored
                     .iter()
-                    .filter_map(|&(saved, new)| samples.iter().find(|(n, _)| *n == saved).map(|(_, name)| (saved, name.as_str(), new)))
+                    .filter_map(|r| {
+                        let (_, name) = samples.iter().find(|(n, _)| *n == r.saved)?;
+                        (r.number != r.saved || r.name != *name).then_some((r.saved, name.as_str(), r.number, r.name.as_str()))
+                    })
                     .collect();
                 self.with_sample_store(|store| store.renumber(&moves));
                 if done.failed.is_empty() {
@@ -988,7 +994,7 @@ mod tests {
 
     use nih_plug::params::persist::PersistentField;
     use vxt_engine::disk::DiskReply;
-    use vxt_engine::flow::{FlowReply, WorkRestore};
+    use vxt_engine::flow::{FlowReply, RestoredSample, WorkRestore};
     use vxt_engine::p00::BODY_LEN;
     use vxt_engine::synth_state::UserSample;
     use vxt_engine::{CardMode, PatchPart, RestoreReport, WorkCopy};
@@ -1366,8 +1372,12 @@ mod tests {
             failed: (0..failed).map(|i| (format!("s{i}.wav"), "there is no room left for it in sample memory".into())).collect(),
             saved: false,
             save_error: None,
-            renumbered: Vec::new(),
+            restored: (failed == 0).then(|| back(225, 225, "Tone")).into_iter().collect(),
         }))
+    }
+
+    fn back(saved: u16, number: u16, name: &str) -> RestoredSample {
+        RestoredSample { saved, number, name: name.into() }
     }
 
     /// The host sets both fields again, as [`loaded`] set them.
@@ -1715,7 +1725,7 @@ mod tests {
         store.insert(226, "Stale", "stale.wav", vec![2]);
         store.insert(230, "Gap Tone", "gap.wav", vec![3]);
         let before = store.generation();
-        store.renumber(&[(230, "Gap Tone", 226)]);
+        store.renumber(&[(230, "Gap Tone", 226, "Gap Tone")]);
         let kept: Vec<_> = store.files().map(|f| (f.number, f.os_name.as_str(), f.file_name.as_str(), f.bytes.clone())).collect();
         assert_eq!(kept, [(225, "Tone", "tone.wav", vec![1]), (226, "Gap Tone", "gap.wav", vec![3])], "the stale 226 goes");
         assert!(store.generation() > before);
@@ -1723,7 +1733,7 @@ mod tests {
         // A file at the saved number that is not the copy's sample (another OS name) stays put.
         let mut other = SampleStore::default();
         other.insert(230, "Someone Else", "else.wav", vec![4]);
-        other.renumber(&[(230, "Gap Tone", 226)]);
+        other.renumber(&[(230, "Gap Tone", 226, "Gap Tone")]);
         assert_eq!(numbers(&other), [230]);
 
         let mut gap = copy();
@@ -1738,7 +1748,7 @@ mod tests {
         assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
         let Ok(FlowReply::WorkRestored(mut done)) = rebuilt(0) else { unreachable!() };
         done.samples = 2;
-        done.renumbered = vec![(230, 226)];
+        done.restored = vec![back(225, 225, "Tone"), back(230, 226, "Gap Tone")];
         hub.finish_rebuild(Ok(FlowReply::WorkRestored(done)));
         assert!(!hub.work_copy_pinned());
         assert_eq!(hub.with_sample_store(|s| numbers(s)), [225, 226]);
@@ -1751,6 +1761,48 @@ mod tests {
 
     /// A host save during the rebuild gets the loaded copy, pinned (see
     /// `a_partial_rebuilds_pin_is_saved_with_the_copy`).
+    /// A rebuild whose samples the OS names otherwise than the copy (it does not keep characters
+    /// a FAT name cannot hold): each file follows its sample to the OS's name, and its number,
+    /// so the next refresh keeps them all.
+    #[test]
+    fn a_renamed_sample_keeps_its_file() {
+        let mut store = SampleStore::default();
+        store.insert(226, "Hit:Snare", "snare.wav", vec![2]);
+        store.renumber(&[(226, "Hit:Snare", 226, "Hit_Snare")]);
+        assert_eq!(store.files().map(|f| (f.number, f.os_name.as_str())).collect::<Vec<_>>(), [(226, "Hit_Snare")]);
+
+        let mut renamed = copy();
+        for (number, name, file) in [(226, "808 Kick", "kick.wav"), (227, "Hit:Snare", "snare.wav")] {
+            renamed.samples.push(vxt_engine::SampleFile {
+                number,
+                os_name: name.into(),
+                file_name: file.into(),
+                edited: false,
+                bytes: vec![u8::try_from(number % 256).expect("small"); 8],
+            });
+        }
+        let hub = loaded(Some(&renamed));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        let Ok(FlowReply::WorkRestored(mut done)) = rebuilt(0) else { unreachable!() };
+        done.samples = 3;
+        done.restored = vec![back(225, 225, "Tone"), back(226, 226, "808 Kick"), back(227, 228, "Hit_Snare")];
+        hub.finish_rebuild(Ok(FlowReply::WorkRestored(done)));
+        assert!(!hub.work_copy_pinned());
+        let listing = vec![listed(225, "Tone"), listed(226, "808 Kick"), listed(228, "Hit_Snare")];
+        assert!(hub.keep_work_copy(Some(&part(16, listing)), CardMode::VSynth, hub.work.epoch()));
+        let files: Vec<_> = saved(&hub).samples.into_iter().map(|f| (f.number, f.os_name, f.file_name)).collect();
+        assert_eq!(
+            files,
+            [
+                (225, "Tone".to_owned(), "tone.wav".to_owned()),
+                (226, "808 Kick".to_owned(), "kick.wav".to_owned()),
+                (228, "Hit_Snare".to_owned(), "snare.wav".to_owned())
+            ],
+            "every file is in the copy, under the OS's number and name"
+        );
+        hub.stop();
+    }
+
     #[test]
     fn host_save_during_a_rebuild_returns_the_loaded_copy() {
         let hub = loaded(Some(&copy()));

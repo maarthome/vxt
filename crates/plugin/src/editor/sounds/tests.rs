@@ -1176,8 +1176,11 @@ fn saved_copy(s: &State) -> vxt_engine::WorkCopy {
 /// changed, so the engine starts fresh, and with the work copy: the hub rebuilds the work on its
 /// own (no editor frames), says so, and the slot, the edit buffer and the sample's audio are back,
 /// and a note sounds. The copy also holds a second sample saved under a number with a gap before
-/// it, which the OS gives the next free number: its file follows it, so the copy written after
-/// the rebuild still holds both samples' files.
+/// it, which the OS gives the next free number, and two whose names the import could change: one
+/// that starts with three digits (`808 Kick`, which the OS keeps) and one with a character a FAT
+/// name cannot hold (`Hit:Snare`, which comes back as `Hit_Snare`). Each file follows its sample
+/// to the number and name the OS gave it, so the copy written after the rebuild still holds all
+/// the samples' files.
 ///
 /// `VSYNTH_XT_ZIP=…/VSYNTHXTv202.zip cargo test --release --lib work_survives_a_rejected_state -- --ignored --nocapture`
 #[test]
@@ -1250,21 +1253,24 @@ fn work_survives_a_rejected_state() {
     let mut delta = crate::state::decode_base64(&s.hub.saved_state_text()).expect("base64");
     let version = u32::from_le_bytes(delta[12..16].try_into().expect("four bytes"));
     delta[12..16].copy_from_slice(&(version + 1).to_le_bytes());
-    // A second sample, saved under a number with a gap before it (a 660 Hz sine).
+    // A second sample, saved under a number with a gap before it (a 660 Hz sine), and two whose
+    // names the import could change (550 and 770 Hz).
+    let sine = |hz: f64| {
+        let samples: Vec<i32> =
+            (0..22_050).map(|i| (((f64::from(i) * hz * std::f64::consts::TAU / 44_100.0).sin() * 12_000.0) as i32) << 16).collect();
+        vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples })
+    };
     let gap = number + 5;
-    let gap_samples: Vec<i32> =
-        (0..22_050).map(|i| (((f64::from(i) * 660.0 * std::f64::consts::TAU / 44_100.0).sin() * 12_000.0) as i32) << 16).collect();
-    let gap_wav = vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples: gap_samples });
+    let gap_wav = sine(660.0);
     let mut gapped = saved_copy(&s);
     assert!(gapped.samples.iter().all(|f| f.number < gap), "{gap} is free in the copy");
-    gapped.samples.push(vxt_engine::SampleFile {
-        number: gap,
-        os_name: "Gap Tone".into(),
-        file_name: "Gap Tone.wav".into(),
-        edited: false,
-        bytes: gap_wav.clone(),
-    });
+    let extra = [(gap, "Gap Tone", "Gap Tone.wav", gap_wav.clone()), (gap + 1, "808 Kick", "kick.wav", sine(550.0)), (gap + 2, "Hit:Snare", "snare.wav", sine(770.0))];
+    for (n, name, file, bytes) in &extra {
+        gapped.samples.push(vxt_engine::SampleFile { number: *n, os_name: (*name).into(), file_name: (*file).into(), edited: false, bytes: bytes.clone() });
+    }
     let copy_text = crate::state::encode_base64(&gapped.encode());
+    // Once the rebuild is decided, the saved copy is the loaded one marked pinned.
+    let pinned_text = crate::state::encode_base64(&vxt_engine::WorkCopy { pinned: true, ..gapped.clone() }.encode());
     s.hub.start_refresher();
     let restarted = s.hub.generation();
     s.params.machine_state.set(crate::state::encode_base64(&delta));
@@ -1276,12 +1282,13 @@ fn work_survives_a_rejected_state() {
         if let Some(note) = s.hub.rebuild_note() {
             break note;
         }
-        assert_eq!(*s.hub.work_copy_text(), copy_text, "a host save during the rebuild gets the loaded copy");
+        let text = s.hub.work_copy_text();
+        assert!(*text == copy_text || *text == pinned_text, "a host save during the rebuild gets the loaded copy");
         assert!(start.elapsed() < Duration::from_mins(5), "no rebuild: {:?}", s.hub.restore_note());
         std::thread::sleep(Duration::from_millis(200));
     };
     eprintln!("note: {note}");
-    assert!(note.starts_with("Rebuilt your work from its saved copy: ") && note.contains("2 samples ("), "{note}");
+    assert!(note.starts_with("Rebuilt your work from its saved copy: ") && note.contains("4 samples ("), "{note}");
     assert!(!note.contains("could not be rebuilt"), "{note}");
     assert_eq!(s.hub.restore_note().as_deref(), Some(note.as_str()), "the editor shows it");
     assert!(!s.hub.work_copy_pinned(), "everything came back: the copy follows the machine again");
@@ -1297,17 +1304,32 @@ fn work_survives_a_rejected_state() {
     assert!(part.edited, "the edit buffer is marked edited");
     assert!(part.edit_buffer == work.edit_buffer, "the edit buffer is back");
     assert!(part.samples.iter().any(|w| w.number == number), "sample {number} is in sample RAM: {:?}", part.samples);
+    eprintln!("sample RAM: {:?}", part.samples.iter().map(|w| (w.number, &w.name)).collect::<Vec<_>>());
     let gap_now = part.samples.iter().find(|w| w.name == "Gap Tone").map(|w| w.number).expect("the gap sample is in sample RAM");
     eprintln!("the gap sample, saved as {gap}, is now {gap_now}");
     assert_eq!(gap_now, number + 1, "the OS gave the gap sample the next free number");
+    let kick_now = part.samples.iter().find(|w| w.name == "808 Kick").map(|w| w.number).expect("808 Kick keeps its name");
+    let snare_now = part.samples.iter().find(|w| w.name == "Hit_Snare").map(|w| w.number).expect("Hit:Snare comes back as Hit_Snare");
 
-    // The next refresh writes the copy from the machine: both samples' files are in it, the gap
-    // sample's under its new number.
+    // The next refresh writes the copy from the machine: every sample's file is in it, under the
+    // number and name the OS gave it.
     s.hub.run_refresh(Instant::now());
     let after = saved_copy(&s);
-    let files: Vec<(u16, bool)> = after.samples.iter().map(|f| (f.number, f.bytes == if f.number == number { wav.clone() } else { gap_wav.clone() })).collect();
+    assert!(!after.pinned, "the copy follows the machine again");
     eprintln!("copy after the rebuild: {:?}", after.samples.iter().map(|f| (f.number, &f.os_name, &f.file_name)).collect::<Vec<_>>());
-    assert_eq!(files, [(number, true), (gap_now, true)], "the copy holds both files");
+    let files: Vec<(u16, &str, bool)> = after
+        .samples
+        .iter()
+        .map(|f| {
+            let original = if f.number == number { Some(&wav) } else { extra.iter().find(|e| e.2 == f.file_name).map(|e| &e.3) };
+            (f.number, f.os_name.as_str(), original == Some(&f.bytes))
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [(number, "Rebuild Tone", true), (gap_now, "Gap Tone", true), (kick_now, "808 Kick", true), (snare_now, "Hit_Snare", true)],
+        "the copy holds every file"
+    );
 
     // A note sounds: patch 017, edited, plays the sample.
     let _ = puller.peak();
