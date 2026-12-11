@@ -23,10 +23,16 @@
 //! `FlowRequest::RestoreWork` with it once the engine is ready. A copy the host gives while such a
 //! start is pending is pinned at once, before any refresh can replace it with the fresh boot's;
 //! the pin goes when the delta turns out restored, or after a rebuild that brought everything
-//! back. A rebuild that did not keeps the copy pinned (the samples that failed stay in it) until
-//! a later load rebuilds it fully or the user resets to factory. Switching the V-Card, choosing
-//! another package, Reset to factory and later restarts never rebuild. The editor's SETUP shows
-//! what happened ([`Hub::restore_note`]).
+//! back. A rebuild that did not keeps the copy pinned (the samples that failed stay in it).
+//! Switching the V-Card, choosing another package, Reset to factory and later restarts never
+//! rebuild. The editor's SETUP shows what happened ([`Hub::restore_note`]).
+//!
+//! **The pin is saved with the copy** (`WorkCopy::pinned`): once a rebuild is decided the saved
+//! text is the loaded copy marked pinned, so a rebuild that fails, stops part way or never ends
+//! (a V-Card switch, a long deactivation) leaves the copy pinned in the project, whatever delta
+//! the session saves. A copy loaded pinned stays pinned after a delta that restores. It unpins
+//! only after a full rebuild, at Reset to factory, or when a refresh finds its work back in the
+//! machine ([`holds_work`]: every slot of the copy, its edit buffer and every sample by OS name).
 //!
 //! **Read-back.** The refresher also reads back, one at a time while the synth is idle, the
 //! samples the OS lists with no file kept (see [`ReadBack`]); SOUNDS only shows which are flagged.
@@ -234,6 +240,15 @@ fn names_sample(file_name: &str, sample: &UserSample) -> bool {
     wave_number(stem) == Some(sample.number) && stem[3..].trim().eq_ignore_ascii_case(sample.name.trim())
 }
 
+/// Whether the machine whose patch part is `part` holds `copy`'s work: each of the copy's slots
+/// with its body, its edit buffer (the edited mark aside), and each of its samples under its OS
+/// name (at any number: a rebuild may have given it another).
+fn holds_work(part: &PatchPart, copy: &WorkCopy) -> bool {
+    copy.slots.iter().all(|(slot, body)| part.slots.iter().any(|(n, b)| n == slot && b == body))
+        && part.edit_buffer[1..] == copy.edit_buffer[1..]
+        && copy.samples.iter().all(|f| f.os_name.is_empty() || part.samples.iter().any(|s| s.name == f.os_name))
+}
+
 /// The files a flow request sent, by name, kept with the job until its reply says which sample
 /// each became. Not `Debug`-printed byte by byte.
 #[derive(Default)]
@@ -406,6 +421,13 @@ impl WorkCopyState {
         lock(&self.offered).clone()
     }
 
+    /// The copy the host loaded, with the epoch of its load (read together: a load sets both
+    /// under the copy's lock).
+    fn offered_at(&self) -> Option<(WorkCopy, u64)> {
+        let offered = lock(&self.offered);
+        offered.clone().map(|copy| (copy, self.epoch()))
+    }
+
     pub(crate) fn error(&self) -> Option<String> {
         lock(&self.error).clone()
     }
@@ -416,27 +438,81 @@ impl WorkCopyState {
         Arc::clone(&lock(&self.listed))
     }
 
-    /// No copy and no files: what Reset to factory and an empty field leave.
+    /// No copy and no files: what Reset to factory and an empty field leave. Under the copy's
+    /// lock, as a load, so a refresh that unpins a copy whose work is back cannot unpin another.
     pub(crate) fn clear(&self) {
+        let mut offered = lock(&self.offered);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(Vec::new());
         *lock(&self.listed) = Arc::default();
         *lock(&self.text) = Arc::new(String::new());
-        *lock(&self.offered) = None;
+        *offered = None;
         *lock(&self.error) = None;
         self.pin(false);
     }
 
     /// The host loaded `copy`: its samples become the store, and it is kept for the rebuild;
-    /// `pinned` when the refresher must leave it (a rebuild may be due). Pinned before the epoch
-    /// moves, so no refresh that reads the new epoch writes over it.
-    pub(crate) fn offer(&self, copy: WorkCopy, pinned: bool) {
-        self.pin(pinned);
+    /// pinned when the refresher must leave it (a rebuild may be due, `due`, or the copy was saved
+    /// pinned). Pinned before the epoch moves, so no refresh that reads the new epoch writes over
+    /// it; all under the copy's lock (see [`clear`](Self::clear)).
+    pub(crate) fn offer(&self, copy: WorkCopy, due: bool) {
+        let mut offered = lock(&self.offered);
+        self.pin(due || copy.pinned);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(copy.samples.clone());
         *lock(&self.listed) = Arc::default();
-        *lock(&self.offered) = Some(copy);
+        *offered = Some(copy);
         *lock(&self.error) = None;
+    }
+
+    /// A rebuild of `copy` (loaded at `epoch`) is under way: until it brings everything back, the
+    /// saved text says the copy is pinned, so the pin holds when the project is opened again
+    /// whatever delta the session saves. Encodes the whole copy: on the refresher, never on a host
+    /// callback. Nothing is written when the copy was saved pinned already, or after a clear or a
+    /// load since `epoch`.
+    fn persist_pin(&self, copy: &WorkCopy, epoch: u64) {
+        if copy.pinned {
+            return;
+        }
+        let head = WorkCopy {
+            current_patch: copy.current_patch,
+            edit_buffer: copy.edit_buffer,
+            edited: copy.edited,
+            project_saved: copy.project_saved,
+            pinned: true,
+            slots: copy.slots.clone(),
+            samples: Vec::new(),
+        };
+        let mut bytes = head.encode_patch_part();
+        bytes.extend_from_slice(&encode_samples(&copy.samples));
+        let text = Arc::new(encode_base64(&bytes));
+        let mut offered = lock(&self.offered);
+        let mut saved = lock(&self.text);
+        if self.epoch() != epoch || !self.pinned() {
+            return;
+        }
+        *saved = text;
+        if let Some(offered) = offered.as_mut() {
+            offered.pinned = true;
+        }
+    }
+
+    /// Whether the work of the pinned copy is back in the machine (see [`holds_work`]), read at
+    /// `epoch`, with no rebuild due or running: then it is unpinned, and the refresh writes the
+    /// machine's copy. Under the copy's lock, so a load or a clear since `epoch` is seen.
+    fn unpin_if_back(&self, part: &PatchPart, epoch: u64) -> bool {
+        if !matches!(lock(&self.rebuild).phase, Phase::Idle) {
+            return false;
+        }
+        let offered = lock(&self.offered);
+        if self.epoch() != epoch || self.error().is_some() {
+            return false;
+        }
+        if !offered.as_ref().is_some_and(|copy| holds_work(part, copy)) {
+            return false;
+        }
+        self.pin(false);
+        true
     }
 
     /// Text the host loaded, saved again as given.
@@ -466,7 +542,7 @@ impl WorkCopyState {
             }
             *listed = Arc::new(part.samples.clone());
         }
-        if self.pinned() {
+        if self.pinned() && !self.unpin_if_back(part, epoch) {
             return false;
         }
         let head = WorkCopy {
@@ -474,6 +550,7 @@ impl WorkCopyState {
             edit_buffer: part.edit_buffer,
             edited: part.edited,
             project_saved: part.project_saved,
+            pinned: false,
             slots: part.slots.clone(),
             samples: Vec::new(),
         }
@@ -620,8 +697,9 @@ impl Hub {
 
     /// The copy to rebuild now, once: the first engine start after a host load is ready, did not
     /// use its delta (or had none), runs the V-Synth OS, and the host's copy decodes. A restored
-    /// delta unpins the copy; a damaged copy is ignored with a note. Waits (returns `None`) while
-    /// the engine starts and while the copy has not arrived.
+    /// delta unpins the copy, unless it was saved pinned; a damaged copy is ignored with a note.
+    /// Waits (returns `None`) while the engine starts and while the copy has not arrived. A copy
+    /// to rebuild is pinned in the saved text first.
     pub(crate) fn rebuild_due(&self) -> Option<WorkCopy> {
         self.rebuild_due_from(self.engine_view())
     }
@@ -651,9 +729,10 @@ impl Hub {
         let reason = match &report {
             RestoreReport::Restored => {
                 rebuild.phase = Phase::Idle;
-                // The delta wins: the refresher writes the copy again. A copy of a later version
-                // stays pinned: this build cannot read it.
-                if self.work.error().is_none() {
+                // The delta wins: the refresher writes the copy again. A copy saved pinned stays
+                // pinned (an earlier rebuild of it did not bring everything back) until its work
+                // is back; so does a copy of a later version: this build cannot read it.
+                if self.work.error().is_none() && !self.work.offered().is_some_and(|c| c.pinned) {
                     self.work.pin(false);
                 }
                 return None;
@@ -668,9 +747,13 @@ impl Hub {
             rebuild.note = Some((generation, note.trim_start().to_owned()));
             return None;
         }
-        let copy = self.work.offered()?;
+        let (copy, epoch) = self.work.offered_at()?;
         let samples = copy.samples.iter().map(|f| (f.number, f.os_name.clone())).collect();
         rebuild.phase = Phase::Running { generation, reason, samples };
+        drop(rebuild);
+        // Pinned in the saved text from here on, until the rebuild brings everything back: a
+        // rebuild that fails, stops part way or never ends leaves the copy pinned in the project.
+        self.work.persist_pin(&copy, epoch);
         Some(copy)
     }
 
@@ -1135,6 +1218,7 @@ mod tests {
             edit_buffer: [1; BODY_LEN],
             edited: false,
             project_saved: true,
+            pinned: false,
             slots: Vec::new(),
             samples: vec![vxt_engine::SampleFile {
                 number: 225,
@@ -1224,6 +1308,7 @@ mod tests {
             edit_buffer: [4; BODY_LEN],
             edited: true,
             project_saved: false,
+            pinned: false,
             slots: vec![(16, [5; BODY_LEN])],
             samples: vec![vxt_engine::SampleFile {
                 number: 225,
@@ -1411,8 +1496,8 @@ mod tests {
     #[test]
     fn a_partial_rebuild_pins_the_copy() {
         let hub = loaded(Some(&copy()));
-        let text = hub.work_copy_text();
         assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        let text = hub.work_copy_text();
         hub.finish_rebuild(rebuilt(1));
         assert!(hub.work_copy_pinned());
         assert_eq!(
@@ -1435,6 +1520,106 @@ mod tests {
         hub.stop();
     }
 
+    /// The host loads `text` as the work copy, with a delta, into a running engine (see
+    /// [`loaded`]).
+    fn loaded_text(text: &str) -> Arc<Hub> {
+        let hub = loaded(None);
+        WorkCopyField::new(Arc::clone(&hub)).set(text.to_owned());
+        hub
+    }
+
+    /// The machine holding `copy()`'s work: its slot, its edit buffer (the edited mark aside) and
+    /// its sample under the same OS name, among other work.
+    fn holding_the_work() -> PatchPart {
+        let mut edit = [4; BODY_LEN];
+        edit[0] = 0;
+        PatchPart {
+            current_patch: 16,
+            edit_buffer: edit,
+            edited: false,
+            project_saved: false,
+            slots: vec![(7, [9; BODY_LEN]), (16, [5; BODY_LEN])],
+            samples: vec![listed(225, "Tone"), listed(226, "Other")],
+        }
+    }
+
+    /// A rebuild that did not bring everything back pins the copy in the saved text too, so the
+    /// pin holds when the project is opened again: the delta saved since then restores, but the
+    /// copy stays pinned and a refresh of the machine (which lacks the failed sample) leaves the
+    /// saved text as it is. The same for a rebuild that failed, and for one that never ran.
+    #[test]
+    fn a_partial_rebuilds_pin_is_saved_with_the_copy() {
+        type End<'a> = (&'a str, &'a dyn Fn(&Hub));
+        let ends: [End<'_>; 3] = [
+            ("partial", &|hub| hub.finish_rebuild(rebuilt(1))),
+            ("failed", &|hub| hub.finish_rebuild(Err(vxt_engine::disk::DiskError::NotVSynth))),
+            ("interrupted", &|hub| {
+                hub.restart_for_host(Path::new(crate::hub::tests::MISSING));
+                assert!(!hub.send_rebuild(copy()));
+            }),
+        ];
+        for (what, end) in ends {
+            let hub = loaded(Some(&copy()));
+            assert!(!saved(&hub).pinned, "{what}: loaded as saved");
+            assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+            end(&hub);
+            assert!(hub.work_copy_pinned(), "{what}");
+            let text = hub.work_copy_text();
+            assert_eq!(saved(&hub), WorkCopy { pinned: true, ..copy() }, "{what}: the saved copy is the loaded one, pinned");
+            hub.stop();
+
+            // The project opened again: the delta the session saved restores.
+            let hub = loaded_text(&text);
+            assert!(hub.work_copy_pinned(), "{what}");
+            assert_eq!(hub.rebuild_due_with(Some(RestoreReport::Restored), VSYNTH), None);
+            assert!(hub.work_copy_pinned(), "{what}: a restored delta does not unpin a pinned copy");
+            assert!(!hub.keep_work_copy(Some(&part(1, vec![listed(225, "Other")])), CardMode::VSynth, hub.work.epoch()));
+            assert_eq!(hub.work_copy_text(), text, "{what}: the refresh leaves the saved copy");
+            hub.stop();
+        }
+    }
+
+    /// A pinned copy unpins once a refresh sees its work back in the machine: every slot of the
+    /// copy with its body, the edit buffer (its edited mark aside), every sample under its OS
+    /// name. Until then the refresh leaves it.
+    #[test]
+    fn a_pinned_copy_unpins_when_its_work_is_back() {
+        let text = encode_base64(&WorkCopy { pinned: true, ..copy() }.encode());
+        let hub = loaded_text(&text);
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::Restored), VSYNTH), None);
+        let refresh = |p: &PatchPart| hub.keep_work_copy(Some(p), CardMode::VSynth, hub.work.epoch());
+        let full = holding_the_work();
+        let not_back: Vec<(&str, PatchPart)> = vec![
+            ("the sample is missing", PatchPart { samples: vec![listed(226, "Other")], ..full.clone() }),
+            ("another slot body", PatchPart { slots: vec![(16, [6; BODY_LEN])], ..full.clone() }),
+            ("the slot is factory", PatchPart { slots: Vec::new(), ..full.clone() }),
+            ("another edit buffer", PatchPart { edit_buffer: [8; BODY_LEN], ..full.clone() }),
+        ];
+        for (what, p) in &not_back {
+            assert!(!refresh(p), "{what}");
+            assert!(hub.work_copy_pinned(), "{what}");
+            assert_eq!(*hub.work_copy_text(), text, "{what}");
+        }
+        assert!(refresh(&full), "the work is back: the refresh writes the machine's copy");
+        assert!(!hub.work_copy_pinned());
+        let now = saved(&hub);
+        assert!(!now.pinned);
+        assert_eq!(now.samples.iter().map(|f| (f.number, f.os_name.as_str())).collect::<Vec<_>>(), [(225, "Tone")], "the store's file");
+        hub.stop();
+    }
+
+    /// Reset to factory unpins a pinned copy (and drops it).
+    #[test]
+    fn reset_unpins_a_pinned_copy() {
+        let hub = loaded_text(&encode_base64(&WorkCopy { pinned: true, ..copy() }.encode()));
+        assert!(hub.work_copy_pinned());
+        assert!(hub.reset_to_factory());
+        assert!(!hub.work_copy_pinned());
+        assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert!(!saved(&hub).pinned);
+        hub.stop();
+    }
+
     #[test]
     fn a_full_rebuild_unpins_it() {
         let hub = loaded(Some(&copy()));
@@ -1449,7 +1634,18 @@ mod tests {
         assert_eq!(hub.rebuild_note().as_deref(), Some(&*done));
         assert_eq!(hub.restore_note_with(fresh()).as_deref(), Some(&*done), "the editor shows it");
         assert!(hub.saved.is_dirty(), "the rebuilt work is saved again");
+        assert!(saved(&hub).pinned, "pinned in the saved text while the rebuild ran");
         assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert!(!saved(&hub).pinned, "the copy follows the machine again");
+        hub.stop();
+
+        // A copy saved pinned: a full rebuild unpins it too.
+        let hub = loaded_text(&encode_base64(&WorkCopy { pinned: true, ..copy() }.encode()));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        hub.finish_rebuild(rebuilt(0));
+        assert!(!hub.work_copy_pinned());
+        assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert!(!saved(&hub).pinned);
         hub.stop();
     }
 
@@ -1496,15 +1692,16 @@ mod tests {
         hub.stop();
     }
 
+    /// A host save during the rebuild gets the loaded copy, pinned (see
+    /// `a_partial_rebuilds_pin_is_saved_with_the_copy`).
     #[test]
     fn host_save_during_a_rebuild_returns_the_loaded_copy() {
         let hub = loaded(Some(&copy()));
         let field = WorkCopyField::new(Arc::clone(&hub));
-        let loaded_text = field.map(String::clone);
         assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        let pinned = encode_base64(&WorkCopy { pinned: true, ..copy() }.encode());
         assert!(!hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
-        assert_eq!(field.map(String::clone), loaded_text);
-        assert_eq!(saved(&hub), copy());
+        assert_eq!(field.map(String::clone), pinned);
         hub.stop();
     }
 

@@ -48,6 +48,10 @@ pub struct WorkCopy {
     pub edited: bool,
     /// The OS's "project saved" byte.
     pub project_saved: bool,
+    /// Kept as it is: a rebuild of this copy did not bring all of it back (or did not end), so
+    /// the plugin must not write the machine's work over it until that work is back. Saved with
+    /// the copy, so the pin holds when the project is opened again.
+    pub pinned: bool,
     /// Every user slot whose body differs from the boot snapshot, as `(slot, body)`.
     pub slots: Vec<(u16, [u8; BODY_LEN])>,
     /// The user samples the plugin has a file for.
@@ -89,13 +93,14 @@ impl WorkCopy {
     /// part and rarely changed, can be encoded once and joined to each new patch part.
     #[must_use]
     pub fn encode_patch_part(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(16 + BODY_LEN * (1 + self.slots.len()) + 2 * self.slots.len());
+        let mut out = Vec::with_capacity(17 + BODY_LEN * (1 + self.slots.len()) + 2 * self.slots.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&WORK_COPY_VERSION.to_le_bytes());
         out.extend_from_slice(&self.current_patch.to_le_bytes());
         out.extend_from_slice(&self.edit_buffer);
         out.push(u8::from(self.edited));
         out.push(u8::from(self.project_saved));
+        out.push(u8::from(self.pinned));
         put_len(&mut out, self.slots.len());
         for (slot, body) in &self.slots {
             out.extend_from_slice(&slot.to_le_bytes());
@@ -122,6 +127,7 @@ impl WorkCopy {
         let edit_buffer = r.body("edit buffer")?;
         let edited = r.flag("edited")?;
         let project_saved = r.flag("project saved")?;
+        let pinned = r.flag("pinned")?;
 
         let count = r.u32("slot count")? as usize;
         // Each slot is at least 2 + BODY_LEN bytes, so a count the data cannot hold is refused
@@ -151,7 +157,7 @@ impl WorkCopy {
         if !r.0.is_empty() {
             return Err(WorkCopyError::Damaged("trailing bytes"));
         }
-        Ok(Self { current_patch, edit_buffer, edited, project_saved, slots, samples })
+        Ok(Self { current_patch, edit_buffer, edited, project_saved, pinned, slots, samples })
     }
 }
 
@@ -237,6 +243,7 @@ mod tests {
             edit_buffer: [7; BODY_LEN],
             edited: true,
             project_saved: false,
+            pinned: false,
             slots: vec![(3, [1; BODY_LEN]), (511, [2; BODY_LEN])],
             samples: vec![
                 SampleFile {
@@ -274,6 +281,19 @@ mod tests {
         assert_eq!(WorkCopy::decode(&split), Ok(c));
     }
 
+    /// The pin goes with the record, and only 0 or 1 is a flag.
+    #[test]
+    fn a_pinned_copy_round_trips() {
+        let c = WorkCopy { pinned: true, ..sample() };
+        let bytes = c.encode();
+        assert_eq!(WorkCopy::decode(&bytes), Ok(c));
+        let at = 4 + 2 + 2 + BODY_LEN + 2;
+        assert_eq!(bytes[at], 1, "the flag follows the project-saved byte");
+        let mut bad = bytes;
+        bad[at] = 2;
+        assert!(matches!(WorkCopy::decode(&bad), Err(WorkCopyError::Damaged(_))));
+    }
+
     #[test]
     fn an_unknown_version_is_refused() {
         let mut bytes = sample().encode();
@@ -295,7 +315,7 @@ mod tests {
         c.slots.clear();
         c.samples.clear();
         let bytes = c.encode();
-        let slots_at = 4 + 2 + 2 + BODY_LEN + 2;
+        let slots_at = 4 + 2 + 2 + BODY_LEN + 3;
         let mut bad = bytes.clone();
         bad[slots_at..slots_at + 4].copy_from_slice(&60_000u32.to_le_bytes());
         assert!(matches!(WorkCopy::decode(&bad), Err(WorkCopyError::Damaged(_))));

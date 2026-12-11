@@ -1043,6 +1043,7 @@ fn work_on_patch_18(env: &Env, rep: &mut Report) -> (WorkCopy, [u8; vxt_engine::
         edit_buffer: edit,
         edited: edit[0] != 0,
         project_saved: false,
+        pinned: false,
         slots: synth_state::changed_slots(xt, &base),
         samples: vec![SampleFile { number: 226, os_name: "Restore".into(), file_name: "Restore.wav".into(), edited: true, bytes: tone }],
     };
@@ -1212,6 +1213,7 @@ fn restore_work_saves_only_when_the_work_was_saved() {
             edit_buffer: synth_state::edit_buffer(xt).expect("edit buffer"),
             edited: false,
             project_saved,
+            pinned: false,
             slots: Vec::new(),
             samples: vec![
                 SampleFile { number: 225, os_name: "Kept A".into(), file_name: "a.wav".into(), edited: false, bytes: sine(440.0, 1.0) },
@@ -1261,6 +1263,7 @@ fn restore_work_refuses_another_os_or_layout() {
             edit_buffer: synth_state::user_slot(xt, 0).expect("slot"),
             edited: true,
             project_saved: true,
+            pinned: false,
             slots: vec![(WORK_PATCH, synth_state::user_slot(xt, 0).expect("slot"))],
             samples: vec![SampleFile { number: 225, os_name: "No".into(), file_name: "no.wav".into(), edited: true, bytes: sine(440.0, 1.0) }],
         };
