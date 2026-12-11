@@ -688,9 +688,15 @@ impl Hub {
 
     /// The engine of `generation` was started, for `why`. A start for the host while the load's
     /// decision is still to come is the load's start; any other start ends the chance of a
-    /// rebuild.
+    /// rebuild. A start a newer one has replaced records nothing (two starts finishing out of
+    /// order): the phase follows the newest engine. Checked under the phase's lock, and a start
+    /// records only after its generation is bumped, so the newer start's record always comes
+    /// after this check.
     pub(crate) fn work_started(&self, generation: u64, why: Start) {
         let mut rebuild = lock(&self.work.rebuild);
+        if generation != self.generation() {
+            return;
+        }
         rebuild.phase = match (&rebuild.phase, why) {
             (Phase::Loaded | Phase::Started(_), Start::Host) => Phase::Started(generation),
             _ => Phase::Idle,
@@ -710,6 +716,12 @@ impl Hub {
     /// has not reported yet (or not begun), and the copy is kept from the refresher for it.
     pub(crate) fn rebuild_pending(&self) -> bool {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_)) && self.work.pinned()
+    }
+
+    /// Make the phase wait for the engine of `generation` (tests only).
+    #[cfg(test)]
+    pub(crate) fn force_started(&self, generation: u64) {
+        lock(&self.work.rebuild).phase = Phase::Started(generation);
     }
 
     /// After a capture by an engine running `card`: keep the patch part as the work copy (see
@@ -748,6 +760,19 @@ impl Hub {
     pub(crate) fn rebuild_due_from(&self, view: EngineView) -> Option<WorkCopy> {
         let EngineView { generation, card, report } = view;
         let mut rebuild = lock(&self.work.rebuild);
+        // The phase waits for an engine a newer one replaced: its report never comes. The newer
+        // engine, once ready, ends the wait without a rebuild (only the load's own start may
+        // rebuild), so refreshes are kept again; a delta it restored wins, as at a decision.
+        if let Phase::Started(g) = rebuild.phase
+            && generation > g
+            && let Some(report) = &report
+        {
+            rebuild.phase = Phase::Idle;
+            if matches!(report, RestoreReport::Restored) {
+                self.unpin_restored();
+            }
+            return None;
+        }
         if !matches!(rebuild.phase, Phase::Started(g) if g == generation) {
             return None;
         }
@@ -763,9 +788,7 @@ impl Hub {
                 // The delta wins: the refresher writes the copy again. A copy saved pinned stays
                 // pinned (an earlier rebuild of it did not bring everything back) until its work
                 // is back; so does a copy of a later version: this build cannot read it.
-                if self.work.error().is_none() && !self.work.offered().is_some_and(|c| c.pinned) {
-                    self.work.pin(false);
-                }
+                self.unpin_restored();
                 return None;
             }
             RestoreReport::Fresh(reason) => reason.clone(),
@@ -786,6 +809,13 @@ impl Hub {
         // rebuild that fails, stops part way or never ends leaves the copy pinned in the project.
         self.work.persist_pin(&copy, epoch);
         Some(copy)
+    }
+
+    /// The delta restored: unpin the copy, unless it was saved pinned or cannot be read.
+    fn unpin_restored(&self) {
+        if self.work.error().is_none() && !self.work.offered().is_some_and(|c| c.pinned) {
+            self.work.pin(false);
+        }
     }
 
     /// The rebuild's answer: a rebuild that brought everything back unpins the copy, so the
@@ -1568,6 +1598,41 @@ mod tests {
         assert_eq!(hub.rebuild_due_from(this), None);
         assert!(!hub.work_copy_pinned(), "this engine restored its delta: the delta wins");
         assert_eq!(hub.rebuild_note(), None);
+        hub.stop();
+    }
+
+    /// Two engine starts finishing out of order: the late record of the older start leaves the
+    /// phase on the newer engine. And should the phase still wait for an engine a newer one
+    /// replaced, that engine's report never comes: the newer engine, once ready, ends the wait
+    /// (no rebuild), and refreshes are kept again.
+    #[test]
+    fn a_phase_left_on_a_replaced_engine_does_not_block_saving() {
+        let hub = loaded(Some(&copy()));
+        let now = hub.generation();
+        assert!(hub.rebuild_pending());
+        hub.work_started(now - 1, crate::hub::Start::Card);
+        assert!(hub.rebuild_pending(), "a late, older start records nothing");
+
+        hub.force_started(now - 1);
+        let ready = |report| EngineView { generation: now, card: VSYNTH, report };
+        assert_eq!(hub.rebuild_due_from(ready(None)), None);
+        assert!(hub.rebuild_pending(), "no engine is ready yet");
+        assert_eq!(hub.rebuild_due_from(ready(fresh())), None, "no rebuild");
+        assert!(!hub.rebuild_pending(), "the newer engine ends the wait");
+        assert!(hub.work_copy_pinned(), "it did not restore: the copy is kept");
+        *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
+        hub.saved.note_change();
+        hub.run_refresh(std::time::Instant::now());
+        assert_eq!(*hub.saved_state_text(), encode_base64(&[9u8; 32]), "refreshes are kept again");
+        hub.stop();
+
+        // The newer engine restored its delta: the delta wins, as a decision would have it.
+        let hub = loaded(Some(&copy()));
+        hub.force_started(hub.generation() - 1);
+        let view = EngineView { generation: hub.generation(), card: VSYNTH, report: Some(RestoreReport::Restored) };
+        assert_eq!(hub.rebuild_due_from(view), None);
+        assert!(!hub.rebuild_pending());
+        assert!(!hub.work_copy_pinned());
         hub.stop();
     }
 
