@@ -27,6 +27,7 @@ mod port;
 pub mod qos;
 pub mod usage;
 pub mod wavefile;
+pub mod work_copy;
 pub mod resample;
 pub mod screen;
 mod shared;
@@ -40,6 +41,7 @@ pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, Panel
 #[cfg(feature = "profiling")]
 pub use engine::ProfileCounters;
 pub use synth_state::{SynthCatalog, SynthState, SysexImage};
+pub use work_copy::{SampleFile, WORK_COPY_VERSION, WorkCopy, WorkCopyError};
 pub use state::{release_snapshot_base, RestoreReport, StateError, StateRequester, StateTiming};
 pub use framebuffer::Framebuffer;
 pub use load_mute::{LoadHold, LoadMute};
