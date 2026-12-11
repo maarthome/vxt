@@ -419,7 +419,7 @@ impl Hub {
         self.park_for(PARK_GRACE);
     }
 
-    fn park_for(self: &Arc<Self>, grace: Duration) {
+    pub(crate) fn park_for(self: &Arc<Self>, grace: Duration) {
         if self.saved.is_stopping() {
             return;
         }

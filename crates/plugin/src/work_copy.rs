@@ -706,6 +706,12 @@ impl Hub {
         self.work.offer(copy, due);
     }
 
+    /// Whether the rebuild of a copy the host gave is still to be decided: a host load's start
+    /// has not reported yet (or not begun), and the copy is kept from the refresher for it.
+    pub(crate) fn rebuild_pending(&self) -> bool {
+        matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_)) && self.work.pinned()
+    }
+
     /// After a capture by an engine running `card`: keep the patch part as the work copy (see
     /// `WorkCopyState::refreshed`). Runs on the refresher, never on a host callback. A capture
     /// that replaced the copy before the host's arrived ends the chance of a rebuild.
@@ -1476,6 +1482,32 @@ mod tests {
         hub.stop();
     }
 
+    /// The host deactivates the plugin during the fresh boot, before the rebuild is decided (the
+    /// refresher does not tend the copy while parked), for longer than the grace period: the
+    /// release takes one more refresh, which reads the fresh boot. That capture must not replace
+    /// the host's delta: a host save meanwhile gets the host's delta with the copy, and the
+    /// restart on reactivation starts from the host's delta again, so it is fresh again and the
+    /// rebuild is still due. (No OS boots in this test: the release's capture is given.)
+    #[test]
+    fn a_capture_before_the_decision_keeps_the_hosts_delta() {
+        let host = [7u8; 32];
+        let hub = loaded(Some(&copy()));
+        hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch());
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        assert_eq!(*hub.work_copy_text(), encode_base64(&copy().encode()), "and the loaded copy");
+        hub.park_for(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        while hub.has_engine() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the parked engine was not released");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert!(hub.saved.applied_is(&host), "the restart starts from the host's delta");
+        assert!(hub.work_copy_pinned());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "the rebuild is still due");
+        hub.stop();
+    }
+
     /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
     /// a later restart in the same session rebuilds nothing.
     #[test]
@@ -1799,8 +1831,6 @@ mod tests {
         hub.stop();
     }
 
-    /// A host save during the rebuild gets the loaded copy, pinned (see
-    /// `a_partial_rebuilds_pin_is_saved_with_the_copy`).
     /// A rebuild whose samples the OS names otherwise than the copy (it does not keep characters
     /// a FAT name cannot hold): each file follows its sample to the OS's name, and its number,
     /// so the next refresh keeps them all.
@@ -1843,6 +1873,8 @@ mod tests {
         hub.stop();
     }
 
+    /// A host save during the rebuild gets the loaded copy, pinned (see
+    /// `a_partial_rebuilds_pin_is_saved_with_the_copy`).
     #[test]
     fn host_save_during_a_rebuild_returns_the_loaded_copy() {
         let hub = loaded(Some(&copy()));

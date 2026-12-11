@@ -22,7 +22,8 @@
 //! - Host load: the stored delta is kept and given to the engine at its next start. It is applied
 //!   only if it was made for the same package and emulator version; otherwise the engine boots as
 //!   it would without one, rebuilds the user's work from the work copy (see `work_copy`), and the
-//!   editor says why.
+//!   editor says why. Until that rebuild is decided no delta is kept (`Hub::keep_capture`): the
+//!   fresh boot's would restore at the next start and the work would never be rebuilt.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -476,16 +477,16 @@ impl Hub {
         let Some(requester) = self.ready_requester() else {
             return Refresh::NotReady;
         };
+        // The machine before the rebuild is decided is no state to keep (see `keep_capture`):
+        // asked again, like a busy engine, once the decision is made.
+        if self.rebuild_pending() {
+            return Refresh::Busy;
+        }
         // Read before the capture: a reset or a load after it keeps its work copy.
         let epoch = self.work.epoch();
         match requester.request_work(timeout) {
             Ok((delta, timing, part)) => {
-                self.saved.store(&delta);
-                // The work copy of the same moment; left as it is on a card OS.
-                if let Some(card) = self.engine_card() {
-                    self.keep_work_copy(part.as_ref(), card, epoch);
-                }
-                Refresh::Taken(timing)
+                if self.keep_capture(&delta, part.as_ref(), epoch) { Refresh::Taken(timing) } else { Refresh::Busy }
             }
             // Not a failure: the last delta is the one to keep while a flow runs.
             Err(StateError::Busy) => Refresh::Busy,
@@ -494,6 +495,24 @@ impl Hub {
                 Refresh::Failed
             }
         }
+    }
+
+    /// Keep what a capture read (at the work copy's `epoch`): `delta` as the newest state, and the
+    /// work copy of the same moment, left as it is on a card OS. Nothing is kept while the rebuild
+    /// of a copy the host gave is still to be decided ([`Hub::rebuild_pending`]): the machine is
+    /// then a fresh boot without the user's work, and its delta, saved with the copy or made the
+    /// next start's (a release after a long deactivation), would restore at the next start and
+    /// leave the copy unrebuilt. The host's delta stays the saved one, so that start is fresh
+    /// again and the rebuild still due. Returns whether the capture was kept.
+    pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64) -> bool {
+        if self.rebuild_pending() {
+            return false;
+        }
+        self.saved.store(delta);
+        if let Some(card) = self.engine_card() {
+            self.keep_work_copy(part, card, epoch);
+        }
+        true
     }
 
     /// One refresh: clean the dirty flag, take a delta, and record how it went
