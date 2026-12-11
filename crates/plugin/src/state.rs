@@ -7,14 +7,15 @@
 //! - Host save never waits. The field returns the newest delta the plugin already holds, encoded
 //!   once when it was taken, or an empty string before the first one. It never asks the engine for
 //!   anything, so a save made while the host holds its audio lock cannot stall on the engine.
-//! - Refreshes are taken in the background, by one thread at utility priority: when the state is
-//!   dirty (panel input, any MIDI message, or a change since the last delta), at most every
-//!   [`REFRESH_EVERY`], only once panel input has been quiet for [`INPUT_QUIET`], only while no
-//!   note is held, not within [`NOTE_QUIET`] of a note-on (a sequencer plays notes in patterns), and
-//!   not within [`PROGRAM_QUIET`] of a program change (a sequencer changes patches while it plays).
-//!   A dirty state is never older than [`MAX_STALE`] in the saved field: past that,
-//!   the refresh is taken whatever else is going on. Closing the editor and deactivating the plugin
-//!   take one more, if dirty, on a helper thread.
+//! - Refreshes (captures) are taken in the background, by one thread at utility priority, and only
+//!   for a change: the change log ([`Change`]) records what kinds of change came since the newest
+//!   delta (a program change, an edit, a controller, `SysEx`, a disk operation). Playing notes is
+//!   no change, so with nothing changed nothing is captured, however long the synth plays. A
+//!   capture is due once the last change is [`SETTLE`] old and the synth is not playing
+//!   ([`SavedState::is_playing`]): a capture pauses the engine for 13–77 ms, which a small buffer
+//!   cannot cover while it sounds, so playback always wins. A state changed while the synth plays
+//!   is captured once it stops. Closing the editor takes one more, if changed and not playing;
+//!   deactivating the plugin takes one, if changed, on a helper thread.
 //! - No state is taken while a flow drives the OS through its Disk screens: the engine answers
 //!   busy (`vxt_engine::StateError::Busy`), because a state saved there restores on a Disk screen
 //!   where the OS keeps its sound off. The last delta stays the saved one, the state stays dirty,
@@ -25,7 +26,7 @@
 //!   editor says why. Until that rebuild is decided no delta is kept (`Hub::keep_capture`): the
 //!   fresh boot's would restore at the next start and the work would never be rebuilt.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,17 +39,25 @@ use crate::hub::Hub;
 /// How long a refresh may wait for the engine to pause and encode its state. Refreshes run off the
 /// host's callbacks, so this bounds how long the refresher waits, not how long a save waits.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Shortest time between two refreshes that the engine is asked for.
-pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
-/// Panel input counts as activity for this long; refreshes wait for it to settle.
-pub const INPUT_QUIET: Duration = Duration::from_secs(2);
-/// After a program change, refreshes wait this long.
-pub const PROGRAM_QUIET: Duration = Duration::from_secs(10);
-/// After any note-on (any channel), refreshes wait this long, even when no note is held.
-pub const NOTE_QUIET: Duration = Duration::from_secs(5);
-/// A changed state is saved within this long, whatever else is going on (notes held, input), unless
-/// a flow through the OS's Disk screens runs that long: no state can be had then.
-pub const MAX_STALE: Duration = Duration::from_mins(5);
+/// A change is captured once no other has come for this long. A panel drag, a run of `SysEx` or a
+/// browse through patches moves it on with each step, so one capture follows the edit instead of
+/// one per step; short enough that a save made a moment after the edit finds it.
+pub const SETTLE: Duration = Duration::from_secs(1);
+/// After any note-on (any channel), the synth counts as playing this long, even when no note is
+/// held: a player or a sequencer pauses between notes, and a capture in the gap would land on the
+/// next one. Two seconds is a bar at 120 bpm.
+pub const NOTE_QUIET: Duration = Duration::from_secs(2);
+/// The output counts as sounding until it has been below [`SOUND_FLOOR`] this long: a release or
+/// an effect tail that dies away is still sound, and a capture that pauses the engine would cut it.
+pub const SOUND_QUIET: Duration = Duration::from_millis(300);
+/// A block sounds when its swing reaches this (either channel, before the output gain): -80 dBFS,
+/// well under anything audible. The swing is the peak around the block's own mean, not around
+/// zero: a silent engine still puts out a small DC offset, up to about -70 dBFS on some patches,
+/// and that offset is no sound.
+pub const SOUND_FLOOR: f32 = 1e-4;
+/// After a refresh failed (the engine did not answer in time), the next is asked this long after:
+/// a stalled engine is not asked again every tick.
+pub const FAILED_RETRY: Duration = Duration::from_secs(30);
 /// After the engine answered busy (a flow runs through the OS's Disk screens), the refresh is
 /// tried again after this long.
 pub const BUSY_RETRY: Duration = Duration::from_secs(2);
@@ -121,7 +130,11 @@ impl PersistentField<'_, String> for MachineState {
                     self.hub.ensure_package_and_card(&package, self.hub.card());
                 }
             }
-            Ok(delta) => self.hub.offer_restore(&delta),
+            Ok(delta) => {
+                // Until the `work-copy` set that follows brings the project's copy.
+                self.hub.work.note_copy_missing(true);
+                self.hub.offer_restore(&delta);
+            }
             Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
         }
         self.hub.host_load_set();
@@ -205,6 +218,72 @@ impl PersistentField<'_, String> for PcCardField {
     }
 }
 
+/// A kind of change to the machine since the newest delta: one bit of the change log. Only these
+/// make a capture due; playing (notes, pitch bend, aftertouch, clock) changes nothing that is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Another patch was chosen: a program change, a bank select, the editor's patch list.
+    Patch,
+    /// The user edited something on the panel or in the editor.
+    Edit,
+    /// A MIDI controller other than a bank select. Conservative: the OS may store some (a CC that
+    /// edits a parameter, or one it keeps as the current value).
+    Controller,
+    /// A `SysEx` message from the host: it can write any parameter.
+    SysEx,
+    /// The internal disk or the samples changed: a flow through the Disk screens, an import, a
+    /// read-back.
+    Disk,
+    /// Anything else that has to be captured: a reset, a finished rebuild.
+    Other,
+}
+
+impl Change {
+    const ALL: [Self; 6] = [Self::Patch, Self::Edit, Self::Controller, Self::SysEx, Self::Disk, Self::Other];
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// The kinds in `bits`, for the log line of a refresh.
+    fn names(bits: u8) -> String {
+        let names: Vec<String> = Self::ALL.iter().filter(|c| bits & c.bit() != 0).map(|c| format!("{c:?}").to_lowercase()).collect();
+        if names.is_empty() { "none".into() } else { names.join("+") }
+    }
+}
+
+/// The largest distance of a sample from its channel's mean over `frames`: the block's swing,
+/// blind to a DC offset. Allocation-free: the audio thread calls it.
+fn block_swing(frames: &[[f32; 2]]) -> f32 {
+    if frames.is_empty() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "an audio block is far under 2^24 frames")]
+    let n = frames.len() as f32;
+    let sum = frames.iter().fold([0.0f32; 2], |s, f| [s[0] + f[0], s[1] + f[1]]);
+    let mean = [sum[0] / n, sum[1] / n];
+    frames.iter().fold(0.0f32, |m, f| m.max((f[0] - mean[0]).abs()).max((f[1] - mean[1]).abs()))
+}
+
+/// The change a MIDI message makes to the machine's saved state, if any: a program change or a bank
+/// select (CC 0, CC 32) chooses a patch, any other controller may be stored, `SysEx` may write
+/// anything. Notes, aftertouch, pitch bend, all-notes-off and all-sound-off (CC 123, 120), clock and
+/// the other system messages change nothing. Allocation-free: the audio thread calls it.
+#[must_use]
+pub fn midi_change(bytes: &[u8]) -> Option<Change> {
+    let &status = bytes.first()?;
+    match status {
+        0xF0 => Some(Change::SysEx),
+        0xF1..=0xFF => None,
+        _ => match (status & 0xF0, bytes.get(1)) {
+            (0xC0, _) | (0xB0, Some(0 | 32)) => Some(Change::Patch),
+            (0xB0, Some(120 | 123)) => None,
+            (0xB0, _) => Some(Change::Controller),
+            _ => None,
+        },
+    }
+}
+
 /// The outcome of asking the engine for a delta.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
@@ -227,20 +306,22 @@ pub struct SavedState {
     pending: Mutex<Option<Vec<u8>>>,
     /// Fingerprint of the delta the running engine was started from, if any.
     applied: Mutex<Option<u64>>,
-    last_input: Mutex<Option<Instant>>,
-    last_refresh: Mutex<Option<Instant>>,
     /// When the engine last answered a refresh busy (see [`BUSY_RETRY`]).
     last_busy: Mutex<Option<Instant>>,
-    /// Set by any change to the machine's state since the newest delta was taken.
-    dirty: AtomicBool,
-    /// When the state became dirty, in nanoseconds from the epoch (meaningful while dirty).
-    dirty_since: AtomicU64,
+    /// When a refresh last failed (see [`FAILED_RETRY`]).
+    last_failed: Mutex<Option<Instant>>,
+    /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
+    changes: AtomicU8,
+    /// When the last change came, as nanoseconds from the epoch plus one; zero for none.
+    last_change: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
     held: [AtomicU64; 32],
-    /// When the last program change came, as nanoseconds from the epoch plus one; zero for none.
-    last_program: AtomicU64,
-    /// When the last note-on came (any channel), in the same form as `last_program`.
+    /// When the last note-on came (any channel), in the same form as `last_change`.
     last_note_on: AtomicU64,
+    /// Whether the host's transport played in the last audio block.
+    transport_playing: AtomicBool,
+    /// When the output's swing last reached [`SOUND_FLOOR`], in the same form as `last_change`.
+    last_sound: AtomicU64,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
     turn: Mutex<()>,
     refresher_started: AtomicBool,
@@ -300,22 +381,20 @@ impl SavedState {
         *Self::lock(&self.applied) == Some(fingerprint(delta))
     }
 
-    /// Panel input happened: the state changed, and it is refreshed once the input settles.
-    pub fn note_input(&self) {
-        *Self::lock(&self.last_input) = Some(Instant::now());
-        self.note_change();
+    /// The machine's state changed by a `change`: logged, and captured once the changes have
+    /// settled and the synth is not playing. Atomics only, safe on the audio thread.
+    pub fn note_change(&self, change: Change) {
+        self.changes.fetch_or(change.bit(), Ordering::Relaxed);
+        self.last_change.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
     }
 
-    /// The machine's state changed (a MIDI message, a panel input, a restore). Atomics only.
-    pub fn note_change(&self) {
-        if !self.dirty.swap(true, Ordering::Relaxed) {
-            self.dirty_since.store(ns_since_epoch(Instant::now()), Ordering::Relaxed);
-        }
-    }
-
-    /// What a MIDI message does to the refresh's deferral: note on and off (held notes), a
-    /// program change, all notes off. Atomics only, safe on the audio thread.
+    /// A MIDI message from the host: its change to the saved state, if any ([`midi_change`]), and
+    /// what it says about playing (held notes, the last note-on). Atomics only, safe on the audio
+    /// thread.
     pub fn note_midi(&self, bytes: &[u8]) {
+        if let Some(change) = midi_change(bytes) {
+            self.note_change(change);
+        }
         let Some((&status, data)) = bytes.split_first() else {
             return;
         };
@@ -331,8 +410,27 @@ impl SavedState {
                 self.held[channel * 2].store(0, Ordering::Relaxed);
                 self.held[channel * 2 + 1].store(0, Ordering::Relaxed);
             }
-            (0xC0, _) => self.last_program.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed),
             _ => {}
+        }
+    }
+
+    /// Whether the host's transport plays, once per audio block. Atomics only.
+    pub fn note_transport(&self, playing: bool) {
+        self.transport_playing.store(playing, Ordering::Relaxed);
+    }
+
+    /// An audio block's output `frames`, at the block's time `at`: its swing, the largest distance
+    /// of a sample from its channel's mean over the block, for [`SavedState::note_output`]. Two
+    /// folds, no allocation: once per audio block.
+    pub fn note_output_frames(&self, frames: &[[f32; 2]], at: Instant) {
+        self.note_output(block_swing(frames), at);
+    }
+
+    /// The swing of an audio block's output (see [`SavedState::note_output_frames`]), at the
+    /// block's time `at`: a block at or over [`SOUND_FLOOR`] is sound. Atomics only.
+    pub fn note_output(&self, swing: f32, at: Instant) {
+        if swing >= SOUND_FLOOR {
+            self.last_sound.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
         }
     }
 
@@ -367,82 +465,113 @@ impl SavedState {
         last != 0 && Duration::from_nanos(ns_since_epoch(now).saturating_sub(last - 1)) < window
     }
 
-    /// Whether the state changed since the newest delta was taken.
+    /// Whether the state changed since the newest delta was taken: the change log is not empty.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
+        self.changes() != 0
     }
 
-    /// Whether the background refresher should take a delta now: the state is dirty, panel input
-    /// has been quiet for [`INPUT_QUIET`], and [`REFRESH_EVERY`] has passed since the last refresh.
+    /// The change log: the [`Change`] bits made since the newest delta.
+    #[must_use]
+    pub fn changes(&self) -> u8 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    /// Whether the background refresher should take a delta now: the change log is not empty, the
+    /// last change is [`SETTLE`] old, the synth is not playing ([`SavedState::is_playing`]), and no
+    /// busy answer within [`BUSY_RETRY`] or failure within [`FAILED_RETRY`] holds it back. Nothing
+    /// overrides playing: a capture pauses the engine, and playback always wins.
     #[must_use]
     pub fn refresh_due(&self, now: Instant) -> bool {
         if !self.is_dirty() {
             return false;
         }
-        // A flow runs: no state can be had, however stale, until it ends.
-        if Self::lock(&self.last_busy).is_some_and(|t| now.saturating_duration_since(t) < BUSY_RETRY) {
+        // A flow runs: no state can be had until it ends. A stalled engine is not asked every tick.
+        let recent = |at: &Mutex<Option<Instant>>, window| Self::lock(at).is_some_and(|t| now.saturating_duration_since(t) < window);
+        if recent(&self.last_busy, BUSY_RETRY) || recent(&self.last_failed, FAILED_RETRY) {
             return false;
         }
-        // The staleness guarantee overrides every deferral below.
-        let dirty_for = Duration::from_nanos(ns_since_epoch(now).saturating_sub(self.dirty_since.load(Ordering::Relaxed)));
-        if dirty_for >= MAX_STALE {
-            return true;
-        }
-        let spaced = Self::lock(&self.last_refresh).is_none_or(|t| now.duration_since(t) >= REFRESH_EVERY);
-        spaced && self.is_quiet(now)
+        self.is_quiet(now)
     }
 
-    /// Whether the user is neither playing nor using the panel at `now`: no note held, no note-on
-    /// within [`NOTE_QUIET`], no program change within [`PROGRAM_QUIET`], panel input quiet for
-    /// [`INPUT_QUIET`]. Refreshes wait for this (up to [`MAX_STALE`]); so does the work copy's
-    /// read-back from the internal disk, which never has to run.
+    /// What a logged change waits for at `now`, for the log: the first rule that holds the capture
+    /// back, or `None` when nothing is logged or nothing holds it back.
+    #[must_use]
+    pub fn capture_waits_for(&self, now: Instant) -> Option<&'static str> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let recent = |at: &Mutex<Option<Instant>>, window| Self::lock(at).is_some_and(|t| now.saturating_duration_since(t) < window);
+        if recent(&self.last_busy, BUSY_RETRY) {
+            return Some("busy");
+        }
+        if recent(&self.last_failed, FAILED_RETRY) {
+            return Some("failed");
+        }
+        if self.transport_playing.load(Ordering::Relaxed) {
+            return Some("transport");
+        }
+        if self.held_notes() > 0 {
+            return Some("held notes");
+        }
+        if Self::within(&self.last_note_on, now, NOTE_QUIET) {
+            return Some("note-on");
+        }
+        if Self::within(&self.last_sound, now, SOUND_QUIET) {
+            return Some("sound");
+        }
+        if Self::within(&self.last_change, now, SETTLE) {
+            return Some("settle");
+        }
+        None
+    }
+
+    /// Whether the synth plays at `now`: the host's transport plays, a note is held, a note-on came
+    /// within [`NOTE_QUIET`], or the output sounded within [`SOUND_QUIET`]. No capture runs then.
+    #[must_use]
+    pub fn is_playing(&self, now: Instant) -> bool {
+        self.transport_playing.load(Ordering::Relaxed)
+            || self.held_notes() > 0
+            || Self::within(&self.last_note_on, now, NOTE_QUIET)
+            || Self::within(&self.last_sound, now, SOUND_QUIET)
+    }
+
+    /// Whether the synth is not playing ([`SavedState::is_playing`]) and the last change is
+    /// [`SETTLE`] old at `now`. Captures wait for this; so does the work copy's read-back from the
+    /// internal disk, which pauses the engine as a capture does.
     #[must_use]
     pub fn is_quiet(&self, now: Instant) -> bool {
-        let input = Self::lock(&self.last_input).is_none_or(|t| now.saturating_duration_since(t) >= INPUT_QUIET);
-        let recent = Self::within(&self.last_program, now, PROGRAM_QUIET) || Self::within(&self.last_note_on, now, NOTE_QUIET);
-        input && self.held_notes() == 0 && !recent
+        !self.is_playing(now) && !Self::within(&self.last_change, now, SETTLE)
     }
 
-    /// Mark the state clean before a refresh starts. Input that arrives during the refresh sets it
-    /// dirty again, so it is saved by the next refresh. Returns since when the state was dirty, for
-    /// a refresh that gives no delta ([`SavedState::refresh_ended`]).
-    fn begin_refresh(&self) -> u64 {
-        self.dirty.store(false, Ordering::Relaxed);
-        self.dirty_since.load(Ordering::Relaxed)
+    /// Take the change log before a refresh starts: the refresh covers these changes. A change made
+    /// during the refresh is logged again, so the next refresh saves it.
+    pub(crate) fn begin_refresh(&self) -> u8 {
+        self.changes.swap(0, Ordering::Relaxed)
     }
 
-    fn refreshed(&self, now: Instant) {
-        *Self::lock(&self.last_refresh) = Some(now);
-    }
-
-    /// The bookkeeping after a refresh begun at `now` on a state dirty since `since` (from
-    /// [`SavedState::begin_refresh`]) ended with `outcome`. A failure counts as a refresh, so the
-    /// engine is not asked again for [`REFRESH_EVERY`]. A busy answer leaves the state dirty since
-    /// it was, so the change is saved, and saved within [`MAX_STALE`] of when it was made, once the
-    /// flow has ended; it is asked again after [`BUSY_RETRY`].
-    fn refresh_ended(&self, outcome: Refresh, since: u64, now: Instant) {
+    /// The bookkeeping after a refresh begun at `now`, covering the changes `taken` (from
+    /// [`SavedState::begin_refresh`]), ended with `outcome`. A delta clears them; otherwise they go
+    /// back into the log. A failure holds the next refresh back for [`FAILED_RETRY`], a busy answer
+    /// (a flow runs) for [`BUSY_RETRY`].
+    fn refresh_ended(&self, outcome: Refresh, taken: u8, now: Instant) {
         match outcome {
-            Refresh::Taken(_) => self.refreshed(now),
+            Refresh::Taken(_) => {}
             Refresh::Failed => {
-                self.refreshed(now);
-                self.note_change();
+                *Self::lock(&self.last_failed) = Some(now);
+                self.keep_changes(taken);
             }
             Refresh::Busy => {
                 *Self::lock(&self.last_busy) = Some(now);
-                self.keep_dirty(since);
+                self.keep_changes(taken);
             }
-            Refresh::NotReady => self.note_change(),
+            Refresh::NotReady => self.keep_changes(taken),
         }
     }
 
-    /// Dirty again, and since `since` at the latest (a change made during the refresh is newer).
-    fn keep_dirty(&self, since: u64) {
-        if self.dirty.swap(true, Ordering::Relaxed) {
-            self.dirty_since.fetch_min(since, Ordering::Relaxed);
-        } else {
-            self.dirty_since.store(since, Ordering::Relaxed);
-        }
+    /// Put `taken` back into the change log: the refresh saved none of them.
+    fn keep_changes(&self, taken: u8) {
+        self.changes.fetch_or(taken, Ordering::Relaxed);
     }
 
     /// Hold the refresh turn, as a refresh in progress does (tests only).
@@ -575,12 +704,12 @@ impl Hub {
         true
     }
 
-    /// One refresh: clean the dirty flag, take a delta, and record how it went
+    /// One refresh: take the change log, take a delta, and record how it went
     /// ([`SavedState::refresh_ended`]).
     #[allow(clippy::cast_precision_loss, reason = "sizes and times for a log line")]
     pub(crate) fn run_refresh(&self, now: Instant) {
         let _turn = SavedState::lock(&self.saved.turn);
-        let since = self.saved.begin_refresh();
+        let taken = self.saved.begin_refresh();
         let before = usage::process_usage().unwrap_or_default();
         let started = Instant::now();
         let outcome = self.take_delta(REFRESH_TIMEOUT);
@@ -596,15 +725,16 @@ impl Hub {
             });
             crate::perf::note_line(format!(
                 "t={:.3} refresh {what} wall={:.1}ms encode={encode:.1}ms wait={wait:.1}ms delta={delta:.1}ms \
-                 payload={:.1}MB delta={:.1}KB minflt=+{faults} majflt=+{major} peak_rss=+{:.1}MB",
+                 payload={:.1}MB delta={:.1}KB minflt=+{faults} majflt=+{major} peak_rss=+{:.1}MB changes={}",
                 wall_secs(),
                 ms(wall),
                 payload as f64 / 1e6,
                 delta_bytes as f64 / 1e3,
                 rss_grow as f64 / 1e6,
+                Change::names(taken),
             ));
         };
-        self.saved.refresh_ended(outcome, since, now);
+        self.saved.refresh_ended(outcome, taken, now);
         match outcome {
             Refresh::Taken(t) => line("ok", Some(t)),
             Refresh::Failed => line("failed", None),
@@ -615,21 +745,27 @@ impl Hub {
 
     /// Take a delta now, on a helper thread, if the state changed since the newest one. Used when
     /// the editor closes and when the plugin is deactivated; neither waits for the refresh.
-    /// Refused once the plugin is being dropped: the state would not be saved any more.
+    /// Refused once the plugin is being dropped (the state would not be saved any more), and while
+    /// the synth plays unless the plugin is parked: a capture pauses the engine, and a deactivated
+    /// plugin plays nothing. The refresher captures the change once playing stops.
     pub fn save_soon(self: &Arc<Self>) {
-        if !self.saved.is_dirty() || self.saved.is_stopping() {
+        if !self.flush_allowed() {
             return;
         }
         let weak = Arc::downgrade(self);
         let _ = self.helpers.spawn("vxt-flush", move || {
             let _utility = vxt_engine::qos::set_utility();
             if let Some(hub) = weak.upgrade()
-                && hub.saved.is_dirty()
-                && !hub.saved.is_stopping()
+                && hub.flush_allowed()
             {
                 hub.run_refresh(Instant::now());
             }
         });
+    }
+
+    /// Whether [`Hub::save_soon`] may capture now: changed, not stopping, and parked or not playing.
+    fn flush_allowed(&self) -> bool {
+        self.saved.is_dirty() && !self.saved.is_stopping() && (self.is_parked() || !self.saved.is_playing(Instant::now()))
     }
 
     /// Whether an engine runs that was started from `delta` (not empty): setting it again
@@ -656,8 +792,8 @@ impl Hub {
         if self.saved.is_stopping() || !self.saved.claim_refresher() {
             return;
         }
-        // Nothing has been saved yet: the first delta is taken as soon as the engine is ready.
-        self.saved.note_change();
+        // Nothing is captured until something changes: a state the host gave stays the saved one,
+        // and a new instance saves none (it opens as a fresh boot, which is what it runs).
         let weak = Arc::downgrade(self);
         let signal = self.helpers.signal();
         let _ = self.helpers.spawn("vxt-state", move || {
@@ -665,6 +801,7 @@ impl Hub {
             let mut ticks = 0u32;
             let mut last: Option<(vxt_engine::Stats, Instant)> = None;
             let mut last_gate = String::new();
+            let mut last_waits: Option<&'static str> = None;
             while signal.sleep(REFRESHER_TICK) {
                 let Some(hub) = weak.upgrade() else { break };
                 if hub.saved.is_stopping() {
@@ -681,6 +818,17 @@ impl Hub {
                 }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
+                }
+                // What a logged change waits for, when that changes: why a state is not captured.
+                let waits = if parked { None } else { hub.saved.capture_waits_for(now) };
+                if waits != last_waits {
+                    crate::perf::note_line(format!(
+                        "t={:.3} capture waits for: {} (changes={})",
+                        wall_secs(),
+                        waits.unwrap_or("nothing"),
+                        Change::names(hub.saved.changes())
+                    ));
+                    last_waits = waits;
                 }
                 // Once per two seconds, the engine's counters for the log (JIT compiles especially).
                 ticks = ticks.wrapping_add(1);
@@ -876,146 +1024,186 @@ mod tests {
         assert_eq!(PersistentField::map(&field, |t: &String| t.clone()), "");
     }
 
-    /// The refresh rules: dirty, quiet input for 2 s, and 30 s since the last refresh.
+    /// MIDI from the host: notes, note off, aftertouch, pitch bend, all-notes-off, clock and the
+    /// other system messages are no change; a program change and a bank select choose a patch;
+    /// other controllers and `SysEx` are logged as theirs.
     #[test]
-    fn refresh_waits_for_dirty_quiet_input_and_thirty_seconds() {
+    fn midi_messages_are_classified() {
+        for playing in [
+            &[0x90, 60, 100][..],
+            &[0x80, 60, 0],
+            &[0x93, 64, 0],
+            &[0xA0, 60, 40],
+            &[0xD0, 40],
+            &[0xE0, 0, 64],
+            &[0xB0, 123, 0],
+            &[0xB5, 120, 0],
+            &[0xF8],
+            &[0xFA],
+            &[0xF2, 0, 0],
+            &[],
+        ] {
+            assert_eq!(midi_change(playing), None, "{playing:02X?} is no change");
+        }
+        assert_eq!(midi_change(&[0xC3, 7]), Some(Change::Patch));
+        assert_eq!(midi_change(&[0xB0, 0, 1]), Some(Change::Patch), "bank select MSB");
+        assert_eq!(midi_change(&[0xB0, 32, 0]), Some(Change::Patch), "bank select LSB");
+        assert_eq!(midi_change(&[0xB0, 74, 90]), Some(Change::Controller));
+        assert_eq!(midi_change(&[0xF0, 0x41, 0x10, 0xF7]), Some(Change::SysEx));
+
+        // Notes alone leave the log empty; a program change logs a patch change.
         let saved = SavedState::default();
-        let t0 = Instant::now();
-        assert!(!saved.refresh_due(t0), "a clean state is never refreshed");
-
-        saved.note_change();
-        assert!(saved.refresh_due(t0), "the first refresh happens as soon as the state is dirty");
-
-        saved.begin_refresh();
-        saved.refreshed(t0);
-        assert!(!saved.refresh_due(t0 + Duration::from_mins(1)), "clean again after a refresh");
-
-        saved.note_change();
-        assert!(!saved.refresh_due(t0 + Duration::from_secs(10)), "not within 30 s of the last refresh");
-        assert!(saved.refresh_due(t0 + Duration::from_secs(31)), "due after 30 s with no input");
-
-        *SavedState::lock(&saved.last_input) = Some(t0 + Duration::from_secs(30));
-        assert!(!saved.refresh_due(t0 + Duration::from_millis(31_500)), "panel input not yet quiet for 2 s");
-        assert!(saved.refresh_due(t0 + Duration::from_secs(33)), "due once input has been quiet for 2 s");
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_midi(&[0xE0, 0, 70]);
+        saved.note_midi(&[0x80, 60, 0]);
+        saved.note_midi(&[0xF8]);
+        assert_eq!(saved.changes(), 0, "playing is no change");
+        saved.note_midi(&[0xB0, 0, 0]);
+        saved.note_midi(&[0xC0, 7]);
+        assert_eq!(saved.changes(), Change::Patch.bit());
+        saved.note_midi(&[0xB0, 7, 100]);
+        assert_eq!(saved.changes(), Change::Patch.bit() | Change::Controller.bit());
     }
 
-    /// Held notes and program changes defer a refresh; a dirty state older than `MAX_STALE` is
-    /// refreshed regardless.
+    /// With nothing changed nothing is ever captured, whatever was played and however long after.
     #[test]
-    fn held_notes_and_program_changes_defer_until_the_staleness_limit() {
+    fn no_capture_with_an_empty_log() {
         let saved = SavedState::default();
         let t0 = Instant::now();
+        assert!(!saved.refresh_due(t0 + Duration::from_hours(1)), "a new instance captures nothing");
         saved.note_midi(&[0x90, 60, 100]);
-        saved.note_change();
-        assert_eq!(saved.held_notes(), 1);
-        assert!(!saved.refresh_due(t0 + Duration::from_secs(40)), "a held note defers the refresh");
-        saved.note_midi(&[0x81, 60, 0]);
-        assert_eq!(saved.held_notes(), 1, "a note off on another channel leaves this one");
+        saved.note_output(0.5, t0);
         saved.note_midi(&[0x80, 60, 0]);
-        assert_eq!(saved.held_notes(), 0, "note off clears the note");
-        saved.note_midi(&[0x90, 64, 0]);
-        assert_eq!(saved.held_notes(), 0, "note on with velocity zero is a note off");
+        assert!(!saved.refresh_due(t0 + Duration::from_hours(1)), "notes played, nothing changed");
+    }
+
+    /// A patch change on a silent synth is captured once it has settled for [`SETTLE`], and the
+    /// capture empties the log.
+    #[test]
+    fn a_capture_is_due_a_second_after_a_patch_change_when_silent() {
+        let saved = SavedState::default();
+        saved.note_midi(&[0xC0, 7]);
+        let t0 = Instant::now();
+        assert!(!saved.refresh_due(t0 + Duration::from_millis(500)), "not settled yet");
+        assert!(saved.refresh_due(t0 + SETTLE), "due once the change is a second old");
+        let taken = saved.begin_refresh();
+        assert_eq!(taken, Change::Patch.bit());
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, t0 + SETTLE);
+        assert!(!saved.is_dirty());
+        assert!(!saved.refresh_due(t0 + Duration::from_hours(1)), "nothing more to capture");
+
+        // A browse through patches moves the settle on with each step: one capture, after the last.
+        saved.note_midi(&[0xC0, 8]);
+        let t1 = Instant::now();
+        assert!(!saved.refresh_due(t1 + Duration::from_millis(900)));
+        saved.note_midi(&[0xC0, 9]);
+        let t2 = Instant::now();
+        assert!(!saved.refresh_due(t2 + Duration::from_millis(900)), "the next patch moved it on");
+        assert!(saved.refresh_due(t2 + SETTLE));
+    }
+
+    /// While the transport plays, a note is held, a note-on is recent or the output sounds, no
+    /// capture is due, however long ago the change was.
+    #[test]
+    fn an_idle_dc_offset_is_no_sound() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let settled = Instant::now() + SETTLE;
+        // A silent engine's offset, about -70 dBFS, flat over the block.
+        saved.note_output_frames(&[[3e-4, 2e-4]; 512], settled);
+        assert!(saved.refresh_due(settled + Duration::from_millis(100)), "a flat offset is no sound");
+        // A quiet tone on top of the same offset still sounds.
+        let tone: Vec<[f32; 2]> = (0..512u16).map(|i| [3e-4 + 1e-3 * (f32::from(i) * 0.1).sin(), 2e-4]).collect();
+        let later = settled + Duration::from_millis(200);
+        saved.note_output_frames(&tone, later);
+        assert!(!saved.refresh_due(later + Duration::from_millis(100)), "a tone over the offset sounds");
+        assert!(saved.refresh_due(later + SOUND_QUIET), "due once the tone has died away");
+    }
+
+    #[test]
+    fn never_due_while_playing_however_long() {
+        let saved = SavedState::default();
+        saved.note_midi(&[0xC0, 7]);
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_hours(1);
+
+        saved.note_transport(true);
+        assert!(!saved.refresh_due(later), "the transport plays");
+        saved.note_transport(false);
+        assert!(saved.refresh_due(later), "due once it stops");
+
+        saved.note_midi(&[0x91, 60, 100]);
+        assert!(!saved.refresh_due(later), "a note is held");
+        saved.note_midi(&[0x81, 60, 0]);
+        let off = Instant::now();
+        assert!(!saved.refresh_due(off + Duration::from_secs(1)), "a note-on within NOTE_QUIET");
+        assert!(saved.refresh_due(off + NOTE_QUIET + SETTLE), "due once the notes have paused");
+
+        saved.note_output(0.01, later);
+        assert!(!saved.refresh_due(later + Duration::from_millis(100)), "the output sounds");
+        assert!(saved.refresh_due(later + SOUND_QUIET), "due once it has been silent for SOUND_QUIET");
+        saved.note_output(SOUND_FLOOR / 2.0, later + Duration::from_secs(5));
+        assert!(saved.refresh_due(later + Duration::from_secs(5)), "under the floor is silence");
+
+        // Held notes: all-notes-off and panic release them.
         saved.note_midi(&[0x92, 60, 90]);
         saved.note_midi(&[0xB2, 123, 0]);
         assert_eq!(saved.held_notes(), 0, "all notes off on the channel releases its notes");
         saved.note_midi(&[0x90, 60, 100]);
+        saved.note_midi(&[0x90, 64, 0]);
+        assert_eq!(saved.held_notes(), 1, "note on with velocity zero is a note off");
         saved.clear_held();
         assert_eq!(saved.held_notes(), 0, "panic forgets every held note");
-
-        let t1 = Instant::now();
-        saved.note_midi(&[0xC0, 5]);
-        saved.note_change();
-        assert!(!saved.refresh_due(t1 + Duration::from_secs(4)), "a program change defers for 10 s");
-        assert!(saved.refresh_due(t1 + Duration::from_secs(11)), "due once the program has been quiet");
-
-        let t2 = Instant::now();
-        saved.note_midi(&[0x90, 62, 100]);
-        saved.note_change();
-        assert!(saved.refresh_due(t2 + MAX_STALE), "a dirty state is refreshed by MAX_STALE, whatever is held");
-    }
-
-    /// A note-on defers the refresh for [`NOTE_QUIET`] even with no note held; afterwards it is due.
-    #[test]
-    fn a_note_on_defers_the_refresh_for_five_seconds() {
-        let saved = SavedState::default();
-        let before = Instant::now();
-        saved.note_midi(&[0x91, 60, 100]);
-        saved.note_midi(&[0x81, 60, 0]);
-        assert_eq!(saved.held_notes(), 0, "the note is released again");
-        saved.note_change();
-        assert!(!saved.refresh_due(before + Duration::from_secs(1)), "a note-on 1 s ago defers the refresh");
-        assert!(saved.refresh_due(before + Duration::from_secs(6)), "due 6 s after the note-on");
     }
 
     /// While a flow runs the engine answers busy: the last good delta stays the saved one, the
-    /// change stays pending (and as old as it was), the refresh is tried again after `BUSY_RETRY`,
-    /// and once the flow has ended the change is saved.
+    /// change stays logged, the refresh is tried again after [`BUSY_RETRY`], and once the flow has
+    /// ended the change is saved. A change made during a refresh stays logged after it.
     #[test]
     fn a_busy_answer_keeps_the_last_delta_and_saves_the_change_after_the_flow() {
         let saved = SavedState::default();
         saved.store(&[1, 2, 3]);
         let good = saved.text();
-        let t0 = Instant::now();
-        saved.note_change();
-        let dirty_since = saved.dirty_since.load(Ordering::Relaxed);
+        saved.note_change(Change::Disk);
+        let t0 = Instant::now() + SETTLE;
         assert!(saved.refresh_due(t0));
 
-        let since = saved.begin_refresh();
-        saved.refresh_ended(Refresh::Busy, since, t0);
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Busy, taken, t0);
         assert_eq!(saved.text(), good, "the last good delta is still the saved one");
-        assert!(saved.is_dirty(), "the change is still to be saved");
-        assert_eq!(saved.dirty_since.load(Ordering::Relaxed), dirty_since, "and is as old as it was");
+        assert_eq!(saved.changes(), Change::Disk.bit(), "the change is still to be saved");
         assert!(!saved.refresh_due(t0 + Duration::from_secs(1)), "not asked again at once");
 
-        // Still busy at the retry: the same again, however stale.
         let retry = t0 + BUSY_RETRY;
         assert!(saved.refresh_due(retry), "asked again after BUSY_RETRY");
-        let since = saved.begin_refresh();
-        saved.note_change();
-        saved.refresh_ended(Refresh::Busy, since, retry);
-        assert_eq!(saved.dirty_since.load(Ordering::Relaxed), dirty_since, "a change during the refresh keeps the older time");
+        let taken = saved.begin_refresh();
+        saved.note_change(Change::Edit);
+        saved.refresh_ended(Refresh::Busy, taken, retry);
+        assert_eq!(saved.changes(), Change::Disk.bit() | Change::Edit.bit(), "both are still to be saved");
 
-        // The flow has ended: the next attempt gets a delta, which becomes the saved state.
+        // The flow has ended: the next attempt gets a delta, which becomes the saved state. An
+        // edit made during that capture stays logged.
         let after = retry + BUSY_RETRY;
         assert!(saved.refresh_due(after));
-        let since = saved.begin_refresh();
+        let taken = saved.begin_refresh();
+        saved.note_change(Change::Edit);
         saved.store(&[4, 5, 6]);
-        saved.refresh_ended(Refresh::Taken(StateTiming::default()), since, after);
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, after);
         assert_eq!(*saved.text(), encode_base64(&[4, 5, 6]));
-        assert!(!saved.is_dirty());
-        assert!(!saved.refresh_due(after + Duration::from_secs(1)));
+        assert_eq!(saved.changes(), Change::Edit.bit(), "the change made during the capture");
     }
 
-    /// A state dirty for longer than [`MAX_STALE`] is still not asked for within [`BUSY_RETRY`] of a
-    /// busy answer: a long flow is not asked every tick.
+    /// A failed refresh keeps its changes and is not asked again within [`FAILED_RETRY`].
     #[test]
-    fn a_stale_state_waits_out_the_busy_retry() {
+    fn a_failed_refresh_waits_out_the_retry() {
         let saved = SavedState::default();
-        let t0 = Instant::now();
-        saved.note_change();
-        let stale = t0 + MAX_STALE + Duration::from_secs(1);
-        assert!(saved.refresh_due(stale), "due when stale");
-        let since = saved.begin_refresh();
-        saved.refresh_ended(Refresh::Busy, since, stale);
-        assert!(!saved.refresh_due(stale + Duration::from_secs(1)), "not within the retry, however stale");
-        assert!(saved.refresh_due(stale + BUSY_RETRY), "due again after it");
-    }
-
-    /// A busy answer does not count as a refresh: once the flow ends, the change is saved at the
-    /// next look rather than [`REFRESH_EVERY`] after the busy answer.
-    #[test]
-    fn a_busy_answer_does_not_space_the_next_refresh() {
-        let saved = SavedState::default();
-        let t0 = Instant::now();
-        saved.note_change();
-        let since = saved.begin_refresh();
-        saved.refresh_ended(Refresh::Taken(StateTiming::default()), since, t0);
-        saved.note_change();
-        let at = t0 + REFRESH_EVERY;
-        assert!(saved.refresh_due(at));
-        let since = saved.begin_refresh();
-        saved.refresh_ended(Refresh::Busy, since, at);
-        assert!(saved.refresh_due(at + BUSY_RETRY), "due again right after the retry time");
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now() + SETTLE;
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Failed, taken, t0);
+        assert_eq!(saved.changes(), Change::Patch.bit());
+        assert!(!saved.refresh_due(t0 + Duration::from_secs(10)));
+        assert!(saved.refresh_due(t0 + FAILED_RETRY));
     }
 
     #[test]

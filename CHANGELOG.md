@@ -23,6 +23,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - User samples play. The synth used to stop when a patch played one.
 - `.p00` patches load as the synth saved them. Before, they could play wrong or almost silent.
 - An instance saved while samples were imported or a project loaded no longer comes back silent. Such a save now waits for the load to end, and an instance already saved that way goes back to the patch screen when it opens.
+- A DAW project or preset saved right after you choose a patch reopens on that patch. Before, the save could hold the patch from up to 30 seconds earlier, so a preset made on 008 could open on 006. The plugin now takes its state about a second after a change, and never while the synth plays, so saving can't cause a dropout.
 
 ### Limits
 

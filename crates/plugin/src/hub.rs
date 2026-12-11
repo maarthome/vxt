@@ -36,6 +36,7 @@ use vxt_engine::{
 };
 
 use crate::config;
+use crate::state::Change;
 use crate::helpers::Helpers;
 use crate::state::SavedState;
 use crate::work_copy::{SampleStore, WorkCopyState};
@@ -612,9 +613,9 @@ impl Hub {
         #[cfg(test)]
         self.run_point("reset stored");
         self.set_package_and_card(&package, card, Start::Reset);
-        // Dirty from here on, with the new engine in the slot, whatever a refresh during the
+        // Changed from here on, with the new engine in the slot, whatever a refresh during the
         // reset did: the refresher retries until that engine is ready and its state is kept.
-        self.saved.note_change();
+        self.saved.note_change(Change::Other);
         true
     }
 
@@ -663,7 +664,7 @@ impl Hub {
             (result, store.generation() != before)
         });
         if changed {
-            self.saved.note_change();
+            self.saved.note_change(Change::Disk);
         }
         result
     }
@@ -879,7 +880,7 @@ impl Hub {
 
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
-        self.saved.note_input();
+        self.saved.note_change(Change::Edit);
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_panel_input(input))
     }
 
@@ -901,13 +902,15 @@ impl Hub {
 
     /// Queue raw MIDI bytes (Roland `SysEx` `DT1` or Bank Select + PC) to the engine's MIDI RX.
     pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
-        self.saved.note_input();
+        // The editor's MIDI is a patch choice (bank select and program change) or an edit (`SysEx`).
+        let change = crate::state::midi_change(&bytes).filter(|c| *c == Change::Patch).unwrap_or(Change::Edit);
+        self.saved.note_change(change);
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_midi_raw(bytes))
     }
 
     /// Queue the messages of a loaded `.syx` file to the engine. Returns `false` with no engine running.
     pub fn send_sysex_file(&self, messages: Vec<Vec<u8>>) -> bool {
-        self.saved.note_input();
+        self.saved.note_change(Change::SysEx);
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_sysex_file(messages))
     }
 
@@ -923,7 +926,7 @@ impl Hub {
 
     /// Queue parsed `.p00` patches to be written into their slots. `false` with no engine running.
     pub fn load_patches(&self, patches: Vec<PatchFile>) -> bool {
-        self.saved.note_input();
+        self.saved.note_change(Change::Patch);
         self.lock_slot().engine.as_ref().is_some_and(|e| e.load_patches(patches))
     }
 
@@ -957,7 +960,7 @@ impl Hub {
         target: Option<DiskTarget>,
         request: FlowRequest,
     ) -> Option<u64> {
-        self.saved.note_input();
+        self.saved.note_change(Change::Disk);
         let mut routed = lock(&self.flows);
         let slot = self.lock_slot();
         let generation = self.generation();
@@ -984,7 +987,7 @@ impl Hub {
         if let Some(engine) = slot.engine.as_ref() {
             while let Some(result) = engine.take_flow_result() {
                 routed.arrived(result);
-                self.saved.note_input();
+                self.saved.note_change(Change::Disk);
             }
         }
         drop(slot);
@@ -1303,7 +1306,7 @@ pub(crate) mod tests {
             }).expect("spawn the turn holder")
         };
         held_rx.recv().expect("the refresh turn is held");
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.save_soon();
         assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the flush is in flight");
         // Long enough for the flush to reach the refresh and wait for its turn.
@@ -1335,7 +1338,7 @@ pub(crate) mod tests {
         let hub = Arc::new(Hub::new());
         hub.stop();
         hub.park();
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.save_soon();
         hub.start_refresher();
         hub.set_package(Path::new(MISSING));

@@ -395,6 +395,10 @@ pub struct WorkCopyState {
     /// Set by a `machine-state` set that is the running engine's state again: the `work-copy`
     /// set that follows it changes nothing (see `MachineState::set`).
     same_load: AtomicBool,
+    /// Set by a host load that brought a machine state, cleared by the `work-copy` set that brings
+    /// its copy: a project saved without a copy (by an older version, or before anything changed)
+    /// gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
+    copy_missing: AtomicBool,
     #[cfg(test)]
     record_encodes: AtomicU64,
     #[cfg(test)]
@@ -420,6 +424,11 @@ impl WorkCopyState {
     /// Whether the `machine-state` set just made was the running engine's state again.
     pub(crate) fn note_same_load(&self, same: bool) {
         self.same_load.store(same, Ordering::Release);
+    }
+
+    /// Whether the host load being set brought a machine state but (so far) no copy.
+    pub(crate) fn note_copy_missing(&self, missing: bool) {
+        self.copy_missing.store(missing, Ordering::Release);
     }
 
     pub(crate) fn pinned(&self) -> bool {
@@ -872,7 +881,7 @@ impl Hub {
                 self.with_sample_store(|store| store.renumber(&moves));
                 if done.failed.is_empty() {
                     self.work.pin(false);
-                    self.saved.note_change();
+                    self.saved.note_change(crate::state::Change::Other);
                 } else {
                     let _ = write!(note, " {} samples could not be rebuilt; the saved copy is kept.", done.failed.len());
                 }
@@ -924,12 +933,23 @@ impl Hub {
     /// The refresher's work on the copy, each tick (at `now`): the rebuild (send it once due, take
     /// its answer), then the read-back. Never on a host callback.
     pub(crate) fn tend_work_copy(&self, now: Instant) {
+        self.want_missing_copy();
         if !self.take_rebuild_answer()
             && let Some(copy) = self.rebuild_due()
         {
             self.send_rebuild(copy);
         }
         self.tend_read_back(now);
+    }
+
+    /// A host load brought a machine state and no copy (none, an empty one): once the load's
+    /// engine runs, log a change, so the next capture writes the copy of the machine's work. Not
+    /// before: the fields of one load are set together, and the copy's field comes after the
+    /// state's. Nothing else would capture: the user may change nothing.
+    pub(crate) fn want_missing_copy(&self) {
+        if !self.host_load_starting() && self.work.copy_missing.swap(false, Ordering::AcqRel) {
+            self.saved.note_change(crate::state::Change::Other);
+        }
     }
 
     /// While a rebuild runs, take its answer if it came, and finish the rebuild with it
@@ -1055,6 +1075,8 @@ impl PersistentField<'_, String> for WorkCopyField {
             self.hub.clear_work_copy();
             return;
         }
+        // The project brings a copy (an unreadable one is kept as it is).
+        self.hub.work.note_copy_missing(false);
         let decoded = decode_base64(&text)
             .map_err(|e| (format!("the saved work copy is not valid base64: {e}"), false))
             .and_then(|bytes| {
@@ -1686,7 +1708,7 @@ mod tests {
         let host = [7u8; 32];
         let hub = loaded(Some(&copy()));
         *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.park_for(std::time::Duration::from_millis(50));
         let start = std::time::Instant::now();
         while hub.has_engine() {
@@ -1745,7 +1767,7 @@ mod tests {
         let hub = loaded(Some(&copy()));
         assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "decided, and running");
         *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.park_for(std::time::Duration::from_millis(50));
         let start = std::time::Instant::now();
         while hub.has_engine() {
@@ -1763,7 +1785,7 @@ mod tests {
         hub.finish_rebuild(rebuilt(0));
         assert!(!hub.rebuild_pending());
         *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.run_refresh(std::time::Instant::now());
         assert_eq!(*hub.saved_state_text(), encode_base64(&[9u8; 32]), "refreshes are kept again");
         hub.stop();
@@ -1796,6 +1818,41 @@ mod tests {
 
     /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
     /// a later restart in the same session rebuilds nothing.
+    /// A project saved without a work copy gets one at the first quiet moment after its engine
+    /// started, even when the user changes nothing; a project with a copy is not captured for it.
+    #[test]
+    fn a_load_without_a_copy_logs_a_change_once_its_engine_runs() {
+        let hub = loaded(None);
+        // As while the load's start is still to come.
+        hub.note_host_load();
+        hub.saved.begin_refresh();
+        hub.want_missing_copy();
+        assert!(!hub.saved.is_dirty(), "the load's engine has not started");
+        hub.force_started(hub.generation());
+        hub.want_missing_copy();
+        assert!(hub.saved.is_dirty(), "no copy: the next capture writes one");
+        hub.saved.begin_refresh();
+        hub.want_missing_copy();
+        assert!(!hub.saved.is_dirty(), "once");
+        hub.stop();
+
+        // An empty copy is no copy.
+        let hub = loaded(None);
+        WorkCopyField::new(Arc::clone(&hub)).set(String::new());
+        hub.force_started(hub.generation());
+        hub.saved.begin_refresh();
+        hub.want_missing_copy();
+        assert!(hub.saved.is_dirty(), "an empty copy");
+        hub.stop();
+
+        let hub = loaded(Some(&copy()));
+        hub.force_started(hub.generation());
+        hub.saved.begin_refresh();
+        hub.want_missing_copy();
+        assert!(!hub.saved.is_dirty(), "the project brought its copy");
+        hub.stop();
+    }
+
     #[test]
     fn a_fresh_start_after_a_host_load_rebuilds_once() {
         let hub = loaded(Some(&copy()));
@@ -1864,7 +1921,7 @@ mod tests {
         assert!(hub.work_copy_pinned(), "it did not restore: the copy is kept");
         assert!(saved(&hub).pinned, "pinned in the saved text too");
         *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
-        hub.saved.note_change();
+        hub.saved.note_change(crate::state::Change::Other);
         hub.run_refresh(std::time::Instant::now());
         assert_eq!(*hub.saved_state_text(), encode_base64(&[9u8; 32]), "refreshes are kept again");
         hub.stop();
@@ -2266,36 +2323,40 @@ mod tests {
     }
 
     /// The read-back copies the internal disk on the emulation thread, so it waits for the synth
-    /// to be idle and for the user to stop playing, as refreshes do: no note held, no note-on in
-    /// the last `NOTE_QUIET`, no program change in the last `PROGRAM_QUIET`, no panel input in the
-    /// last `INPUT_QUIET`. Unlike a refresh, it never runs because it waited long.
+    /// to be idle and not playing, with the last change settled, as captures do
+    /// (`SavedState::is_quiet`): no transport playing, no note held, no note-on in the last
+    /// `NOTE_QUIET`, no sound in the last `SOUND_QUIET`, no change in the last `SETTLE`.
     #[test]
     fn the_read_back_waits_while_the_user_plays() {
         use std::time::Duration;
 
-        use crate::state::{INPUT_QUIET, MAX_STALE, NOTE_QUIET, PROGRAM_QUIET};
+        use crate::state::{Change, NOTE_QUIET, SETTLE, SOUND_QUIET};
         let hub = Hub::new();
         let t0 = Instant::now();
         assert!(hub.read_back_gate(true, t0), "idle and quiet");
         assert!(!hub.read_back_gate(false, t0), "the synth is busy");
 
+        hub.saved.note_change(Change::Edit);
+        let input = Instant::now();
+        assert!(!hub.read_back_gate(true, input + Duration::from_millis(500)), "panel input");
+        assert!(hub.read_back_gate(true, input + SETTLE));
+
         hub.saved.note_midi(&[0x90, 60, 100]);
-        let late = Instant::now() + MAX_STALE + NOTE_QUIET;
+        let late = Instant::now() + Duration::from_hours(1);
         assert!(!hub.read_back_gate(true, late), "a note is held, however long");
         hub.saved.note_midi(&[0x80, 60, 0]);
         let off = Instant::now();
         assert!(!hub.read_back_gate(true, off + Duration::from_secs(1)), "a note-on a second ago");
-        assert!(hub.read_back_gate(true, off + NOTE_QUIET + Duration::from_secs(1)));
+        assert!(hub.read_back_gate(true, off + NOTE_QUIET));
 
-        hub.saved.note_midi(&[0xC0, 3]);
-        let program = Instant::now();
-        assert!(!hub.read_back_gate(true, program + NOTE_QUIET + Duration::from_secs(1)), "a program change");
-        assert!(hub.read_back_gate(true, program + PROGRAM_QUIET + Duration::from_secs(1)));
+        hub.saved.note_transport(true);
+        assert!(!hub.read_back_gate(true, late), "the transport plays");
+        hub.saved.note_transport(false);
+        let sounded = Instant::now();
+        hub.saved.note_output(0.2, sounded);
+        assert!(!hub.read_back_gate(true, sounded + Duration::from_millis(100)), "the output sounds");
+        assert!(hub.read_back_gate(true, sounded + NOTE_QUIET.max(SOUND_QUIET)));
 
-        hub.saved.note_input();
-        let input = Instant::now();
-        assert!(!hub.read_back_gate(true, input + Duration::from_millis(500)), "panel input");
-        assert!(hub.read_back_gate(true, input + PROGRAM_QUIET + INPUT_QUIET));
         hub.stop();
     }
 

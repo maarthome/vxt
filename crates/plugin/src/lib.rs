@@ -261,9 +261,11 @@ impl Default for VxtEmulator {
 impl VxtEmulator {
     /// Work out this block's clock bytes from the host transport, and tell the engine whether the
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
-    /// XT keeps its own clock and a running receiver is stopped.
+    /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher whether
+    /// the host plays: no state is captured while it does.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize) {
+        self.hub.saved.note_transport(transport.playing);
         if let Ok(setting) = self.params.daw_sync.try_lock() {
             self.daw_sync = setting.as_str() != "off";
         }
@@ -374,8 +376,10 @@ impl Plugin for VxtEmulator {
     /// The host has stopped processing: take the state now, off the audio thread, so the save that
     /// follows finds the newest one. The engine is kept only for the grace period (see `Hub::park`).
     fn deactivate(&mut self) {
-        self.hub.save_soon();
+        // Parked first: a parked plugin plays nothing, so the capture may run whatever the last
+        // block played (see `Hub::save_soon`).
         self.hub.park();
+        self.hub.save_soon();
     }
 
     #[allow(
@@ -465,14 +469,13 @@ impl Plugin for VxtEmulator {
         while let Some(event) = context.next_event() {
             events += 1;
             // Clock bytes due at or before this event go first, so the two stay in time order. They
-            // are not state changes: no refresh is requested for them.
+            // are not state changes: nothing is logged for them.
             clock_sent = self.relay_clock(clock_sent, event.timing(), to_engine);
             if let Some((bytes, len)) = midi::encode(&event) {
                 let offset = (f64::from(event.timing()) * to_engine) as u64;
                 self.relay.push(offset, bytes, len);
-                // Any MIDI changes the machine (a program change chooses the patch), so the next
-                // refresh takes a new delta. Atomics only; the refresh itself runs elsewhere.
-                self.hub.saved.note_change();
+                // A program change, a bank select, a controller or `SysEx` is logged as a change to
+                // capture; notes only say the synth plays. Atomics only; captures run elsewhere.
                 self.hub.saved.note_midi(&bytes[..len]);
             }
         }
@@ -532,6 +535,9 @@ impl Plugin for VxtEmulator {
             }
             _ => self.scratch[..n].fill([0.0; 2]),
         }
+        // The engine's own output level, before the mute and the gain, for the refresher: no
+        // state is captured while the synth sounds, a tail included.
+        self.hub.saved.note_output_frames(&self.scratch[..n], t0);
         // The mute ramps the output (never skipping the pop above, so the engine keeps draining):
         // while anything loads, and while the editor writes a random patch. The editor waits for the
         // acknowledgement before it rewrites the patch. With neither, the gain is exactly one.
@@ -650,7 +656,7 @@ mod tests {
         let log = std::env::temp_dir().join(format!("vxt-perf-drop-test-{}.log", std::process::id()));
         plugin.perf.start_logger_to(log.clone(), &plugin.hub.helpers);
         plugin.hub.set_package(missing);
-        plugin.hub.saved.note_change();
+        plugin.hub.saved.note_change(crate::state::Change::Other);
         plugin.deactivate();
         let live = plugin.hub.helpers.live();
         assert!(live.load(Ordering::SeqCst) >= 3, "the refresher, the logger and the park are pending");
