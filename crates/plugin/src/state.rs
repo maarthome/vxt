@@ -555,12 +555,14 @@ impl Hub {
     /// replaces in the slot until its restart, after the epoch moved and its delta was stored, so
     /// a refresh that starts in between reads the new epoch but captures the old machine. While
     /// a host load's restart is still to come ([`Hub::host_load_starting`], noted before the
-    /// load's clear) nothing is kept either: the generation has not moved yet. Returns whether it
-    /// was kept.
+    /// load's clear) nothing is kept either: the generation has not moved yet. The same holds for
+    /// the engine a reset replaces ([`Hub::replaced_by_reset`], marked before the reset's clear).
+    /// Returns whether it was kept.
     pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64, generation: u64) -> bool {
         let current = || {
             self.work.epoch() == epoch
                 && self.generation() == generation
+                && !self.replaced_by_reset(generation)
                 && !self.host_load_starting()
                 && !self.rebuild_pending()
         };

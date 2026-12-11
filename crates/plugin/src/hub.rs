@@ -212,6 +212,10 @@ pub struct Hub {
     hd_wanted: AtomicBool,
     /// Bumped whenever the engine is replaced, so the editor can re-send its panel state.
     generation: AtomicU64,
+    /// The generation of the engine the newest reset replaces ([`NO_RESET`] before any reset).
+    /// Set before the reset clears the work copy, so a capture of that engine is not kept from
+    /// then on (see [`Hub::replaced_by_reset`]).
+    reset_replaces: AtomicU64,
     /// Latency reported to the host, in milliseconds, as `f32` bits.
     latency_ms: AtomicU32,
     /// The BUFFER choice and the host block's floor under it (see `buffer`).
@@ -254,6 +258,9 @@ pub struct Hub {
     point: Mutex<Option<(&'static str, TestStep)>>,
 }
 
+/// [`Hub::reset_replaces`] before any reset: no engine has this generation.
+const NO_RESET: u64 = u64::MAX;
+
 /// A step [`Hub::at_point`] runs (tests only).
 #[cfg(test)]
 type TestStep = Box<dyn Fn(&Hub) + Send>;
@@ -273,6 +280,7 @@ impl Hub {
             framebuffer_wanted: AtomicBool::new(false),
             hd_wanted: AtomicBool::new(true),
             generation: AtomicU64::new(0),
+            reset_replaces: AtomicU64::new(NO_RESET),
             latency_ms: AtomicU32::new(0),
             buffer: crate::buffer::Setting::new(),
             all_notes_off: AtomicBool::new(false),
@@ -585,13 +593,23 @@ impl Hub {
     pub fn reset_to_factory(&self) -> bool {
         let Some(package) = self.package() else { return false };
         let card = self.card();
-        // The user's work goes with it: the factory state has none. Cleared first: its epoch
-        // drops a capture of the machine before the reset (see `Hub::keep_capture`).
+        // Marked before anything else: from here a capture of the engine the reset replaces is
+        // not kept (see `Hub::keep_capture`). Such a capture can read the epoch after the clear
+        // below and still finish before the restart moves the generation, and it would replace
+        // the factory state's delta. A reset always replaces that engine, so the mark stays: once
+        // the generation moved, the generation check drops the capture anyway.
+        self.reset_replaces.store(self.generation(), Ordering::Release);
+        // The user's work goes with it: the factory state has none. Its epoch drops a capture
+        // requested before the reset.
         self.clear_work_copy();
         // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
         self.saved.store(&[]);
-        self.saved.note_change();
+        #[cfg(test)]
+        self.run_point("reset stored");
         self.set_package_and_card(&package, card, Start::Reset);
+        // Dirty from here on, with the new engine in the slot, whatever a refresh during the
+        // reset did: the refresher retries until that engine is ready and its state is kept.
+        self.saved.note_change();
         true
     }
 
@@ -673,6 +691,13 @@ impl Hub {
         let slot = self.lock_slot();
         let engine = slot.engine.as_ref()?;
         matches!(engine.status(), Status::Ready { .. }).then(|| (engine.state_requester(), self.generation()))
+    }
+
+    /// Whether a reset replaces, or has replaced, the engine of `generation`: no capture of it is
+    /// kept. The reset marks it before it clears the work copy, whose epoch a capture reads after
+    /// (Release here, Acquire there through the epoch).
+    pub(crate) fn replaced_by_reset(&self, generation: u64) -> bool {
+        self.reset_replaces.load(Ordering::Acquire) == generation
     }
 
     /// Whether the engine is ready (booted, and not stopped).

@@ -1622,6 +1622,22 @@ mod tests {
         hub.stop();
     }
 
+    /// A refresh during a reset, after it stored the factory state's empty delta and before the
+    /// restart (its requester is the engine the reset replaces): its capture is not kept, the
+    /// state stays dirty so the new engine's first refresh runs, and a save gets the factory
+    /// state.
+    #[test]
+    fn a_refresh_during_a_reset_keeps_the_factory_state() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
+        hub.at_point("reset stored", |hub: &Hub| hub.run_refresh(std::time::Instant::now()));
+        assert!(hub.reset_to_factory());
+        assert!(hub.saved.is_dirty(), "the new engine's first refresh runs");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&[]), "a save after the reset gets the factory state");
+        hub.stop();
+    }
+
     /// A capture of the machine a reset replaces, requested after the reset cleared the copy: not
     /// kept, and the factory state's empty delta stays the saved one.
     #[test]
