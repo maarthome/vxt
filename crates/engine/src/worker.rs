@@ -487,6 +487,12 @@ const FILL_DECAY_EVERY: Duration = Duration::from_millis(3750);
 const PREBUFFER_RETURN_STEP: usize = 32;
 /// And this often: 4,096 frames in 0.9 s.
 const PREBUFFER_RETURN_EVERY: Duration = Duration::from_millis(7);
+/// Frames a capture keeps beyond its expected pause and a host callback: 5 ms, for a pause a
+/// little longer than the longest recent one.
+const CAPTURE_SLACK: usize = 221;
+/// Frames beyond a host callback below which a capture gives way: 2 ms. The encode looks every
+/// tenth of a millisecond, so the host still has its next callback's worth when the pause ends.
+const CAPTURE_FLOOR: usize = 88;
 /// Separate underrun episodes within `CHRONIC_WINDOW` that make the underruns chronic.
 const CHRONIC_EPISODES: usize = 3;
 /// See `CHRONIC_EPISODES`.
@@ -500,6 +506,20 @@ const CHRONIC_RELAPSE: Duration = Duration::from_mins(1);
 ///
 /// A lower target only makes the worker wait: the frames already queued are all played, the ring
 /// just drains to the new target before the worker makes more. Nothing is dropped or skipped.
+/// A state capture paused the machine, and the ring has not held the target on two looks in a row
+/// since: what the audio side lacks meanwhile is the pause's, not a want of margin, so it neither
+/// grows the fill nor counts as an episode (it still holds off the shrinking). The second look
+/// takes in an underrun of the pause counted just after the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    /// No pause to make up.
+    No,
+    /// The ring has not held the target since the pause.
+    Short,
+    /// The last look found it held; the next that does ends the pause.
+    Held,
+}
+
 struct FillControl {
     /// The host's setting; the fill never shrinks below it.
     base: usize,
@@ -509,10 +529,8 @@ struct FillControl {
     max: usize,
     /// Frames the audio side lacked since the last increase.
     shortfall: usize,
-    /// A state capture paused the machine and the ring has not held the target since: what the
-    /// audio side lacks meanwhile is the pause's, not a want of margin, so it neither grows the
-    /// fill nor counts as an episode (it still holds off the shrinking).
-    paused: bool,
+    /// Whether a state capture's pause is still being made up (see `Pause`).
+    paused: Pause,
     /// The ring has held the target since the last increase. Until it has, the machine is still
     /// short of the margin it has, and a larger one would not be reached either: underruns then
     /// neither add up nor grow the fill, so a long stall is one increase, not one per interval.
@@ -528,7 +546,7 @@ struct FillControl {
     chronic: bool,
     /// When a chronic margin last came back to the base (see `CHRONIC_RELAPSE`).
     left_chronic: Option<Instant>,
-    /// Frames kept beyond the target for a pre-buffered capture (see `FillControl::prebuffer`).
+    /// Frames kept beyond the target for a capture's pause (see `FillControl::prebuffer`).
     boost: usize,
     last_boost_step: Instant,
 }
@@ -541,7 +559,7 @@ impl FillControl {
             target: base,
             max,
             shortfall: 0,
-            paused: false,
+            paused: Pause::No,
             filled: true,
             last_grow: now,
             quiet_since: now,
@@ -556,7 +574,7 @@ impl FillControl {
 
     /// A state capture paused the machine (see `paused`).
     fn capture_paused(&mut self) {
-        self.paused = true;
+        self.paused = Pause::Short;
     }
 
     /// The fill the worker keeps now: the target and the pre-buffer, within the ring.
@@ -564,17 +582,29 @@ impl FillControl {
         (self.target + self.boost).min(self.max)
     }
 
-    /// Whether the pre-buffer is up in full, and the ring holding `queued` frames has it.
-    fn prebuffered(&self, queued: usize) -> bool {
-        self.boost == crate::state::PREBUFFER && queued >= self.goal()
+    /// What a capture expected to pause the machine for `pause` needs queued beyond the target: the
+    /// pause in frames, one host callback's `pull` and `CAPTURE_SLACK`, less the target, so the
+    /// host still has a callback's worth when the pause ends. At most `PREBUFFER` and the ring;
+    /// zero at a large setting.
+    fn capture_boost(&self, pause: Duration, pull: usize) -> usize {
+        let pause = (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize;
+        (pause + pull + CAPTURE_SLACK)
+            .saturating_sub(self.target)
+            .min(crate::state::PREBUFFER)
+            .min(self.max - self.target)
     }
 
-    /// One look at the pre-buffer: kept up in full while a capture `wanted` it, then taken back a
-    /// step every `PREBUFFER_RETURN_EVERY`. It is apart from the margin: an underrun neither
-    /// raises it nor holds its return.
-    fn prebuffer(&mut self, wanted: bool, now: Instant) {
-        if wanted {
-            self.boost = crate::state::PREBUFFER;
+    /// The fill a capture waits for before it pauses the machine (see `capture_boost`).
+    fn capture_goal(&self, pause: Duration, pull: usize) -> usize {
+        self.target + self.capture_boost(pause, pull)
+    }
+
+    /// One look at the pre-buffer: raised to the `wanted` boost while a capture waits for it (never
+    /// lowered then), then taken back a step every `PREBUFFER_RETURN_EVERY`. It is apart from the
+    /// margin: an underrun neither raises it nor holds its return.
+    fn prebuffer(&mut self, wanted: Option<usize>, now: Instant) {
+        if let Some(boost) = wanted {
+            self.boost = self.boost.max(boost).min(self.max - self.target);
             self.last_boost_step = now;
         } else if self.boost > 0 && now.duration_since(self.last_boost_step) >= PREBUFFER_RETURN_EVERY {
             self.boost = self.boost.saturating_sub(PREBUFFER_RETURN_STEP);
@@ -605,10 +635,14 @@ impl FillControl {
     /// fill nor count as an episode; they only hold off the shrinking.
     fn step(&mut self, lacked: usize, counts: bool, held: bool, now: Instant) {
         self.filled |= held;
-        if counts && self.filled && !self.paused {
+        if counts && self.filled && self.paused == Pause::No {
             self.shortfall += lacked;
         }
-        self.paused &= !held;
+        self.paused = match (self.paused, held) {
+            (Pause::No, _) | (Pause::Held, true) => Pause::No,
+            (_, true) => Pause::Held,
+            (_, false) => Pause::Short,
+        };
         if lacked > 0 {
             self.quiet_since = now;
         }
@@ -1005,14 +1039,18 @@ fn play(
             SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
+        // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
+        let pull = shared.host_pull.load(Ordering::Relaxed);
+        let floor = pull + CAPTURE_FLOOR;
+        let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
         state::serve(
             m,
             &state,
             card_slot,
             flows.is_busy() || peek.is_some(),
             &mut captures,
-            fill.prebuffered(ring.capacity - frames.slots()),
-            &mut || music_waiting(midi) || shared.panel_in.load(Ordering::Acquire) > 0,
+            ahead,
+            &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
         );
         // The patches' Program Change has gone out once the outbox is empty.
         patches_pending &= !card.outbox.is_empty();
@@ -1034,8 +1072,10 @@ fn play(
             fill.capture_paused();
         }
         fill.step(lacked, prerolled && !warming, held, now);
-        fill.prebuffer(captures.wants_prebuffer(), now);
+        let wanted = captures.is_waiting().then(|| fill.capture_boost(captures.expected_pause(), pull));
+        fill.prebuffer(wanted, now);
         shared.fill_live.store(fill.goal(), Ordering::Relaxed);
+        shared.fill_boost.store(fill.goal() - fill.target, Ordering::Relaxed);
         let target = fill.goal();
         let goal = if prerolled { target } else { ring.preroll.max(target) };
         if ring.capacity - frames.slots() >= goal {
@@ -1065,14 +1105,15 @@ fn play(
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
+                let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
                 state::serve(
                     m,
                     &state,
                     card_slot,
                     flows.is_busy() || peek.is_some(),
                     &mut captures,
-                    fill.prebuffered(ring.capacity - frames.slots()),
-                    &mut || music_waiting(midi) || shared.panel_in.load(Ordering::Acquire) > 0,
+                    ahead,
+                    &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
                 );
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
@@ -1104,14 +1145,15 @@ fn play(
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
+            let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
             state::serve(
                 m,
                 &state,
                 card_slot,
                 flows.is_busy() || peek.is_some(),
                 &mut captures,
-                fill.prebuffered(ring.capacity - frames.slots()),
-                &mut || music_waiting(midi) || shared.panel_in.load(Ordering::Acquire) > 0,
+                ahead,
+                &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
             );
             card.pump(m, shared);
             let mut produced = 0u64;
@@ -1493,19 +1535,46 @@ impl OsWatch {
     }
 }
 
-/// Move every queued MIDI message into `pending`, dropping sysex that a new program change would
-/// otherwise have to wait behind.
-/// Whether a message that plays the synth waits in `midi`, for a capture to give way to (see
-/// `state::serve`): anything but clock ticks and Active Sensing. Those keep coming while nothing
-/// is played (a DAW's clock runs on while its transport is stopped: a tick every 21 ms at 120 bpm),
-/// so counting them would stop every capture before it finished. Looks without taking: the
-/// messages stay queued.
+/// Whether `msg` plays the synth, for a capture to give way to (see `state::serve`): anything but
+/// clock ticks and Active Sensing. Those keep coming while nothing is played (a DAW's clock runs on
+/// while its transport is stopped: a tick every 21 ms at 120 bpm), so counting them would stop
+/// every capture before it finished.
+fn is_music(msg: &TimedMidi) -> bool {
+    !matches!(msg.bytes[0], 0xF8 | 0xFE)
+}
+
+/// Whether a message that plays the synth waits in `midi`. Looks without taking: the messages stay
+/// queued.
 fn music_waiting(midi: &mut rtrb::Consumer<TimedMidi>) -> bool {
     let Ok(queued) = midi.read_chunk(midi.slots()) else { return false };
     let (first, second) = queued.as_slices();
-    first.iter().chain(second).any(|msg| !matches!(msg.bytes[0], 0xF8 | 0xFE))
+    first.iter().chain(second).any(is_music)
 }
 
+/// Whether a capture must give way now (see `state::serve`): the audio `queued` has fallen below
+/// `floor` (the host would run dry before the pause ends), or a message for the synth waits: from
+/// the host, queued or already taken into `pending` but not yet played, or from the panel.
+fn give_way(
+    midi: &mut rtrb::Consumer<TimedMidi>,
+    pending: &VecDeque<Scheduled>,
+    shared: &Shared,
+    queued: usize,
+    floor: usize,
+) -> Option<state::GiveWay> {
+    if queued < floor {
+        Some(state::GiveWay::Behind)
+    } else if music_waiting(midi)
+        || pending.iter().any(|s| is_music(&s.msg))
+        || shared.panel_in.load(Ordering::Acquire) > 0
+    {
+        Some(state::GiveWay::Music)
+    } else {
+        None
+    }
+}
+
+/// Move every queued MIDI message into `pending`, dropping sysex that a new program change would
+/// otherwise have to wait behind.
 fn take_midi(
     midi: &mut rtrb::Consumer<TimedMidi>,
     pending: &mut VecDeque<Scheduled>,
@@ -1963,7 +2032,7 @@ mod tests {
             host += BLOCK;
             now += block;
             f.step(0, true, true, now);
-            f.prebuffer(false, now);
+            f.prebuffer(None, now);
             // The worker: whole chunks until the ring holds the target; MIDI read before each.
             while machine - consumed < f.goal() as u64 {
                 while pending.front().is_some_and(|&at| at < machine + chunk) {
@@ -1999,8 +2068,9 @@ mod tests {
     }
 
     /// What a capture's own pause leaves the audio side short of is no want of margin: it neither
-    /// grows the fill nor counts as an episode, until the ring holds the target again. An underrun
-    /// after that counts as any other.
+    /// grows the fill nor counts as an episode, until the ring has held the target on two looks in a
+    /// row (one counted just after the first is still the pause's). An underrun after that counts
+    /// as any other.
     #[test]
     fn a_capture_pause_neither_grows_the_fill_nor_counts_as_an_episode() {
         let (mut f, t0) = fill(1024, 22_050);
@@ -2011,23 +2081,25 @@ mod tests {
         assert_eq!(f.target, 1024, "the pause's underruns");
         assert!(f.episodes[0].is_none(), "no episode");
         f.step(0, true, true, t0 + FILL_GROW_INTERVAL * 9);
+        // An underrun of the pause counted just after the ring held the target again.
         f.step(600, true, true, t0 + FILL_GROW_INTERVAL * 10);
         f.step(0, true, true, t0 + FILL_GROW_INTERVAL * 11);
+        assert_eq!(f.target, 1024, "a straggler of the pause");
+        f.step(600, true, true, t0 + FILL_GROW_INTERVAL * 12);
+        f.step(0, true, true, t0 + FILL_GROW_INTERVAL * 13);
         assert_eq!(f.target, 1024 + FILL_GROW_MAX, "a later underrun grows it");
     }
 
-    /// A pre-buffered capture: the fill goes up by `PREBUFFER` while it is wanted, the capture may
-    /// run once the ring holds it, and afterwards it goes back in small steps within a second,
-    /// apart from the margin (an underrun meanwhile grows the margin, not the pre-buffer).
+    /// A capture's pre-buffer: the fill goes up by it while it is wanted, and afterwards goes back
+    /// in small steps within a second, apart from the margin (an underrun meanwhile grows the
+    /// margin, not the pre-buffer).
     #[test]
     fn the_prebuffer_is_kept_while_wanted_and_gone_within_a_second() {
         use crate::state::PREBUFFER;
         let (mut f, t0) = fill(1024, 22_050);
-        f.prebuffer(true, t0);
+        f.prebuffer(Some(PREBUFFER), t0);
         assert_eq!(f.goal(), 1024 + PREBUFFER);
-        assert!(!f.prebuffered(1024 + PREBUFFER - 1));
-        assert!(f.prebuffered(1024 + PREBUFFER));
-        f.prebuffer(true, t0 + Duration::from_millis(500));
+        f.prebuffer(Some(100), t0 + Duration::from_millis(500));
         assert_eq!(f.goal(), 1024 + PREBUFFER, "kept while wanted");
         let ended = t0 + Duration::from_millis(500);
         let mut now = ended;
@@ -2035,16 +2107,58 @@ mod tests {
         while f.goal() > 1024 {
             now += Duration::from_millis(1);
             f.step(0, true, true, now);
-            f.prebuffer(false, now);
+            f.prebuffer(None, now);
             assert!(last - f.goal() <= PREBUFFER_RETURN_STEP, "small steps");
             last = f.goal();
         }
         assert!(now - ended <= Duration::from_secs(1), "gone in {:?}", now - ended);
         // Within a small ring the pre-buffer stops at its end.
         let (mut small, t1) = fill(1024, 4096);
-        small.prebuffer(true, t1);
+        small.prebuffer(Some(PREBUFFER), t1);
         assert_eq!(small.goal(), 4096);
-        assert!(small.prebuffered(4096));
+    }
+
+    /// A capture's pre-buffer is sized to its pause: the expected pause, one host callback and the
+    /// slack, less the fill; nothing at a large setting, at most `PREBUFFER` and the ring.
+    #[test]
+    fn a_capture_boost_is_sized_to_its_pause() {
+        use crate::state::{FIRST_PAUSE, PREBUFFER};
+        let ms = |n| Duration::from_millis(n);
+        let (lowest, _) = fill(1024, 22_050);
+        // 25 ms are 1,103 frames; a 512-frame block and the converter's pull, 768.
+        assert_eq!(lowest.capture_boost(ms(25), 768), 1103 + 768 + CAPTURE_SLACK - 1024);
+        assert_eq!(lowest.capture_goal(ms(25), 768), 1103 + 768 + CAPTURE_SLACK);
+        assert_eq!(lowest.capture_boost(FIRST_PAUSE, 768), 3528 + 768 + CAPTURE_SLACK - 1024);
+        assert_eq!(lowest.capture_boost(ms(500), 768), PREBUFFER, "at most PREBUFFER");
+        let (normal, _) = fill(4096, 22_050);
+        assert_eq!(normal.capture_boost(ms(25), 768), 0, "Normal covers a usual pause");
+        assert_eq!(normal.capture_goal(ms(25), 768), 4096);
+        let (small, _) = fill(1024, 2048);
+        assert_eq!(small.capture_boost(FIRST_PAUSE, 768), 1024, "within the ring");
+    }
+
+    /// A capture gives way when the audio queued falls below the floor, and to a message for the
+    /// synth whether it is still queued, already taken but not yet played, or from the panel; not
+    /// to clock ticks.
+    #[test]
+    fn a_capture_gives_way_to_the_floor_and_to_music_taken_or_not() {
+        use crate::state::GiveWay;
+        let shared = Shared::new(0, 4096);
+        let (mut tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let msg = |bytes: [u8; 3]| TimedMidi { frame: 0, len: 3, bytes };
+        let mut pending = VecDeque::new();
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), None);
+        assert_eq!(give_way(&mut rx, &pending, &shared, 899, 900), Some(GiveWay::Behind));
+        pending.push_back(Scheduled { cycle: 0, msg: msg([0xF8, 0, 0]) });
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), None, "a clock tick taken");
+        pending.push_back(Scheduled { cycle: 9, msg: msg([0x90, 60, 100]) });
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a note taken");
+        pending.clear();
+        tx.push(msg([0x90, 60, 100])).unwrap();
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a note queued");
+        let _ = rx.pop();
+        shared.panel_in.store(1, Ordering::SeqCst);
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a panel input");
     }
 
     /// Notes sent while the pre-buffer goes back keep their spacing: off by at most the chunk the
@@ -2054,7 +2168,7 @@ mod tests {
         let chunk = Options::default().chunk_cycles * SAMPLE_RATE / CPU_HZ;
         let (mut f, t0) = fill(1024, 22_050);
         let now = t0 + Duration::from_secs(10);
-        f.prebuffer(true, now);
+        f.prebuffer(Some(crate::state::PREBUFFER), now);
         let returning = note_spacing(f, now, 1024, 200);
         assert!(returning <= chunk + PREBUFFER_RETURN_STEP as u64, "{returning} frames off");
     }

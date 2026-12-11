@@ -14,14 +14,15 @@
 //!   capture pauses the engine for 13–77 ms and must never be heard. It is due once the last
 //!   change is [`SETTLE`] old and nothing is played ([`SavedState::capture_blocked_by`]: the
 //!   transport, a held note, a note-on's window); a state changed while the synth is played is
-//!   captured once that stops. A synth that only sounds (a held-over tail, a patch that never
-//!   goes quiet) does not hold the capture back: the engine first gets [`vxt_engine::PREBUFFER`]
-//!   frames further ahead, so the pause does not empty what the host plays from, and a note sent
-//!   in that short window is heard up to about 100 ms late, never cut
-//!   ([`SavedState::wants_prebuffer`]). The same is done while the host is not pulling audio, so
-//!   one that resumes mid-capture plays on. A capture also gives way to any MIDI or panel input
-//!   that comes while it runs (`vxt_engine::StateError::Yielded`): it is tried again once nothing
-//!   holds it back. The playing windows are measured in processed audio, not in wall
+//!   captured once that stops. Sound alone (a held-over tail, a patch that never goes quiet) does
+//!   not hold the capture back. The engine keeps the host from running dry through the pause: it
+//!   first queues enough audio for the pause it expects (up to [`vxt_engine::PREBUFFER`] frames
+//!   more than its fill, none at a large BUFFER setting), so a note sent in that short window is
+//!   heard up to about 100 ms late, never cut; and if the audio queued still runs low, the capture
+//!   gives way (`vxt_engine::StateError::Behind`) and is tried again only after a growing wait
+//!   ([`BEHIND_RETRY`]), since the machine is too busy. A capture also gives way to any MIDI or
+//!   panel input that comes while it runs (`vxt_engine::StateError::Yielded`): it is tried again
+//!   after [`YIELD_RETRY`], once nothing holds it back. The playing windows are measured in processed audio, not in wall
 //!   time ([`SavedState::note_block`]): an offline render, however fast or slow, reads as real time
 //!   does. A host that stops processing while the synth sounds keeps captures back; one that
 //!   stops once the output is silent ends a note-on's window after [`NOTE_QUIET`] without a block
@@ -84,13 +85,17 @@ pub const FAILED_RETRY: Duration = Duration::from_secs(30);
 /// After the engine answered busy (a flow runs through the OS's Disk screens), the refresh is
 /// tried again after this long.
 pub const BUSY_RETRY: Duration = Duration::from_secs(2);
-/// After a capture gave way (to MIDI or panel input, or for want of its pre-buffer), the refresh
-/// is tried again after this long, once nothing holds it back.
+/// After a capture gave way to MIDI or panel input, the refresh is tried again after this long,
+/// once nothing holds it back.
 pub const YIELD_RETRY: Duration = Duration::from_secs(2);
-/// A host that has processed no audio for this long is not pulling it: a capture then pre-buffers
-/// too ([`SavedState::wants_prebuffer`]), so a host that resumes during it does not run dry. Ten
-/// blocks of 441 frames.
-pub const PULL_IDLE: Duration = Duration::from_millis(100);
+/// After the engine could not get far enough ahead for a capture's pause
+/// (`vxt_engine::StateError::Behind`), the refresh waits this long, longer each time in a row
+/// (the last repeats), until a capture succeeds. A machine too busy for the pause is not asked
+/// every few seconds, each time raising the latency for a moment and saving nothing.
+pub const BEHIND_RETRY: [Duration; 5] =
+    [Duration::from_secs(10), Duration::from_secs(30), Duration::from_mins(1), Duration::from_mins(2), Duration::from_mins(5)];
+/// A capture that gave way is logged at most this often.
+const YIELD_LOG_EVERY: Duration = Duration::from_mins(1);
 
 /// The clock the saved state's times are kept on: nanoseconds from this instant, so they fit the
 /// atomics the audio thread writes. Started by `Hub::new`.
@@ -346,9 +351,11 @@ pub enum Refresh {
     /// A flow runs through the OS's Disk screens, so the engine gives no state: the last delta is
     /// kept and the refresh is tried again once the flow has ended.
     Busy,
-    /// The capture gave way to input for the synth, or its pre-buffer was not reached: tried again
-    /// after [`YIELD_RETRY`].
+    /// The capture gave way to input for the synth: tried again after [`YIELD_RETRY`].
     Yielded,
+    /// The engine could not get far enough ahead for the capture's pause: tried again after
+    /// [`BEHIND_RETRY`].
+    Behind,
 }
 
 /// The newest delta, the delta waiting for the next engine start, and the refresh bookkeeping.
@@ -365,6 +372,11 @@ pub struct SavedState {
     last_failed: Mutex<Option<Instant>>,
     /// When a capture last gave way (see [`YIELD_RETRY`]).
     last_yield: Mutex<Option<Instant>>,
+    /// When the engine last could not get ahead for a capture, and how many times in a row (see
+    /// [`BEHIND_RETRY`]); cleared by a capture taken.
+    behind: Mutex<Option<(Instant, usize)>>,
+    /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`).
+    yield_logged: Mutex<Option<Instant>>,
     /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
     changes: AtomicU8,
     /// When the last change came, as nanoseconds from the epoch plus one; zero for none.
@@ -638,8 +650,9 @@ impl SavedState {
 
     /// Whether the background refresher should take a delta now: the change log is not empty, the
     /// last change is [`SETTLE`] old, nothing is played ([`SavedState::capture_blocked_by`]), and
-    /// no busy answer within [`BUSY_RETRY`], given-way capture within [`YIELD_RETRY`] or failure
-    /// within [`FAILED_RETRY`] holds it back. Nothing overrides playing.
+    /// no busy answer within [`BUSY_RETRY`], given-way capture within [`YIELD_RETRY`], engine
+    /// behind within [`BEHIND_RETRY`] or failure within [`FAILED_RETRY`] holds it back. Nothing
+    /// overrides playing.
     #[must_use]
     pub fn refresh_due(&self, now: Instant) -> bool {
         if !self.is_dirty() {
@@ -647,7 +660,11 @@ impl SavedState {
         }
         // A flow runs: no state can be had until it ends. A stalled engine is not asked every tick.
         let recent = |at: &Mutex<Option<Instant>>, window| Self::lock(at).is_some_and(|t| now.saturating_duration_since(t) < window);
-        if recent(&self.last_busy, BUSY_RETRY) || recent(&self.last_yield, YIELD_RETRY) || recent(&self.last_failed, FAILED_RETRY) {
+        if recent(&self.last_busy, BUSY_RETRY)
+            || recent(&self.last_yield, YIELD_RETRY)
+            || recent(&self.last_failed, FAILED_RETRY)
+            || self.behind_holds(now)
+        {
             return false;
         }
         self.capture_blocked_by(now).is_none() && !Self::within(&self.last_change, now, SETTLE)
@@ -669,6 +686,9 @@ impl SavedState {
         }
         if recent(&self.last_yield, YIELD_RETRY) {
             return Some("yielded");
+        }
+        if self.behind_holds(now) {
+            return Some("behind");
         }
         if let Some(playing) = self.capture_blocked_by(now) {
             return Some(playing);
@@ -699,10 +719,28 @@ impl SavedState {
         self.processed_within(&self.last_sound, SOUND_QUIET)
     }
 
+    /// Whether the wait after the engine was last behind ([`BEHIND_RETRY`]) still runs at `now`.
+    fn behind_holds(&self, now: Instant) -> bool {
+        Self::lock(&self.behind).is_some_and(|(at, times)| {
+            let wait = BEHIND_RETRY[times.clamp(1, BEHIND_RETRY.len()) - 1];
+            now.saturating_duration_since(at) < wait
+        })
+    }
+
+    /// Whether a capture that gave way at `now` gets a log line: at most one per `YIELD_LOG_EVERY`.
+    fn log_yield(&self, now: Instant) -> bool {
+        let mut logged = Self::lock(&self.yield_logged);
+        let due = logged.is_none_or(|at| now.saturating_duration_since(at) >= YIELD_LOG_EVERY);
+        if due {
+            *logged = Some(now);
+        }
+        due
+    }
+
     /// What holds a capture back at `now`, if anything: the synth is played (the last block's
     /// transport plays, a note is held, a note-on's window is open, as in
-    /// [`SavedState::playing_reason`]). Sound alone does not: such a capture pre-buffers
-    /// ([`SavedState::wants_prebuffer`]).
+    /// [`SavedState::playing_reason`]). Sound alone does not: the engine queues enough audio
+    /// ahead for the pause first (see the module docs).
     #[must_use]
     pub fn capture_blocked_by(&self, now: Instant) -> Option<&'static str> {
         let sounding = self.sounding();
@@ -716,15 +754,6 @@ impl SavedState {
         } else {
             None
         }
-    }
-
-    /// Whether a capture at `now` should pre-buffer (`vxt_engine::StateRequester::request_work_prebuffered`):
-    /// the output sounds, so the pause must not empty what the host plays from, or no block came
-    /// for [`PULL_IDLE`] (or none ever), so a host that resumes during the pause finds audio
-    /// queued. Silent and pulled: a plain capture, whose pause the engine's fill covers.
-    #[must_use]
-    pub fn wants_prebuffer(&self, now: Instant) -> bool {
-        self.sounding() || self.last_block_age(now).is_none_or(|age| age >= PULL_IDLE)
     }
 
     /// Whether the synth plays at `now` ([`SavedState::playing_reason`]). No capture runs then.
@@ -759,14 +788,18 @@ impl SavedState {
     /// The bookkeeping after a refresh begun at `now`, covering the changes `taken` (from
     /// [`SavedState::begin_refresh`]), ended with `outcome`. A delta clears them; otherwise they go
     /// back into the log. A failure holds the next refresh back for [`FAILED_RETRY`], a busy answer
-    /// (a flow runs) for [`BUSY_RETRY`].
+    /// (a flow runs) for [`BUSY_RETRY`], a capture that gave way for [`YIELD_RETRY`] and an engine
+    /// behind for [`BEHIND_RETRY`], longer each time in a row until a capture is taken.
     fn refresh_ended(&self, outcome: Refresh, taken: u8, now: Instant) {
         match outcome {
             // Begun before the last change had settled (a flush: the editor closed, the plugin
             // was deactivated), the capture may predate the change's effect on the machine: the
             // changes stay logged, and the refresher takes them again once they have settled.
-            Refresh::Taken(_) if Self::within(&self.last_change, now, SETTLE) => self.keep_changes(taken),
-            Refresh::Taken(_) => {}
+            Refresh::Taken(_) if Self::within(&self.last_change, now, SETTLE) => {
+                *Self::lock(&self.behind) = None;
+                self.keep_changes(taken);
+            }
+            Refresh::Taken(_) => *Self::lock(&self.behind) = None,
             Refresh::Failed => {
                 *Self::lock(&self.last_failed) = Some(now);
                 self.keep_changes(taken);
@@ -777,6 +810,12 @@ impl SavedState {
             }
             Refresh::Yielded => {
                 *Self::lock(&self.last_yield) = Some(now);
+                self.keep_changes(taken);
+            }
+            Refresh::Behind => {
+                let mut behind = Self::lock(&self.behind);
+                *behind = Some((now, behind.map_or(1, |(_, times)| times + 1)));
+                drop(behind);
                 self.keep_changes(taken);
             }
             Refresh::NotReady => self.keep_changes(taken),
@@ -886,10 +925,7 @@ impl Hub {
         let Some((requester, generation)) = self.ready_requester() else {
             return Refresh::NotReady;
         };
-        let prebuffer = self.saved.wants_prebuffer(Instant::now());
-        self.take_delta_from(epoch, generation, || {
-            if prebuffer { requester.request_work_prebuffered(timeout) } else { requester.request_work(timeout) }
-        })
+        self.take_delta_from(epoch, generation, || requester.request_work(timeout))
     }
 
     /// [`Hub::take_delta`] from the `capture` of the ready engine of `generation`, requested at the
@@ -917,6 +953,8 @@ impl Hub {
             Err(StateError::Busy) => Refresh::Busy,
             // Not a failure either: the music came first.
             Err(StateError::Yielded) => Refresh::Yielded,
+            // Neither: the machine is too busy for the pause; asked again much later.
+            Err(StateError::Behind) => Refresh::Behind,
             Err(e) => {
                 log::warn!("VXT Emulator: no fresh state ({e}); the last one is kept");
                 Refresh::Failed
@@ -995,9 +1033,11 @@ impl Hub {
         match outcome {
             Refresh::Taken(t) => line("ok", Some(t)),
             Refresh::Failed => line("failed", None),
-            Refresh::Yielded => line("gave way", None),
+            // Every 2 s while the synth gets input at the wrong moments: one line a minute is enough.
+            Refresh::Yielded if self.saved.log_yield(now) => line("gave way", None),
+            Refresh::Behind => line("behind", None),
             // Asked again every `BUSY_RETRY` while a flow runs: not worth a line each time.
-            Refresh::Busy | Refresh::NotReady => {}
+            Refresh::Yielded | Refresh::Busy | Refresh::NotReady => {}
         }
     }
 
@@ -1624,25 +1664,18 @@ mod tests {
         assert!(!saved.refresh_due(gap) && !saved.refresh_due(gap + Duration::from_hours(1)), "still held");
     }
 
-    /// Sound alone holds no capture back: it makes the capture a pre-buffered one. Being played
-    /// still holds it back (the transport, a held note, a note-on's window, sound or not). A
-    /// silent synth whose host pulls audio gets a plain capture; one whose host stopped pulling
-    /// (or never did) a pre-buffered one.
+    /// Sound alone holds no capture back (the engine queues audio ahead for the pause). Being
+    /// played still holds it back: the transport, a held note, a note-on's window, sound or not.
     #[test]
-    fn sound_makes_a_prebuffered_capture_and_playing_still_holds_it_back() {
+    fn sound_holds_no_capture_back_and_playing_still_does() {
         let saved = SavedState::default();
-        assert!(saved.wants_prebuffer(Instant::now()), "nothing ever processed: nobody pulls");
         saved.note_change(Change::Edit);
         let settled = || Instant::now() + SETTLE;
         render(&saved, false, NOTE_QUIET, 0.5);
         assert_eq!(saved.capture_blocked_by(settled()), None, "sound alone");
         assert!(saved.refresh_due(settled()), "due while it sounds");
-        assert!(saved.wants_prebuffer(Instant::now()), "pre-buffered");
         assert!(saved.is_playing(settled()), "the disk read-back still waits for silence");
-
         render(&saved, false, SOUND_QUIET, 0.0);
-        assert!(!saved.wants_prebuffer(Instant::now()), "silent and pulled: a plain capture");
-        assert!(saved.wants_prebuffer(Instant::now() + PULL_IDLE), "no block for PULL_IDLE: pre-buffered");
 
         saved.note_midi(&[0x90, 60, 100]);
         render(&saved, false, BLOCK, 0.5);
@@ -1655,6 +1688,41 @@ mod tests {
         render(&saved, true, BLOCK, 0.0);
         assert_eq!(saved.capture_blocked_by(settled()), Some("transport"));
         assert_eq!(saved.capture_waits_for(settled()), Some("transport"));
+    }
+
+    /// An engine behind for a capture keeps the changes and waits longer each time in a row: 10 s,
+    /// 30 s, ... A capture taken ends the run; a capture that gave way to input does not count.
+    #[test]
+    fn an_engine_behind_is_asked_again_later_each_time() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let mut now = Instant::now() + SETTLE;
+        for (k, wait) in BEHIND_RETRY.iter().chain(&[BEHIND_RETRY[4]]).enumerate() {
+            let taken = saved.begin_refresh();
+            saved.refresh_ended(Refresh::Behind, taken, now);
+            assert_eq!(saved.changes(), taken, "the changes are kept");
+            assert!(!saved.refresh_due(now + wait.saturating_sub(Duration::from_millis(1))), "time {k}: held for {wait:?}");
+            assert_eq!(saved.capture_waits_for(now + *wait / 2), Some("behind"));
+            now += *wait;
+            assert!(saved.refresh_due(now), "time {k}: asked again after {wait:?}");
+        }
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, now);
+        saved.note_change(Change::Patch);
+        now += SETTLE;
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Behind, taken, now);
+        assert!(saved.refresh_due(now + BEHIND_RETRY[0]), "a capture taken started the run over");
+    }
+
+    /// A capture that gave way is logged once a minute at most.
+    #[test]
+    fn a_capture_that_gave_way_is_logged_once_a_minute() {
+        let saved = SavedState::default();
+        let now = Instant::now();
+        assert!(saved.log_yield(now));
+        assert!(!saved.log_yield(now + YIELD_RETRY));
+        assert!(saved.log_yield(now + YIELD_LOG_EVERY));
     }
 
     /// A capture that gave way keeps its changes and is tried again after `YIELD_RETRY`.

@@ -31,6 +31,9 @@ pub(crate) struct HdBuffer {
     pub patch_rgba: Vec<u8>,
 }
 
+/// `Shared::host_pull` until the plugin says: a 512-frame block and the converter's 256-frame pull.
+pub(crate) const DEFAULT_HOST_PULL: usize = 768;
+
 /// Counters and published state. Everything here is lock-free except the status and framebuffer,
 /// which the audio side never touches.
 pub(crate) struct Shared {
@@ -99,6 +102,13 @@ pub(crate) struct Shared {
     /// Fill the worker is keeping now: the setting, or more while it rides out underruns. MIDI is
     /// stamped this far ahead, because that is how far the machine runs ahead of the audio side.
     pub fill_live: AtomicUsize,
+    /// What of `fill_live` is queued ahead for a state capture's pause, not for underruns: zero
+    /// but for about a second around a capture that needed it.
+    pub fill_boost: AtomicUsize,
+    /// The most engine frames the audio side takes in one host callback (a block, converted, and
+    /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this
+    /// queued throughout its pause.
+    pub host_pull: AtomicUsize,
     /// The buffer the worker encodes a state payload into: filled once before the engine reports
     /// ready (so its pages are resident), and handed back after every request. Kept here, not in
     /// a requester, because the plugin makes a new requester for each save.
@@ -179,6 +189,8 @@ impl Shared {
             flow_busy: AtomicBool::new(false),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
+            fill_boost: AtomicUsize::new(0),
+            host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
             state_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),
             card_status: Mutex::new(CardStatus::default()),

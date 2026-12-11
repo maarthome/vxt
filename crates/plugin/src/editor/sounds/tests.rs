@@ -1106,9 +1106,9 @@ fn sounds_against_the_os() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The host's side of the audio for a test against the real OS: takes the audio as fast as the
-/// engine makes it (so emulated time runs) and keeps the loudest sample since the last
-/// [`Puller::peak`].
+/// The host's side of the audio for a test against the real OS: takes the audio in real time, as
+/// a host does (so the engine gets ahead, and a state capture can pause it without a drop-out),
+/// and keeps the loudest sample since the last [`Puller::peak`].
 struct Puller {
     stop: Arc<std::sync::atomic::AtomicBool>,
     peak: Arc<std::sync::atomic::AtomicU32>,
@@ -1125,12 +1125,17 @@ impl Puller {
             std::thread::spawn(move || {
                 let mut port = None;
                 let mut block = [[0.0f32; 2]; 512];
+                let (start, mut taken) = (std::time::Instant::now(), 0usize);
                 while !stop.load(Ordering::Relaxed) {
                     hub.exchange_audio(&mut port);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a frame count")]
+                    let due = ((start.elapsed().as_secs_f64() * vxt_engine::ENGINE_RATE) as usize).saturating_sub(taken);
+                    let due = due.min(block.len());
+                    taken += due;
                     if let Some(port) = port.as_mut()
                         && port.is_ready()
                     {
-                        let n = port.pop_frames(&mut block);
+                        let n = port.pop_frames(&mut block[..due]);
                         let loudest = block[..n].iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
                         peak.fetch_max(loudest.to_bits(), Ordering::Relaxed);
                     }

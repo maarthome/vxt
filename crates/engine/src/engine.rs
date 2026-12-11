@@ -260,6 +260,8 @@ pub struct Stats {
     /// Fill the worker keeps now: the setting, or more for a while after underruns. What exceeds
     /// the setting is latency the host is not told about.
     pub fill_live: usize,
+    /// What of `fill_live` is queued ahead for a state capture's pause (see `Shared::fill_boost`).
+    pub fill_boost: usize,
 }
 
 /// An input to the front-panel microcontroller model or internal MIDI RX. The worker applies these
@@ -467,6 +469,7 @@ impl EngineHandle {
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
             fill_setting: self.shared.fill_setting.load(Ordering::Relaxed),
             fill_live: self.shared.fill_live.load(Ordering::Relaxed),
+            fill_boost: self.shared.fill_boost.load(Ordering::Relaxed),
         }
     }
 

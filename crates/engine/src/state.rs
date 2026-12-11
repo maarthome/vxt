@@ -22,7 +22,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use machine::Machine;
 use machine::delta::{self, DeltaError};
@@ -108,9 +108,13 @@ pub enum StateError {
     /// once the flow has ended.
     Busy,
     /// The capture gave way to the music: a message for the synth (MIDI, a panel input) came while
-    /// it was being taken, or the pre-buffer it asked for was not reached within
-    /// [`PREBUFFER_WAIT`]. Nothing was captured; ask again once nothing is played.
+    /// it was being taken. Nothing was captured; ask again once nothing is played.
     Yielded,
+    /// The engine could not get far enough ahead for the capture's pause: the audio queued did
+    /// not reach what the pause needs within [`PREBUFFER_WAIT`], or it ran low during the encode
+    /// (the capture then gave way before the host ran out). Nothing was captured. The machine is
+    /// too busy for now: ask again much later, not soon.
+    Behind,
     /// The engine stopped, did not pause in time, or the delta could not be made.
     Failed(String),
 }
@@ -120,6 +124,7 @@ impl std::fmt::Display for StateError {
         match self {
             Self::Busy => f.write_str("the engine is running a flow through the OS's Disk screens"),
             Self::Yielded => f.write_str("the capture gave way to the music"),
+            Self::Behind => f.write_str("the engine could not get far enough ahead for a capture"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -138,9 +143,9 @@ pub(crate) struct StateRequest {
     reply: mpsc::Sender<Reply>,
     /// A buffer for the payload, recycled from an earlier request (see [`StateRequester`]).
     buffer: Vec<u8>,
-    /// Capture only once the worker holds [`PREBUFFER`] frames more than its fill (see
-    /// [`StateRequester::request_work_prebuffered`]).
-    prebuffer: bool,
+    /// When the caller stops waiting: a request still queued or waiting then is dropped unanswered,
+    /// so the machine never pauses for nobody.
+    until: Instant,
 }
 
 /// The worker's answer to a [`StateRequest`].
@@ -150,33 +155,64 @@ enum Reply {
     Busy(Vec<u8>),
     /// The capture gave way (see [`StateError::Yielded`]); the buffer comes back.
     Yielded(Vec<u8>),
+    /// Not far enough ahead (see [`StateError::Behind`]); the buffer comes back.
+    Behind(Vec<u8>),
 }
 
-/// Bytes of the payload encoded between two looks at whether the synth has input waiting: a
-/// capture gives way within about a tenth of a millisecond of its encode.
-const PIECE: usize = 2 << 20;
-/// Engine frames a pre-buffered capture has queued beyond the fill before it pauses the machine:
-/// 93 ms, more than the longest capture pause measured (77 ms), so a sounding synth plays on
-/// through it. The largest setting's fill (4,096 frames) plus this stays well within the ring.
-pub const PREBUFFER: usize = 4096;
-/// How long a pre-buffered request waits for the ring to hold the pre-buffer before it is answered
-/// [`StateError::Yielded`]: a machine that cannot get that far ahead in a second is too busy.
-pub const PREBUFFER_WAIT: Duration = Duration::from_secs(1);
+/// Why a capture gives way (see [`serve`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GiveWay {
+    /// A message for the synth waits: [`Reply::Yielded`].
+    Music,
+    /// The audio queued fell to the floor: [`Reply::Behind`].
+    Behind,
+}
 
-/// The worker's side of the captures between two of its passes: a pre-buffered request waiting for
-/// its pre-buffer, and whether a capture paused the machine (its own underruns are no reason to
-/// grow the fill).
+/// Bytes of the payload encoded between two looks at whether the capture must give way: about a
+/// tenth of a millisecond of its encode.
+const PIECE: usize = 2 << 20;
+/// Most engine frames the worker queues beyond its fill for a capture's pause: 93 ms. The largest
+/// setting's fill (4,096 frames) plus this stays well within the ring.
+pub const PREBUFFER: usize = 4096;
+/// How long a request waits for the audio queued to reach what its pause needs before it is
+/// answered [`StateError::Behind`]: a machine that cannot get that far ahead in a second is too busy.
+pub const PREBUFFER_WAIT: Duration = Duration::from_secs(1);
+/// The pause a capture is expected to take before any was measured: the longest measured on a
+/// loaded machine (77 ms), rounded up.
+pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(80);
+/// Pauses remembered: the next is expected to take as long as the longest of these.
+const PAUSES_KEPT: usize = 4;
+
+/// The worker's side of the captures between two of its passes: a request waiting for the audio
+/// queued to reach what its pause needs, whether a capture paused the machine (its own underruns
+/// are no reason to grow the fill), and how long the last captures paused it.
 #[derive(Default)]
 pub(crate) struct Captures {
-    waiting: Option<(StateRequest, std::time::Instant)>,
+    waiting: Option<(StateRequest, Instant)>,
     /// A capture (whole or given way) paused the machine since the worker last took this.
     paused: bool,
+    /// The last pauses, newest first; zero where none was measured yet.
+    pauses: [Duration; PAUSES_KEPT],
+    /// Bytes of the last whole payload, to tell how long a capture that gave way would have taken.
+    last_len: usize,
 }
 
 impl Captures {
-    /// Whether a request waits for the pre-buffer: the worker keeps it raised meanwhile.
-    pub(crate) fn wants_prebuffer(&self) -> bool {
+    /// Whether a request waits for the audio queued to reach what its pause needs: the worker
+    /// keeps the fill raised by that meanwhile.
+    pub(crate) fn is_waiting(&self) -> bool {
         self.waiting.is_some()
+    }
+
+    /// How long the next capture is expected to pause the machine: the longest of the last few,
+    /// or [`FIRST_PAUSE`] before any.
+    pub(crate) fn expected_pause(&self) -> Duration {
+        self.pauses.iter().copied().max().filter(|d| !d.is_zero()).unwrap_or(FIRST_PAUSE)
+    }
+
+    fn note_pause(&mut self, pause: Duration) {
+        self.pauses.rotate_right(1);
+        self.pauses[0] = pause.max(Duration::from_micros(1));
     }
 
     /// Whether a capture paused the machine since the last call.
@@ -312,78 +348,119 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
 /// a helper thread and puts the result back whole between two chunks, so a capture never sees it
 /// half done.
 ///
-/// A capture gives way to the music: `input_waiting` is asked before it starts and between pieces
-/// of its encode, and once a message for the synth waits the capture ends there with
-/// [`Reply::Yielded`]. The machine does not run during the encode, so a capture that finishes is
-/// consistent, and one that gives way has changed nothing.
+/// Every capture first waits until the worker is `ahead`: the audio queued covers the pause the
+/// capture is expected to take ([`Captures::expected_pause`]), one host block and a margin, so the
+/// host never runs dry while the machine is paused. The worker raises its fill by what that needs
+/// (at most [`PREBUFFER`]) while a request waits; one that is not ahead within [`PREBUFFER_WAIT`]
+/// is answered [`Reply::Behind`]. Most of the time (a large setting, or a recent pause short enough)
+/// the worker is ahead already and the capture runs at once.
 ///
-/// A request for a pre-buffer waits in `captures` until `prebuffered` (the ring holds
-/// [`PREBUFFER`] frames beyond the fill), at most [`PREBUFFER_WAIT`], then is captured or answered
-/// [`Reply::Yielded`].
+/// A capture gives way: `give_way` is asked before it starts and between pieces of its encode. A
+/// message for the synth waiting ends it with [`Reply::Yielded`], so a note is never held up by
+/// more than a piece; the audio queued falling to its floor ends it with [`Reply::Behind`] before
+/// the host runs out. The encode does not run the machine, so a capture that finishes is
+/// consistent and one that gives way leaves no trace of the encode. The part before it cannot give
+/// way: with a card inserted, [`CardSlot::settle_for_save`] runs the machine on for at most 5 ms
+/// of emulated time and hands the card's changes to its file. That run is part of the emulation
+/// (as if the capture had come a little later) and stays when the capture then gives way.
+///
+/// A request whose caller has stopped waiting is dropped unanswered.
 pub(crate) fn serve(
     m: &mut Machine,
     queue: &StateQueue<'_>,
     card: &mut CardSlot,
     flow_busy: bool,
     captures: &mut Captures,
-    prebuffered: bool,
-    input_waiting: &mut dyn FnMut() -> bool,
+    ahead: bool,
+    give_way: &mut dyn FnMut() -> Option<GiveWay>,
 ) {
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     if let Some((request, deadline)) = captures.waiting.take() {
-        if flow_busy {
+        if request.until <= now {
+            // Its caller has gone: nobody to pause for.
+        } else if flow_busy {
             // The caller may have timed out and gone; that is not an error for the worker.
             let _gone = request.reply.send(Reply::Busy(request.buffer));
-        } else if prebuffered {
-            capture(m, queue, card, request, captures, input_waiting);
+        } else if ahead {
+            capture(m, queue, card, request, captures, give_way);
         } else if now >= deadline {
-            let _gone = request.reply.send(Reply::Yielded(request.buffer));
+            let _gone = request.reply.send(Reply::Behind(request.buffer));
         } else {
             captures.waiting = Some((request, deadline));
         }
     }
     while let Ok(request) = queue.rx.try_recv() {
+        if request.until <= now {
+            continue;
+        }
         if flow_busy {
             let _gone = request.reply.send(Reply::Busy(request.buffer));
-        } else if request.prebuffer && !prebuffered {
-            if captures.waiting.is_some() {
-                // One waits already (its caller timed out and asked again): this one is the newer.
-                if let Some((old, _)) = captures.waiting.take() {
-                    let _gone = old.reply.send(Reply::Yielded(old.buffer));
-                }
+        } else if ahead && captures.waiting.is_none() {
+            capture(m, queue, card, request, captures, give_way);
+        } else {
+            // One waits already (its caller asked again): the newer one takes its place.
+            if let Some((old, _)) = captures.waiting.take() {
+                let _gone = old.reply.send(Reply::Behind(old.buffer));
             }
             captures.waiting = Some((request, now + PREBUFFER_WAIT));
-        } else {
-            capture(m, queue, card, request, captures, input_waiting);
         }
     }
 }
 
-/// Answer `request` with the machine's state, or [`Reply::Yielded`] once `input_waiting`.
+/// Answer `request` with the machine's state, unless `give_way` says otherwise first.
 fn capture(
     m: &mut Machine,
     queue: &StateQueue<'_>,
     card: &mut CardSlot,
     request: StateRequest,
     captures: &mut Captures,
-    input_waiting: &mut dyn FnMut() -> bool,
+    give_way: &mut dyn FnMut() -> Option<GiveWay>,
 ) {
-    if input_waiting() {
-        let _gone = request.reply.send(Reply::Yielded(request.buffer));
+    let answer = |why: GiveWay, buffer: Vec<u8>| match why {
+        GiveWay::Music => Reply::Yielded(buffer),
+        GiveWay::Behind => Reply::Behind(buffer),
+    };
+    if let Some(why) = give_way() {
+        let _gone = request.reply.send(answer(why, request.buffer));
         return;
     }
     captures.paused = true;
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let card_flushed = card.settle_for_save(m);
     let mut payload = request.buffer;
-    if !m.payload_into_until(&mut payload, PIECE, input_waiting) {
-        let _gone = request.reply.send(Reply::Yielded(payload));
+    let mut why = None;
+    if !m.payload_into_until(&mut payload, PIECE, || {
+        why = give_way();
+        why.is_some()
+    }) {
+        let why = why.unwrap_or(GiveWay::Music);
+        if why == GiveWay::Behind {
+            // The pause ran longer than the queued audio covered, which was sized for the expected
+            // one: what the whole one would have taken, from the share of the last payload encoded
+            // so far (twice the time so far without one), and at least half again the expected.
+            let so_far = started.elapsed();
+            let whole = if captures.last_len > payload.len() && !payload.is_empty() {
+                so_far.mul_f64(share(captures.last_len, payload.len()))
+            } else {
+                so_far * 2
+            };
+            captures.note_pause(whole.max(captures.expected_pause().mul_f64(1.5)));
+        }
+        let _gone = request.reply.send(answer(why, payload));
         return;
     }
+    captures.note_pause(started.elapsed());
+    captures.last_len = payload.len();
     let state =
         Captured { payload, package: queue.package.clone(), snap: queue.snap.clone(), encode: started.elapsed(), card_flushed };
     // The caller may have timed out and gone; that is not an error for the worker.
     let _gone = request.reply.send(Reply::Captured(state));
+}
+
+/// `whole` over `part`, for payload sizes (far below 2^52 bytes).
+#[allow(clippy::cast_precision_loss, reason = "a payload is a few hundred MB")]
+fn share(whole: usize, part: usize) -> f64 {
+    whole as f64 / part as f64
 }
 
 fn spare_lock(m: &Mutex<Option<Vec<u8>>>) -> MutexGuard<'_, Option<Vec<u8>>> {
@@ -463,9 +540,11 @@ impl StateRequester {
     ///
     /// # Errors
     /// [`StateError::Busy`] at once while a flow through the OS's Disk screens is queued or running.
-    /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
-    /// `timeout` (for example while it boots), or the cached snapshot the delta needs is missing or
-    /// unreadable.
+    /// [`StateError::Yielded`] when the capture gave way to a message for the synth, and
+    /// [`StateError::Behind`] when the engine could not get far enough ahead for its pause (see
+    /// `serve`). [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary
+    /// within `timeout` (for example while it boots), or the cached snapshot the delta needs is
+    /// missing or unreadable. `timeout` should allow for [`PREBUFFER_WAIT`].
     pub fn request(&self, timeout: Duration) -> Result<Vec<u8>, StateError> {
         self.request_timed(timeout).map(|(delta, _)| delta)
     }
@@ -475,7 +554,7 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), StateError> {
-        self.capture(timeout, false, false).map(|(delta, timing, _)| (delta, timing))
+        self.capture(timeout, false).map(|(delta, timing, _)| (delta, timing))
     }
 
     /// [`request_timed`](Self::request_timed), also reading the user's patch work from the same
@@ -487,28 +566,16 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_work(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
-        self.capture(timeout, true, false)
-    }
-
-    /// [`request_work`](Self::request_work) for a synth that sounds, or a host that is not pulling
-    /// audio: the worker first gets [`PREBUFFER`] frames further ahead than its fill, then pauses,
-    /// so the pause does not empty what the host plays from. Notes sent meanwhile are heard up to
-    /// [`PREBUFFER`] frames later; the extra is gone within about a second after the capture.
-    /// `timeout` should allow for [`PREBUFFER_WAIT`].
-    ///
-    /// # Errors
-    /// As for [`request`](Self::request), and [`StateError::Yielded`] when the capture gave way.
-    pub fn request_work_prebuffered(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
-        self.capture(timeout, true, true)
+        self.capture(timeout, true)
     }
 
     /// A capture and its delta, and with `work` its [`PatchPart`].
-    fn capture(&self, timeout: Duration, work: bool, prebuffer: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
+    fn capture(&self, timeout: Duration, work: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
         let deadline = std::time::Instant::now() + timeout;
         let (reply, captured) = mpsc::channel();
         let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
         let sent = std::time::Instant::now();
-        self.tx.send(StateRequest { reply, buffer, prebuffer }).map_err(|_| "the engine has stopped".to_string())?;
+        self.tx.send(StateRequest { reply, buffer, until: deadline }).map_err(|_| "the engine has stopped".to_string())?;
         let reply = captured.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
             mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
@@ -523,6 +590,10 @@ impl StateRequester {
             Reply::Yielded(buffer) => {
                 *spare_lock(&self.shared.state_buffer) = Some(buffer);
                 return Err(StateError::Yielded);
+            }
+            Reply::Behind(buffer) => {
+                *spare_lock(&self.shared.state_buffer) = Some(buffer);
+                return Err(StateError::Behind);
             }
         };
         // The card's file gets the changes made before the capture; a write error is the card's
@@ -667,7 +738,7 @@ mod tests {
                 let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap") };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
-                    serve(&mut m, &queue, &mut card, flow_busy.load(Ordering::SeqCst), &mut captures, false, &mut || false);
+                    serve(&mut m, &queue, &mut card, flow_busy.load(Ordering::SeqCst), &mut captures, true, &mut || None);
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -690,7 +761,7 @@ mod tests {
     }
 
     /// A worker serving requests on a ROM-free machine: `input` says a message for the synth waits,
-    /// `ready` that the pre-buffer is up. Returns the requester, the stop flag and the thread.
+    /// `ready` that the worker is ahead. Returns the requester, the stop flag and the thread.
     fn serving(
         input: Arc<AtomicBool>,
         ready: Arc<AtomicBool>,
@@ -709,7 +780,7 @@ mod tests {
                 let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap") };
                 let mut captures = Captures::default();
                 while !stop.load(Ordering::SeqCst) {
-                    let mut waiting = || input.load(Ordering::SeqCst);
+                    let mut waiting = || input.load(Ordering::SeqCst).then_some(GiveWay::Music);
                     serve(&mut m, &queue, &mut card, false, &mut captures, ready.load(Ordering::SeqCst), &mut waiting);
                     if captures.take_paused() {
                         paused.store(true, Ordering::SeqCst);
@@ -728,7 +799,7 @@ mod tests {
     #[test]
     fn a_capture_gives_way_to_a_message_for_the_synth() {
         let input = Arc::new(AtomicBool::new(true));
-        let (requester, stop, paused, worker) = serving(Arc::clone(&input), Arc::new(AtomicBool::new(false)));
+        let (requester, stop, paused, worker) = serving(Arc::clone(&input), Arc::new(AtomicBool::new(true)));
         assert_eq!(requester.request_work(Duration::from_secs(5)), Err(StateError::Yielded));
         // The worker notes a pause after it answered: give it a moment.
         std::thread::sleep(Duration::from_millis(50));
@@ -743,17 +814,19 @@ mod tests {
         worker.join().expect("worker");
     }
 
-    /// A pre-buffered request waits for the pre-buffer: captured once it is up, answered `Yielded`
-    /// when it is not up within `PREBUFFER_WAIT`.
+    /// Every capture waits until the worker is ahead: captured once it is, answered `Behind` (not
+    /// `Yielded`: the plugin waits longer before it asks again) when it is not within
+    /// `PREBUFFER_WAIT`, and without a pause meanwhile.
     #[test]
-    fn a_prebuffered_capture_waits_for_the_prebuffer() {
+    fn every_capture_waits_until_it_is_ahead() {
         let ready = Arc::new(AtomicBool::new(false));
         let (requester, stop, paused, worker) = serving(Arc::new(AtomicBool::new(false)), Arc::clone(&ready));
         let started = Instant::now();
-        assert_eq!(requester.request_work_prebuffered(Duration::from_secs(5)), Err(StateError::Yielded));
+        assert_eq!(requester.request_work(Duration::from_secs(5)), Err(StateError::Behind));
         let waited = started.elapsed();
         assert!(waited >= PREBUFFER_WAIT && waited < PREBUFFER_WAIT * 2, "waited {waited:?}");
-        assert!(!paused.load(Ordering::SeqCst), "no pause without the pre-buffer");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!paused.load(Ordering::SeqCst), "no pause before it is ahead");
         let up = {
             let ready = Arc::clone(&ready);
             std::thread::spawn(move || {
@@ -762,12 +835,70 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let taken = requester.request_work_prebuffered(Duration::from_secs(5));
+        let taken = requester.request_work(Duration::from_secs(5));
         assert!(matches!(taken, Err(StateError::Failed(ref why)) if why.contains("cached boot snapshot")), "{taken:?}");
-        assert!(started.elapsed() >= Duration::from_millis(150), "it waited for the pre-buffer");
+        assert!(started.elapsed() >= Duration::from_millis(150), "it waited until ahead");
         up.join().expect("ready");
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("worker");
+    }
+
+    /// One request served on this thread with `give_way`, ahead. Returns the reply (none when the
+    /// request was dropped) and the captures after it.
+    fn serve_one(until: Instant, captures: &mut Captures, give_way: &mut dyn FnMut() -> Option<GiveWay>) -> Option<Reply> {
+        let (tx, rx) = mpsc::channel();
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        let mut card = CardSlot::new(None);
+        let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap") };
+        let (reply, answer) = mpsc::channel();
+        tx.send(StateRequest { reply, buffer: Vec::new(), until }).expect("queued");
+        serve(&mut m, &queue, &mut card, false, captures, true, give_way);
+        answer.try_recv().ok()
+    }
+
+    /// The audio queued running low during the encode makes the capture give way before the host
+    /// runs out: `Behind`, a pause noted (for the fill), and the next capture expected to take
+    /// longer than this one was. Low before it starts: `Behind` without a pause.
+    #[test]
+    fn a_capture_gives_way_before_the_audio_runs_out() {
+        let mut captures = Captures::default();
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let reply = serve_one(soon, &mut captures, &mut || {
+            looks += 1;
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(looks >= 3, "looked between pieces ({looks})");
+        assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
+        assert!(captures.take_paused(), "it had paused");
+        assert!(captures.expected_pause() >= FIRST_PAUSE.mul_f64(1.5), "{:?}", captures.expected_pause());
+        let reply = serve_one(soon, &mut captures, &mut || Some(GiveWay::Behind));
+        assert!(matches!(reply, Some(Reply::Behind(_))));
+        assert!(!captures.take_paused(), "low before it began: no pause");
+    }
+
+    /// A request whose caller has stopped waiting is dropped unanswered: no pause for nobody.
+    #[test]
+    fn a_request_nobody_waits_for_is_dropped() {
+        let mut captures = Captures::default();
+        let gone = Instant::now().checked_sub(Duration::from_millis(1)).expect("an instant");
+        assert!(serve_one(gone, &mut captures, &mut || None).is_none(), "no answer");
+        assert!(!captures.take_paused(), "no pause");
+    }
+
+    /// The next pause is expected to take as long as the longest of the last few, `FIRST_PAUSE`
+    /// before any; an old long one is forgotten after `PAUSES_KEPT` more.
+    #[test]
+    fn the_expected_pause_is_the_longest_recent_one() {
+        let mut captures = Captures::default();
+        assert_eq!(captures.expected_pause(), FIRST_PAUSE);
+        captures.note_pause(Duration::from_millis(40));
+        captures.note_pause(Duration::from_millis(20));
+        assert_eq!(captures.expected_pause(), Duration::from_millis(40));
+        for _ in 0..PAUSES_KEPT {
+            captures.note_pause(Duration::from_millis(25));
+        }
+        assert_eq!(captures.expected_pause(), Duration::from_millis(25));
     }
 
     /// An `xt_ram` the V-Synth OS checks accept: every descriptor a plain 7-bit field, Patch

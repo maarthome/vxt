@@ -266,10 +266,15 @@ impl VxtEmulator {
     pub(crate) fn apply_buffer(&mut self, block: usize, context: &mut impl ProcessContext<Self>) {
         self.note_block(block);
         let want = self.hub.fill_frames();
-        if let Some(port) = self.audio.as_ref()
-            && port.fill_setting() != want
-        {
-            port.set_target_fill(want);
+        // The most one callback takes from the engine's ring: a state capture keeps that queued.
+        let pull = floor_frames(self.largest_block.max(FIRST_BLOCK_GUESS), self.sample_rate);
+        if let Some(port) = self.audio.as_ref() {
+            if port.fill_setting() != want {
+                port.set_target_fill(want);
+            }
+            if port.host_pull() != pull {
+                port.set_host_pull(pull);
+            }
         }
         if want != self.reported_fill {
             self.report_latency(want, |samples| context.set_latency_samples(samples));

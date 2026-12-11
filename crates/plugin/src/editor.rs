@@ -596,21 +596,38 @@ pub(crate) fn readouts(state: &State, snap: &Snapshot, word: &'static str) -> Re
 
 /// The LATENCY readout for the latency reported to the host (`reported_ms`, the BUFFER setting's)
 /// and the engine's counters: the latency the audio has now, and while that is more than the
-/// reported one, a note on why. After drop-outs the engine keeps extra frames queued for a while;
-/// the host is not told (a latency change makes hosts restart the plugin), so they are shown here.
+/// reported one, a note on why. After drop-outs the engine keeps extra frames queued for a while,
+/// and for a moment around saving the state it queues some ahead for the pause; the host is not
+/// told (a latency change makes hosts restart the plugin), so they are shown here.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "a fill is a few thousand frames")]
 fn latency_readout(reported_ms: f32, stats: Option<&Stats>) -> (String, Option<String>) {
+    use std::fmt::Write as _;
     let extra = stats.map_or(0, |s| s.fill_live.saturating_sub(s.fill_setting));
     if extra == 0 {
         return (format!("{reported_ms:.1} ms"), None);
     }
-    let extra_ms = (extra as f64 * 1000.0 / ENGINE_RATE) as f32;
-    let note = format!(
-        "{reported_ms:.1} ms reported to the host, plus {extra_ms:.1} ms the engine keeps queued after drop-outs. \
-         It returns to the BUFFER setting once they stop: within seconds after a single drop-out, \
-         more slowly while they keep coming."
-    );
-    (format!("{:.1} ms", reported_ms + extra_ms), Some(note))
+    let ms = |frames: usize| (frames as f64 * 1000.0 / ENGINE_RATE) as f32;
+    let saving = stats.map_or(0, |s| s.fill_boost).min(extra);
+    let dropouts = extra - saving;
+    let mut note = format!("{reported_ms:.1} ms reported to the host");
+    if dropouts > 0 {
+        let _ = write!(
+            note,
+            ", plus {:.1} ms the engine keeps queued after drop-outs. It returns to the BUFFER setting \
+             once they stop: within seconds after a single drop-out, more slowly while they keep coming",
+            ms(dropouts)
+        );
+    }
+    if saving > 0 {
+        let _ = write!(
+            note,
+            ", plus {:.1} ms queued ahead while the state is saved, so the host plays on through the \
+             pause. It is gone within a second",
+            ms(saving)
+        );
+    }
+    note.push('.');
+    (format!("{:.1} ms", reported_ms + ms(extra)), Some(note))
 }
 
 /// The original 320×240 VRAM LCD texture on the screen area (used in `SkinMode::Lcd` and when a
@@ -1513,7 +1530,13 @@ mod tests {
         let (text, note) = latency_readout(23.5, Some(&raised));
         assert_eq!(text, "33.5 ms");
         let note = note.expect("explained");
-        assert!(note.contains("23.5 ms reported") && note.contains("10.0 ms"), "{note}");
+        assert!(note.contains("23.5 ms reported") && note.contains("10.0 ms"), "{note}");        assert!(note.contains("drop-outs") && !note.contains("saved"), "{note}");
+        // Queued ahead for a capture's pause: said so, not blamed on drop-outs.
+        let saving = Stats { fill_setting: 1024, fill_live: 1465, fill_boost: 441, ..Stats::default() };
+        let (text, note) = latency_readout(23.5, Some(&saving));
+        assert_eq!(text, "33.5 ms");
+        let note = note.expect("explained");
+        assert!(note.contains("10.0 ms queued ahead while the state is saved") && !note.contains("drop-outs"), "{note}");
     }
 
     pub(super) fn state() -> State {
