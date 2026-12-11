@@ -198,8 +198,10 @@ impl PersistentField<'_, String> for BufferField {
     }
 }
 
-/// Latency the plugin reports for a fill of `fill` engine frames: the fill at the host rate plus the
-/// converter's delay.
+/// Latency the plugin reports for a fill of `fill` engine frames: the fill at the host rate plus,
+/// when the host rate is not 44.1 kHz, the converter's delay and the lead of the MIDI stamps over
+/// what the host hears (one converter call, see `HostResampler::lead_frames`). Notes are heard
+/// this long after the host sends them.
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
@@ -209,7 +211,7 @@ impl PersistentField<'_, String> for BufferField {
 )]
 pub fn latency_samples(fill: usize, host_rate: f64, resampler: Option<&HostResampler>) -> u32 {
     let fill_host = (fill as f64 * host_rate / ENGINE_RATE).round() as usize;
-    let delay = resampler.map_or(0, HostResampler::delay_frames);
+    let delay = resampler.map_or(0, |r| r.delay_frames() + r.lead_frames());
     (fill_host + delay) as u32
 }
 
@@ -389,5 +391,9 @@ mod tests {
     fn latency_is_the_fill_at_the_host_rate() {
         assert_eq!(latency_samples(2048, 44_100.0, None), 2048);
         assert_eq!(latency_samples(2048, 48_000.0, None), 2229);
+        // Through the converter, its delay and the stamps' lead over the host are heard too.
+        let r = HostResampler::new(48_000.0, 512).expect("48 kHz");
+        assert!(r.lead_frames() > 0);
+        assert_eq!(latency_samples(2048, 48_000.0, Some(&r)) as usize, 2229 + r.delay_frames() + r.lead_frames());
     }
 }

@@ -545,7 +545,14 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
     };
     native_ui::EngineInfo {
         light,
-        summary: format!("{}  ·  speed {}  ·  drop-outs {}  ·  latency {}", r.state, r.speed, r.dropouts, r.latency),
+        summary: format!(
+            "{}  ·  speed {}  ·  drop-outs {}  ·  latency {}{}",
+            r.state,
+            r.speed,
+            r.dropouts,
+            r.latency,
+            if r.latency_note.is_some() { " (raised after drop-outs)" } else { "" }
+        ),
         levels: [gain::level(&state.params, Gain::Input), gain::level(&state.params, Gain::Output)],
         controllers: Controller::ALL.map(|c| u8::try_from(controller::param(&state.params, c).value().clamp(0, 127)).unwrap_or(0)),
         update: match crate::update::status() {
@@ -583,12 +590,27 @@ pub(crate) fn readouts(state: &State, snap: &Snapshot, word: &'static str) -> Re
         None => "\u{2013}".into(),
     };
     let dropouts = snap.stats.map_or(0, |s| s.underrun_calls);
-    Readouts {
-        state: word,
-        speed,
-        dropouts: dropouts.to_string(),
-        latency: format!("{:.1} ms", state.hub.latency_ms()),
+    let (latency, latency_note) = latency_readout(state.hub.latency_ms(), snap.stats.as_ref());
+    Readouts { state: word, speed, dropouts: dropouts.to_string(), latency, latency_note }
+}
+
+/// The LATENCY readout for the latency reported to the host (`reported_ms`, the BUFFER setting's)
+/// and the engine's counters: the latency the audio has now, and while that is more than the
+/// reported one, a note on why. After drop-outs the engine keeps extra frames queued for a while;
+/// the host is not told (a latency change makes hosts restart the plugin), so they are shown here.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "a fill is a few thousand frames")]
+fn latency_readout(reported_ms: f32, stats: Option<&Stats>) -> (String, Option<String>) {
+    let extra = stats.map_or(0, |s| s.fill_live.saturating_sub(s.fill_setting));
+    if extra == 0 {
+        return (format!("{reported_ms:.1} ms"), None);
     }
+    let extra_ms = (extra as f64 * 1000.0 / ENGINE_RATE) as f32;
+    let note = format!(
+        "{reported_ms:.1} ms reported to the host, plus {extra_ms:.1} ms the engine keeps queued after drop-outs. \
+         It returns to the BUFFER setting once they stop: within seconds after a single drop-out, \
+         more slowly while they keep coming."
+    );
+    (format!("{:.1} ms", reported_ms + extra_ms), Some(note))
 }
 
 /// The original 320×240 VRAM LCD texture on the screen area (used in `SkinMode::Lcd` and when a
@@ -1002,13 +1024,13 @@ fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         None => "\u{2013}".into(),
     };
     let (dropouts, frames) = snap.stats.map_or((0, 0), |s| (s.underrun_calls, s.underrun_frames));
-    let latency = format!("{:.1} ms", state.hub.latency_ms());
+    let (latency, latency_note) = latency_readout(state.hub.latency_ms(), snap.stats.as_ref());
     row(ui, "ENGINE", |ui| {
         ui.columns(4, |cols| {
             readout(&mut cols[0], "SPEED", &speed, None);
             readout(&mut cols[1], "CPU", &load, None);
             readout(&mut cols[2], "DROPOUTS", &dropouts.to_string(), Some(format!("{frames} frames")));
-            readout(&mut cols[3], "LATENCY", &latency, None);
+            readout(&mut cols[3], "LATENCY", &latency, latency_note);
         });
     });
 }
@@ -1480,6 +1502,19 @@ impl Drop for OpenWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latency_readout_shows_what_the_engine_added_after_drop_outs() {
+        assert_eq!(latency_readout(23.5, None), ("23.5 ms".to_string(), None));
+        let at_setting = Stats { fill_setting: 1024, fill_live: 1024, ..Stats::default() };
+        assert_eq!(latency_readout(23.5, Some(&at_setting)), ("23.5 ms".to_string(), None));
+        // 441 frames more than the setting are 10 ms at 44.1 kHz.
+        let raised = Stats { fill_setting: 1024, fill_live: 1465, ..Stats::default() };
+        let (text, note) = latency_readout(23.5, Some(&raised));
+        assert_eq!(text, "33.5 ms");
+        let note = note.expect("explained");
+        assert!(note.contains("23.5 ms reported") && note.contains("10.0 ms"), "{note}");
+    }
 
     pub(super) fn state() -> State {
         let hub = Arc::new(Hub::new());

@@ -100,7 +100,11 @@ pub struct Readouts {
     pub state: &'static str,
     pub speed: String,
     pub dropouts: String,
+    /// The latency the audio has now: the setting's, or more while the engine keeps extra frames
+    /// queued after drop-outs.
     pub latency: String,
+    /// Set while the latency is above the setting's (which is what the host is told): explains it.
+    pub latency_note: Option<String>,
 }
 
 /// The readout colour of a backlight.

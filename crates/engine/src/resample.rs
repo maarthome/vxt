@@ -46,6 +46,48 @@ fn converter(from: f64, to: f64) -> Result<Box<dyn Resampler<f32> + Send>, Strin
     Ok(Box::new(sinc))
 }
 
+/// How far `HostResampler::stamp_lead` puts the stamps ahead of what the host hears once the
+/// converter runs steadily, in host frames: the most engine frames the converter holds between
+/// blocks of `block` frames (its queued output and the input it keeps). It depends on how the
+/// converter splits its calls, so it is found by running one of the same kind on two seconds of
+/// silence. Allocates; runs once, outside the audio thread.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "frame counts of two seconds"
+)]
+fn steady_lead(host_rate: f64, block: usize) -> Result<usize, String> {
+    let mut conv = converter(ENGINE_RATE, host_rate)?;
+    let (max_in, max_out) = (conv.input_frames_max(), conv.output_frames_max());
+    let input = vec![0.0f32; 2 * max_in];
+    let mut output = vec![0.0f32; 2 * max_out];
+    let block = block.max(1);
+    let (mut consumed, mut queued, mut rendered) = (0usize, 0usize, 0usize);
+    let mut ahead = 0.0f64;
+    for _ in 0..(2.0 * host_rate / block as f64).ceil() as usize {
+        ahead = ahead.max(consumed as f64 - rendered as f64 * ENGINE_RATE / host_rate);
+        // As `render`: whole calls until a block is queued (a few calls at most).
+        for _ in 0..64 {
+            if queued >= block {
+                break;
+            }
+            let need = conv.input_frames_next();
+            let (Ok(i), Ok(mut o)) =
+                (InterleavedSlice::new(&input[..2 * need], 2, need), InterleavedSlice::new_mut(&mut output, 2, max_out))
+            else {
+                break;
+            };
+            let Ok((_, frames)) = conv.process_into_buffer(&i, &mut o, None) else { break };
+            consumed += need;
+            queued += frames;
+        }
+        queued = queued.saturating_sub(block);
+        rendered += block;
+    }
+    Ok((ahead * host_rate / ENGINE_RATE).ceil() as usize)
+}
+
 /// Converts engine frames to the host sample rate.
 pub struct HostResampler {
     inner: Box<dyn Resampler<f32> + Send>,
@@ -71,6 +113,8 @@ pub struct HostResampler {
     last_heard: f64,
     /// The stamp base returned last time, in engine frames. The base never goes back.
     last_base: f64,
+    /// How far the stamps run ahead of what the host hears, in host frames (see `lead_frames`).
+    lead: usize,
 }
 
 impl HostResampler {
@@ -80,6 +124,7 @@ impl HostResampler {
     /// # Errors
     /// Fails if `rubato` rejects the rate pair.
     pub fn new(host_rate: f64, max_block: usize) -> Result<Self, String> {
+        let lead = steady_lead(host_rate, max_block)?;
         let inner = converter(ENGINE_RATE, host_rate)?;
         let max_in = inner.input_frames_max();
         let max_out = inner.output_frames_max();
@@ -95,6 +140,7 @@ impl HostResampler {
             d_max: 0.0,
             last_heard: 0.0,
             last_base: 0.0,
+            lead,
         })
     }
 
@@ -154,6 +200,16 @@ impl HostResampler {
     #[must_use]
     pub fn delay_frames(&self) -> usize {
         self.inner.output_delay()
+    }
+
+    /// Host frames that notes are heard later by, beyond the fill and [`delay_frames`]: the stamp
+    /// base runs ahead of what the host hears by the most engine frames the converter holds (see
+    /// `stamp_lead`), so that no stamp falls behind the machine. Part of the latency to report.
+    ///
+    /// [`delay_frames`]: Self::delay_frames
+    #[must_use]
+    pub const fn lead_frames(&self) -> usize {
+        self.lead
     }
 
     /// Fill `out` with host-rate frames, pulling engine frames as needed. Missing engine frames are
@@ -387,6 +443,31 @@ mod tests {
     /// Stamp bases `consumed + lead`, from block `warm` on (the running maximum settles in a few blocks).
     fn bases(consumed: &[u64], lead: &[u64], warm: usize) -> Vec<i64> {
         consumed[warm..].iter().zip(&lead[warm..]).map(|(&c, &l)| (c + l) as i64).collect()
+    }
+
+    /// The stamp base runs ahead of what the host hears by the lead the converter was built with.
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "frame counts in a test")]
+    fn the_lead_frames_are_how_far_the_stamps_run_ahead_of_the_host() {
+        for (rate, block) in [(48_000.0, 128), (48_000.0, 512), (96_000.0, 256), (47_999.5, 128), (88_200.0, 1024)] {
+            let (mut port, mut tx) = AudioPort::detached(1 << 20);
+            for _ in 0..(1 << 20) - 1 {
+                let _ = tx.push([0.0, 0.0]);
+            }
+            let mut r = HostResampler::new(rate, block).expect("host rate");
+            let mut out = vec![[0.0f32; 2]; block];
+            let mut ahead = 0.0f64;
+            // Ten seconds, well within the frames queued: the port is never short.
+            for _ in 0..(10.0 * rate / block as f64) as usize {
+                let c = port.consumed();
+                let lead = r.stamp_lead(c);
+                ahead = ahead.max((c + lead) as f64 - r.heard());
+                r.render(&mut port, &mut out);
+            }
+            let reported = r.lead_frames() as f64 * ENGINE_RATE / rate;
+            assert!(ahead <= reported + 1.0, "{rate} Hz, {block}: stamps {ahead:.1} ahead, reported {reported:.1}");
+            assert!(ahead >= reported - 3.0, "{rate} Hz, {block}: stamps {ahead:.1} ahead, reported {reported:.1}");
+        }
     }
 
     #[test]

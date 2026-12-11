@@ -255,6 +255,11 @@ pub struct Stats {
     pub dsp_native: u64,
     pub dsp_compiles: u64,
     pub dsp_failed: u64,
+    /// Fill (engine frames) the host's setting asks the worker to keep queued.
+    pub fill_setting: usize,
+    /// Fill the worker keeps now: the setting, or more for a while after underruns. What exceeds
+    /// the setting is latency the host is not told about.
+    pub fill_live: usize,
 }
 
 /// An input to the front-panel microcontroller model or internal MIDI RX. The worker applies these
@@ -460,6 +465,8 @@ impl EngineHandle {
             dsp_native: self.shared.dsp_native.load(Ordering::Relaxed),
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
+            fill_setting: self.shared.fill_setting.load(Ordering::Relaxed),
+            fill_live: self.shared.fill_live.load(Ordering::Relaxed),
         }
     }
 

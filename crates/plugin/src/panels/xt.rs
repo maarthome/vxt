@@ -37,6 +37,8 @@ const DIMPLE_LIGHT: Color32 = Color32::from_rgba_premultiplied(35, 35, 35, 35);
 const EXTRA_TEXT: Color32 = Color32::from_rgb(196, 192, 184);
 const EXTRA_MUTED: Color32 = Color32::from_rgb(128, 124, 118);
 const PANIC_TEXT: Color32 = Color32::from_rgb(255, 106, 85);
+/// The LATENCY readout while the engine keeps more queued than the setting (after drop-outs).
+const LATENCY_RAISED: Color32 = Color32::from_rgb(0xE0, 0x9A, 0x2A);
 
 /// The chassis is painted at whole logical px, so the screen's edges and the labels stay crisp.
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -239,11 +241,21 @@ fn extras(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, origin: Pos2) {
     let top = origin + Vec2::new(EXTRA_X, 214.0);
     painter.circle_filled(top + Vec2::new(4.0, 6.0), 3.5, led_colour);
     painter.text(top + Vec2::new(13.0, 6.0), Align2::LEFT_CENTER, readouts.state, FontId::proportional(9.0), EXTRA_TEXT);
-    let rows = [("SPEED", readouts.speed), ("DROPOUTS", readouts.dropouts), ("LATENCY", readouts.latency)];
-    for ((name, value), dy) in rows.into_iter().zip([24.0_f32, 38.0, 52.0]) {
+    // A latency above the setting (raised after drop-outs) is lit amber, with the reason on hover.
+    let latency_colour = if readouts.latency_note.is_some() { LATENCY_RAISED } else { EXTRA_TEXT };
+    let rows = [
+        ("SPEED", readouts.speed, EXTRA_TEXT),
+        ("DROPOUTS", readouts.dropouts, EXTRA_TEXT),
+        ("LATENCY", readouts.latency, latency_colour),
+    ];
+    for ((name, value, colour), dy) in rows.into_iter().zip([24.0_f32, 38.0, 52.0]) {
         let y = top.y + dy;
         painter.text(Pos2::new(origin.x + EXTRA_X, y), Align2::LEFT_CENTER, name, FontId::proportional(8.0), EXTRA_MUTED);
-        painter.text(Pos2::new(origin.x + EXTRA_X + EXTRA_W, y), Align2::RIGHT_CENTER, value, FontId::proportional(9.0), EXTRA_TEXT);
+        painter.text(Pos2::new(origin.x + EXTRA_X + EXTRA_W, y), Align2::RIGHT_CENTER, value, FontId::proportional(9.0), colour);
+    }
+    if let Some(note) = readouts.latency_note {
+        let area = Area::new(EXTRA_X, 214.0 + 52.0 - 6.0, EXTRA_W, 12.0);
+        let _ = ui.interact(editor::area_rect(origin, area), ui.id().with("xt-latency"), egui::Sense::hover()).on_hover_text(note);
     }
 }
 
