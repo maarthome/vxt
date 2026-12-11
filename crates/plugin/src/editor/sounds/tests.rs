@@ -56,10 +56,12 @@ fn list_samples(s: &State, samples: &[(u16, &str, bool)]) {
     assert!(s.hub.keep_work_copy(Some(&part), CardMode::VSynth, s.hub.work.epoch()));
 }
 
-/// Ask for the next read-back as the tab does once the synth is idle; returns the numbers sent.
-fn read_back_round(s: &mut State) -> Vec<u16> {
+/// One read-back round of the hub, as its refresher runs it while the synth is idle, with
+/// `answer` as the disk's answer to the read-back waiting, if any; returns the numbers sent.
+fn read_back_round(s: &State, answer: Option<DiskResult>) -> Vec<u16> {
     let mut sent = Vec::new();
-    want_read_back(s, |_| true, |_, number| {
+    let mut answer = answer;
+    s.hub.read_back_step(true, || answer.take(), |number| {
         sent.push(number);
         true
     });
@@ -98,31 +100,27 @@ fn sounds_text(s: &mut State) -> String {
 }
 
 /// A sample the OS lists unedited (saved by its Save Project) with no file in the store is read
-/// back from the internal disk: the engine's answer goes into the store under the OS's name and
-/// the file's name on the disk. Each number is asked for once per engine run; one the disk has no
-/// file for is flagged and not asked again.
+/// back from the internal disk by the hub, with no help from the tab: the engine's answer goes
+/// into the store under the OS's name and the file's name on the disk. One the disk has no file
+/// for is flagged under SAMPLES and not asked for again.
 #[test]
 fn an_unedited_sample_without_a_file_is_read_back_once() {
     let mut s = state();
     list_samples(&s, &[(225, "Pad", false), (226, "Lost", false)]);
-    assert_eq!(read_back_round(&mut s), [225]);
-    assert_eq!(read_back_round(&mut s), [0u16; 0], "one at a time: nothing more while 225 is asked");
+    assert_eq!(read_back_round(&s, None), [225]);
+    assert_eq!(read_back_round(&s, None), [0u16; 0], "one at a time: nothing more while 225 is asked");
     assert!(!sounds_text(&mut s).contains(NOT_SAVED), "a sample being read back is not flagged");
 
     let bytes = vec![5u8; 64];
     let wav = AudioFile { name: "225 Pad.wav".into(), bytes: bytes.clone() };
-    let ask = s.sounds.disk_waiting.pop_front().expect("the read-back waits for its answer");
-    disk_reply(&mut s, ask, Ok(DiskReply::ProjectWave(Some(wav))));
+    assert_eq!(read_back_round(&s, Some(Ok(DiskReply::ProjectWave(Some(wav))))), [226], "answered, then the next");
     let kept: Vec<_> = s.hub.with_sample_store(|store| {
         store.files().map(|f| (f.number, f.os_name.clone(), f.file_name.clone(), f.bytes.clone(), f.edited)).collect()
     });
     assert_eq!(kept, [(225, "Pad".to_owned(), "225 Pad.wav".to_owned(), bytes, false)]);
     assert!(s.hub.saved.is_dirty(), "the work copy is saved again");
 
-    assert_eq!(read_back_round(&mut s), [226]);
-    let ask = s.sounds.disk_waiting.pop_front().expect("226 asked");
-    disk_reply(&mut s, ask, Ok(DiskReply::ProjectWave(None)));
-    assert_eq!(read_back_round(&mut s), [0u16; 0], "asked once per engine run");
+    assert_eq!(read_back_round(&s, Some(Ok(DiskReply::ProjectWave(None)))), [0u16; 0], "asked once per engine run");
     let text = sounds_text(&mut s);
     assert!(text.contains("226 Lost") && text.contains(NOT_SAVED), "226 is flagged:\n{text}");
     assert!(!text.contains("225 Pad"), "225 has its file");
@@ -134,8 +132,7 @@ fn an_unedited_sample_without_a_file_is_read_back_once() {
 fn an_edited_sample_without_a_file_is_flagged() {
     let mut s = state();
     list_samples(&s, &[(230, "Take 1", true)]);
-    assert_eq!(read_back_round(&mut s), [0u16; 0], "no request");
-    assert!(s.sounds.disk_waiting.is_empty());
+    assert_eq!(read_back_round(&s, None), [0u16; 0], "no request");
     let text = sounds_text(&mut s);
     let line = text.lines().position(|l| l.contains("230 Take 1")).expect("the sample is named");
     assert_eq!(text.lines().nth(line + 1), Some(NOT_SAVED), "the flag follows its name:\n{text}");
@@ -1071,5 +1068,211 @@ fn sounds_against_the_os() {
     puller.join().expect("puller");
     s.hub.stop();
     assert!(!s.hub.mute_wanted(), "a stopped hub holds no mute");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The host's side of the audio for a test against the real OS: takes the audio as fast as the
+/// engine makes it (so emulated time runs) and keeps the loudest sample since the last
+/// [`Puller::peak`].
+struct Puller {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    peak: Arc<std::sync::atomic::AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Puller {
+    fn start(hub: &Arc<crate::hub::Hub>) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicU32::new(0));
+        let thread = {
+            let (hub, stop, peak) = (Arc::clone(hub), Arc::clone(&stop), Arc::clone(&peak));
+            std::thread::spawn(move || {
+                let mut port = None;
+                let mut block = [[0.0f32; 2]; 512];
+                while !stop.load(Ordering::Relaxed) {
+                    hub.exchange_audio(&mut port);
+                    if let Some(port) = port.as_mut()
+                        && port.is_ready()
+                    {
+                        let n = port.pop_frames(&mut block);
+                        let loudest = block[..n].iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+                        peak.fetch_max(loudest.to_bits(), Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+        Self { stop, peak, thread: Some(thread) }
+    }
+
+    /// The loudest sample since the last call.
+    fn peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for Puller {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Tap the LCD at `(x, y)` through the front panel, as the screen does.
+fn tap_lcd(s: &State, x: u16, y: u16) {
+    assert!(s.hub.panel_input(vxt_engine::PanelInput::Touch { x, y, down: true }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(s.hub.panel_input(vxt_engine::PanelInput::Touch { x, y, down: false }));
+    std::thread::sleep(Duration::from_millis(1500));
+}
+
+/// The work copy the instance would save now.
+fn saved_copy(s: &State) -> vxt_engine::WorkCopy {
+    let text = s.hub.work_copy_text();
+    vxt_engine::WorkCopy::decode(&crate::state::decode_base64(&text).expect("base64")).expect("a work copy")
+}
+
+/// The user's work survives a machine state this build rejects: a sample imported from a file
+/// (a generated sine), patch 017 playing it (written into its slot), and the edit buffer edited
+/// on the OS's own screen. The state is then loaded again with its delta's snapshot version
+/// changed, so the engine starts fresh, and with the work copy: the hub rebuilds the work on its
+/// own (no editor frames), says so, and the slot, the edit buffer and the sample's audio are back,
+/// and a note sounds.
+///
+/// `VSYNTH_XT_ZIP=…/VSYNTHXTv202.zip cargo test --release --lib work_survives_a_rejected_state -- --ignored --nocapture`
+#[test]
+#[ignore = "needs the user's OS package (VSYNTH_XT_ZIP)"]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation, reason = "one walk; a sine of amplitude 12 000")]
+fn work_survives_a_rejected_state() {
+    use nih_plug::params::persist::PersistentField;
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP");
+        return;
+    };
+    let ctx = egui::Context::default();
+    let mut s = state();
+    let before = s.hub.generation();
+    s.hub.set_package(&zip);
+    let puller = Puller::start(&s.hub);
+    wait_ready(&s, before);
+
+    // LOAD SAMPLES…: half a second of a 440 Hz sine.
+    let dir = temp("rebuild");
+    let samples: Vec<i32> =
+        (0..22_050).map(|i| (((f64::from(i) * 440.0 * std::f64::consts::TAU / 44_100.0).sin() * 12_000.0) as i32) << 16).collect();
+    let wav = vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate: 44_100, channels: 1, bits: 16, samples: samples.clone() });
+    let wav_path = dir.join("Rebuild Tone.wav");
+    std::fs::write(&wav_path, &wav).expect("write wav");
+    picked_files(&mut s, &Dialog::LoadSamples, std::slice::from_ref(&wav_path));
+    let note = finish(&mut s, &ctx, Duration::from_mins(3));
+    eprintln!("import: {note:?}");
+    let number: u16 = note.text.strip_prefix("Loaded 1 sample: ").and_then(|t| t.split(' ').next()?.parse().ok()).expect("a sample number");
+
+    // Patch 017 plays it: the edit buffer's OSC1 set to PCM and the sample, saved as a .p00 and
+    // loaded into 017 (written into its slot and selected).
+    let (pcm, pick) = (
+        vxt_engine::synth_state::dt1_u7(vxt_engine::synth_state::addr_zone(0, 0x12), 1),
+        vxt_engine::synth_state::dt1_nib4_u16(vxt_engine::synth_state::addr_zone(0, 0x28), number),
+    );
+    assert!(s.hub.send_midi_raw(pcm) && s.hub.send_midi_raw(pick));
+    std::thread::sleep(Duration::from_secs(2));
+    picked_files(&mut s, &Dialog::SavePatchFile, &[dir.join("Tone 17")]);
+    let note = finish(&mut s, &ctx, Duration::from_mins(1));
+    eprintln!("save .p00: {note:?}");
+    assert!(!note.error, "{note:?}");
+    picked_files(&mut s, &Dialog::LoadPreset { slot: 17 }, &[dir.join("Tone 17.p00")]);
+    let note = finish(&mut s, &ctx, Duration::from_mins(1));
+    eprintln!("load into 017: {note:?}");
+    assert!(!note.error && note.text.contains("017"), "{note:?}");
+    std::thread::sleep(Duration::from_secs(2));
+    s.hub.run_refresh(Instant::now());
+    let written = saved_copy(&s);
+    assert_eq!(written.current_patch, 16, "017 is selected");
+    let slot = written.slots.iter().find(|(n, _)| *n == 16).map(|(_, body)| *body).expect("slot 017 is in the copy");
+    assert!(written.samples.iter().any(|f| f.number == number && f.bytes == wav), "the sample's file is in the copy");
+
+    // An edit on the OS's own screen (OSC1 tab, Pitch tab, edit knob 1), no plugin control: the
+    // state is dirty, and the edit gets into the copy.
+    assert!(!s.hub.saved.is_dirty(), "clean after the refresh");
+    tap_lcd(&s, 50, 226);
+    tap_lcd(&s, 20, 55);
+    assert!(s.hub.panel_input(vxt_engine::PanelInput::Knob { knob: 0, value: 127 }));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(s.hub.saved.is_dirty(), "a panel edit marks the state dirty");
+    s.hub.run_refresh(Instant::now());
+    let work = saved_copy(&s);
+    eprintln!("edited: {}, edit buffer differs from slot 017: {}", work.edited, work.edit_buffer != slot);
+    assert!(work.edited && work.edit_buffer != slot, "the knob edit is in the copy's edit buffer");
+    assert_eq!(work.slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b), Some(slot), "the slot keeps what was written");
+
+    // The state as the host saved it, with its delta's snapshot version changed: this build
+    // rejects it and starts fresh. The refresher (not the editor) drives what follows.
+    let mut delta = crate::state::decode_base64(&s.hub.saved_state_text()).expect("base64");
+    let version = u32::from_le_bytes(delta[12..16].try_into().expect("four bytes"));
+    delta[12..16].copy_from_slice(&(version + 1).to_le_bytes());
+    let copy_text = (*s.hub.work_copy_text()).clone();
+    s.hub.start_refresher();
+    let restarted = s.hub.generation();
+    s.params.machine_state.set(crate::state::encode_base64(&delta));
+    s.params.work_copy.set(copy_text.clone());
+    assert!(s.hub.work_copy_pinned(), "the loaded copy is kept from the refresher at once");
+    wait_ready(&s, restarted);
+    let start = Instant::now();
+    let note = loop {
+        if let Some(note) = s.hub.rebuild_note() {
+            break note;
+        }
+        assert_eq!(*s.hub.work_copy_text(), copy_text, "a host save during the rebuild gets the loaded copy");
+        assert!(start.elapsed() < Duration::from_mins(5), "no rebuild: {:?}", s.hub.restore_note());
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    eprintln!("note: {note}");
+    assert!(note.starts_with("Rebuilt your work from its saved copy: ") && note.contains("1 samples ("), "{note}");
+    assert!(!note.contains("could not be rebuilt"), "{note}");
+    assert_eq!(s.hub.restore_note().as_deref(), Some(note.as_str()), "the editor shows it");
+    assert!(!s.hub.work_copy_pinned(), "everything came back: the copy follows the machine again");
+    wait_unmuted(&s, "the rebuild");
+
+    // The machine as the OS has it now.
+    std::thread::sleep(Duration::from_secs(2));
+    let requester = s.hub.ready_requester().expect("ready");
+    let (_, _, part) = requester.request_work(Duration::from_secs(5)).expect("a capture");
+    let part = part.expect("the V-Synth OS");
+    assert_eq!(part.current_patch, 16, "017 is selected");
+    assert_eq!(part.slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b), Some(slot), "slot 017 is back");
+    assert!(part.edited, "the edit buffer is marked edited");
+    assert!(part.edit_buffer == work.edit_buffer, "the edit buffer is back");
+    assert!(part.samples.iter().any(|w| w.number == number), "sample {number} is in sample RAM: {:?}", part.samples);
+
+    // A note sounds: patch 017, edited, plays the sample.
+    let _ = puller.peak();
+    assert!(s.hub.send_midi_raw(vec![0x90, 60, 100]));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(s.hub.send_midi_raw(vec![0x80, 60, 0]));
+    let peak = puller.peak();
+    eprintln!("peak while the note played: {peak}");
+    assert!(peak > 0.01, "the note is silent: {peak}");
+
+    // The sample's audio: the PCM the OS holds is the file's.
+    assert!(s.hub.run_flow(FlowRequest::ExportPatch { source: PatchSource::Slot(16), name: None, save_first: true }));
+    let exported = hub_flow(&s, Duration::from_mins(3));
+    let Ok(vxt_engine::flow::FlowReply::Exported { export, .. }) = exported else { panic!("could not export slot 017: {exported:?}") };
+    let file = export
+        .files
+        .iter()
+        .find(|f| f.path.strip_prefix("Wave/").is_some_and(|n| n.starts_with(&format!("{number:03} "))))
+        .expect("the sample is in the export");
+    let back = vxt_engine::wavefile::decode(&file.bytes).expect("a WAV");
+    let original = vxt_engine::wavefile::decode(&wav).expect("the test WAV");
+    eprintln!("exported {}: {} frames, {} channels, {} Hz", file.path, back.frames(), back.channels, back.rate);
+    assert_eq!((back.rate, back.channels), (original.rate, original.channels));
+    assert!(back.samples.len() >= original.samples.len(), "{} < {}", back.samples.len(), original.samples.len());
+    assert!(back.samples[..original.samples.len()] == original.samples[..], "the sample's PCM came back");
+
+    drop(puller);
+    s.hub.stop();
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -21,7 +21,8 @@
 //!   and the refresh is tried again every [`BUSY_RETRY`] until the flow has ended.
 //! - Host load: the stored delta is kept and given to the engine at its next start. It is applied
 //!   only if it was made for the same package and emulator version; otherwise the engine boots as
-//!   it would without one, and the editor says why.
+//!   it would without one, rebuilds the user's work from the work copy (see `work_copy`), and the
+//!   editor says why.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -89,6 +90,8 @@ impl PersistentField<'_, String> for MachineState {
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
         self.hub.clear_work_copy();
+        // The engine start this load brings is the one that may rebuild the work.
+        self.hub.note_host_load();
         match decode_base64(&text) {
             Ok(delta) if delta.is_empty() => {
                 // No delta, but the card was restored just before (`card` sorts before this field:
@@ -102,6 +105,7 @@ impl PersistentField<'_, String> for MachineState {
             Ok(delta) => self.hub.offer_restore(&delta),
             Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
         }
+        self.hub.host_load_set();
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -535,7 +539,7 @@ impl Hub {
             && !self.saved.applied_is(delta)
             && let Some(package) = self.package()
         {
-            self.set_package(&package);
+            self.restart_for_host(&package);
         }
     }
 
@@ -563,6 +567,11 @@ impl Hub {
                 // A parked engine (deactivated, within its grace period) is neither refreshed nor
                 // logged: it does no work, and its counters would only repeat.
                 let parked = hub.is_parked();
+                // The rebuild and the read-back first: a refresh after the rebuild's end then
+                // finds the copy unpinned.
+                if !parked {
+                    hub.tend_work_copy();
+                }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
                 }
@@ -587,18 +596,6 @@ impl Hub {
                 }
             }
         });
-    }
-
-    /// Why the saved state was not used, as a line for the editor; `None` when it was used or
-    /// none was given.
-    #[must_use]
-    pub fn restore_note(&self) -> Option<String> {
-        match self.engine_restore_report()? {
-            vxt_engine::RestoreReport::Fresh(reason) => {
-                Some(format!("Saved state not used: {reason}. Started fresh."))
-            }
-            _ => None,
-        }
     }
 }
 

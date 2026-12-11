@@ -12,6 +12,7 @@ Each release's notes. The section of a version also goes into its GitHub release
 - A PC card. NEW CARD… makes a card image file on your computer (128 MB to 2 GB, 256 MB by default), CHOOSE… inserts an existing one, EJECT takes it out. The synth sees it as a CompactFlash card in its PC card slot, so its own Disk screens can save and load projects on it. The DAW project remembers where the file is, not what is on it: keep the card file with your project.
 - RESET TO FACTORY… returns an instance to the package's own disk and patches. The card file is kept.
 - SETUP is split into GENERAL, SOUNDS, DISPLAY and ENGINE tabs, and remembers the last one.
+- Your work survives an emulator update. The DAW project now also keeps a copy of your patches: the patch you are playing with its unsaved edits, every user patch you changed, and the original files of the samples you loaded. When the saved synth state can't be used (it was saved by another emulator version, or for another OS package), the instance starts fresh and then rebuilds that work on its own, and SETUP says what came back. If something can't come back, the copy stays in the project as it was, so nothing is lost by opening it. Samples that came from the synth's own Disk screens or a PC card are copied from the synth's internal disk once saved there; SOUNDS lists the rest as "not in the saved copy".
 
 ### Changed
 

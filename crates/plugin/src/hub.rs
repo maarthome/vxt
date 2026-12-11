@@ -16,13 +16,18 @@
 //! [`PARK_GRACE`] (see [`Hub::park`]). A parked engine is not logged. Its newest state is kept, so
 //! the next start restores it. Every helper thread the instance starts is joined before its drop
 //! returns (see `helpers` and [`Hub::stop`]), because the host may unload the library right after.
+//!
+//! The engine answers flows, and disk requests, through one queue each, in the order they were
+//! sent. The editor and the hub's own work on the work copy (the rebuild, the read-back) both send
+//! them, so the hub keeps who sent each and hands every answer to its sender (see [`Owner`]).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use vxt_engine::disk::{DiskRequest, DiskResult};
+use vxt_engine::disk::{DiskRequest, DiskResult, DiskTarget};
 use vxt_engine::flow::{FlowRequest, FlowResult};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
@@ -88,6 +93,76 @@ fn wanted_pc_card(wanted: Option<PathBuf>, status: &CardStatus) -> Option<PathBu
     }
 }
 
+/// Who sent a flow or a disk request, so its answer reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// The editor (the SOUNDS tab), and tests that drive the hub as it does.
+    Editor,
+    /// The hub's own work on the work copy, run by the refresher: the rebuild, the read-back.
+    Hub,
+}
+
+/// The answers of one kind (flows, or disk requests) of the engine of `generation`, by sender:
+/// the senders in the order their requests went, and the answers already taken from the engine
+/// that their sender has not taken yet. A replaced engine's are forgotten with it.
+struct Routed<T> {
+    generation: u64,
+    owners: VecDeque<Owner>,
+    editor: VecDeque<T>,
+    hub: VecDeque<T>,
+}
+
+impl<T> Default for Routed<T> {
+    fn default() -> Self {
+        Self { generation: 0, owners: VecDeque::new(), editor: VecDeque::new(), hub: VecDeque::new() }
+    }
+}
+
+impl<T> Routed<T> {
+    /// Start over when the engine is another one.
+    fn sync(&mut self, generation: u64) {
+        if generation != self.generation {
+            *self = Self { generation, ..Self::default() };
+        }
+    }
+
+    /// `owner` sent a request.
+    fn sent(&mut self, owner: Owner) {
+        self.owners.push_back(owner);
+    }
+
+    /// The engine's next answer: it belongs to the oldest request without one. (An answer with no
+    /// request known goes to the editor, as all of them did before there were two senders.)
+    fn arrived(&mut self, answer: T) {
+        match self.owners.pop_front().unwrap_or(Owner::Editor) {
+            Owner::Editor => self.editor.push_back(answer),
+            Owner::Hub => self.hub.push_back(answer),
+        }
+    }
+
+    /// The oldest answer for `owner`.
+    fn take(&mut self, owner: Owner) -> Option<T> {
+        match owner {
+            Owner::Editor => self.editor.pop_front(),
+            Owner::Hub => self.hub.pop_front(),
+        }
+    }
+}
+
+/// Why the engine is (re)started, for the rebuild of the work copy: only the first start after
+/// the host loads a state may rebuild (see `work_copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// For the host: its saved state, or the plugin's activation.
+    Host,
+    /// The user switched the V-Card (the saved state is not applied).
+    Card,
+    /// The user chose another package.
+    Package,
+    /// Reset to factory (no saved state).
+    Reset,
+}
+
 /// Ports moving between the lifecycle and the audio thread. See the module docs.
 #[derive(Default)]
 struct Handoff {
@@ -128,8 +203,13 @@ pub struct Hub {
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
     /// bookkeeping. See `state`.
     pub(crate) saved: SavedState,
-    /// The work copy: the sample store, the saved text, the pin. See `work_copy`.
+    /// The work copy: the sample store, the saved text, the pin, the rebuild and the read-back.
+    /// See `work_copy`.
     pub(crate) work: WorkCopyState,
+    /// The engine's flow answers, and its disk answers, by sender (see [`Owner`]). Taken before
+    /// the slot, never after it.
+    flows: Mutex<Routed<FlowResult>>,
+    disks: Mutex<Routed<DiskResult>>,
     /// Set while the host has deactivated the plugin and the engine is kept only for the grace
     /// period. Cleared by any engine change or activation.
     parked: AtomicBool,
@@ -177,6 +257,8 @@ impl Hub {
                 SavedState::default()
             },
             work: WorkCopyState::default(),
+            flows: Mutex::new(Routed::default()),
+            disks: Mutex::new(Routed::default()),
             parked: AtomicBool::new(false),
             park_generation: AtomicU64::new(0),
             mute_epoch: Instant::now(),
@@ -202,7 +284,7 @@ impl Hub {
             slot.package.as_deref() == Some(package) && slot.engine_card == card && slot.engine.is_some()
         };
         if !running {
-            self.set_package_and_card(package, card, false);
+            self.set_package_and_card(package, card, Start::Host);
         }
     }
 
@@ -227,7 +309,7 @@ impl Hub {
         };
         if let Some(package) = pkg {
             // Do not apply a saved delta from a different card OS onto the newly chosen card.
-            self.set_package_and_card(&package, card, true);
+            self.set_package_and_card(&package, card, Start::Card);
         }
     }
 
@@ -237,16 +319,24 @@ impl Hub {
         self.lock_slot().card
     }
 
-    /// Replace the engine with one that runs `package` on the current card.
+    /// Replace the engine with one that runs `package` on the current card: the user chose a
+    /// package.
     pub fn set_package(&self, package: &Path) {
         let card = self.lock_slot().card;
-        self.set_package_and_card(package, card, false);
+        self.set_package_and_card(package, card, Start::Package);
+    }
+
+    /// Restart the engine on `package` and the current card for the state the host gave.
+    pub(crate) fn restart_for_host(&self, package: &Path) {
+        let card = self.lock_slot().card;
+        self.set_package_and_card(package, card, Start::Host);
     }
 
     /// Replace the engine with one that runs `package` and `card`. The old engine is stopped on a
     /// helper thread, because joining its worker can take a while. The audio thread switches to the
-    /// new port at its next block, without losing MIDI on the way.
-    fn set_package_and_card(&self, package: &Path, card: CardMode, discard_pending_restore: bool) {
+    /// new port at its next block, without losing MIDI on the way. A card switch and a reset do
+    /// not apply the state waiting for the next start.
+    fn set_package_and_card(&self, package: &Path, card: CardMode, why: Start) {
         // The plugin is being dropped: no engine is started any more.
         if self.saved.is_stopping() {
             return;
@@ -264,7 +354,8 @@ impl Hub {
             let pc_card = slot.note_pc_card();
             (slot.engine.take(), pc_card)
         };
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.work_started(generation, why);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
         let retired = self.lock_handoff().retired.take();
         drop(retired);
@@ -273,7 +364,7 @@ impl Hub {
         }
 
         let pending = self.saved.take_pending();
-        let restore = if discard_pending_restore { None } else { pending };
+        let restore = if matches!(why, Start::Card | Start::Reset) { None } else { pending };
         match Self::start(package, card, restore, self.fill_frames(), pc_card, self.load_mute.clone()) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
@@ -470,7 +561,7 @@ impl Hub {
         // The user's work goes with it: the factory state has none.
         self.clear_work_copy();
         self.saved.note_change();
-        self.set_package_and_card(&package, card, true);
+        self.set_package_and_card(&package, card, Start::Reset);
         true
     }
 
@@ -481,21 +572,13 @@ impl Hub {
         self.work.text()
     }
 
-    /// The host loaded a work copy: its samples become the sample store, and it is kept for the
-    /// rebuild ([`Hub::offered_work_copy`]). The copy is unpinned.
-    pub fn offer_work_copy(&self, copy: vxt_engine::WorkCopy) {
-        self.work.offer(copy);
-    }
-
     /// The copy the host loaded, if it could be read.
-    #[allow(dead_code, reason = "read by the rebuild after a fresh start")]
     #[must_use]
     pub fn offered_work_copy(&self) -> Option<vxt_engine::WorkCopy> {
         self.work.offered()
     }
 
     /// Why the work copy the host loaded could not be read, for the editor's note.
-    #[allow(dead_code, reason = "shown by the rebuild's note")]
     #[must_use]
     pub fn work_copy_error(&self) -> Option<String> {
         self.work.error()
@@ -508,7 +591,6 @@ impl Hub {
     }
 
     /// Keep the saved work copy as it is through refreshes (`true`), or let them replace it again.
-    #[allow(dead_code, reason = "set by the rebuild when it did not restore everything")]
     pub fn pin_work_copy(&self, pinned: bool) {
         self.work.pin(pinned);
     }
@@ -538,12 +620,6 @@ impl Hub {
         self.work.listed()
     }
 
-    /// After a capture by an engine running `card`: keep the patch part as the work copy (see
-    /// `WorkCopyState::refreshed`). Runs on the refresher, never on a host callback.
-    pub(crate) fn keep_work_copy(&self, part: Option<&vxt_engine::PatchPart>, card: CardMode, epoch: u64) -> bool {
-        self.work.refreshed(part, card == CardMode::VSynth, epoch)
-    }
-
     /// The card the running engine was started with; `None` with no engine.
     pub(crate) fn engine_card(&self) -> Option<CardMode> {
         let slot = self.lock_slot();
@@ -565,6 +641,11 @@ impl Hub {
         let slot = self.lock_slot();
         let engine = slot.engine.as_ref()?;
         matches!(engine.status(), Status::Ready { .. }).then(|| engine.state_requester())
+    }
+
+    /// Whether the engine is ready (booted, and not stopped).
+    pub(crate) fn engine_ready(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(|e| matches!(e.status(), Status::Ready { .. }))
     }
 
     /// Why the engine did or did not use its saved state, once it is ready.
@@ -778,18 +859,69 @@ impl Hub {
     }
 
     /// Run a flow through the OS's Disk screens on the project the OS has open (see
-    /// [`EngineHandle::run_flow`]). `false` with no engine running.
+    /// [`EngineHandle::run_flow`]), for the editor. `false` with no engine running.
     pub fn run_flow(&self, request: FlowRequest) -> bool {
-        self.saved.note_input();
-        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow(request))
+        self.send_flow(Owner::Editor, None, request)
     }
 
     /// Run a flow on the project folder at `target`, for tests that set up a card project the
     /// way the OS's own Save Project does. `false` with no engine running.
     #[cfg(test)]
-    pub fn run_flow_on(&self, target: vxt_engine::disk::DiskTarget, request: FlowRequest) -> bool {
+    pub fn run_flow_on(&self, target: DiskTarget, request: FlowRequest) -> bool {
+        self.send_flow(Owner::Editor, Some(target), request)
+    }
+
+    /// Send a flow for `owner`, on `target` or the project the OS has open. Its answer comes from
+    /// [`Hub::take_flow`] for that owner.
+    pub(crate) fn send_flow(&self, owner: Owner, target: Option<DiskTarget>, request: FlowRequest) -> bool {
         self.saved.note_input();
-        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_flow_on(target, request))
+        let mut routed = lock(&self.flows);
+        routed.sync(self.generation());
+        let sent = self.lock_slot().engine.as_ref().is_some_and(|e| match target {
+            Some(target) => e.run_flow_on(target, request),
+            None => e.run_flow(request),
+        });
+        if sent {
+            routed.sent(owner);
+        }
+        sent
+    }
+
+    /// The oldest finished flow `owner` sent, once. The machine changed, so the saved state is
+    /// refreshed once it settles.
+    pub(crate) fn take_flow(&self, owner: Owner) -> Option<FlowResult> {
+        let mut routed = lock(&self.flows);
+        routed.sync(self.generation());
+        if let Some(engine) = self.lock_slot().engine.as_ref() {
+            while let Some(result) = engine.take_flow_result() {
+                routed.arrived(result);
+                self.saved.note_input();
+            }
+        }
+        routed.take(owner)
+    }
+
+    /// Send a disk request for `owner`; its answer comes from [`Hub::take_disk`] for that owner.
+    pub(crate) fn send_disk(&self, owner: Owner, request: DiskRequest) -> bool {
+        let mut routed = lock(&self.disks);
+        routed.sync(self.generation());
+        let sent = self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(request));
+        if sent {
+            routed.sent(owner);
+        }
+        sent
+    }
+
+    /// The oldest finished disk request `owner` sent, once.
+    pub(crate) fn take_disk(&self, owner: Owner) -> Option<DiskResult> {
+        let mut routed = lock(&self.disks);
+        routed.sync(self.generation());
+        if let Some(engine) = self.lock_slot().engine.as_ref() {
+            while let Some(result) = engine.take_disk_result() {
+                routed.arrived(result);
+            }
+        }
+        routed.take(owner)
     }
 
     /// Whether a flow is queued or running (false with no engine).
@@ -797,34 +929,21 @@ impl Hub {
         self.lock_slot().engine.as_ref().is_some_and(EngineHandle::flow_busy)
     }
 
-    /// The outcome of the oldest finished flow, once. The machine changed, so the saved state is
-    /// refreshed once it settles.
+    /// The outcome of the oldest finished flow the editor sent, once (see [`Hub::take_flow`]).
     pub fn take_flow_result(&self) -> Option<FlowResult> {
-        let result = self.lock_slot().engine.as_ref()?.take_flow_result();
-        if result.is_some() {
-            self.saved.note_input();
-        }
-        result
+        self.take_flow(Owner::Editor)
     }
 
     /// Ask for the internal disk's free space, the OS's open project and its free sample memory
-    /// ([`DiskRequest::Info`], read-only). The answer comes from [`Hub::take_disk_result`]. `false`
-    /// with no engine running.
+    /// ([`DiskRequest::Info`], read-only), for the editor. The answer comes from
+    /// [`Hub::take_disk_result`]. `false` with no engine running.
     pub fn request_disk_info(&self) -> bool {
-        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::Info))
+        self.send_disk(Owner::Editor, DiskRequest::Info)
     }
 
-    /// Ask for the WAV of sample `number` in the OS's current project on the internal disk
-    /// ([`DiskRequest::ReadProjectWave`], read-only). The answer comes from
-    /// [`Hub::take_disk_result`], in order with the other disk requests. `false` with no engine
-    /// running.
-    pub fn request_project_wave(&self, number: u16) -> bool {
-        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::ReadProjectWave { number }))
-    }
-
-    /// The outcome of the oldest finished disk request, once.
+    /// The outcome of the oldest finished disk request the editor sent, once.
     pub fn take_disk_result(&self) -> Option<DiskResult> {
-        self.lock_slot().engine.as_ref()?.take_disk_result()
+        self.take_disk(Owner::Editor)
     }
 
     /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.
@@ -925,6 +1044,18 @@ impl Hub {
     fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
         self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Let the engine go as a park's release does, keeping its newest state for the next start.
+    #[cfg(test)]
+    pub(crate) fn drop_engine(&self) {
+        self.saved.keep_newest_for_restart();
+        let engine = self.lock_slot().engine.take();
+        drop(engine);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1140,6 +1271,29 @@ pub(crate) mod tests {
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
         }
+    }
+
+    /// The engine answers flows (and disk requests) in the order they were sent, through one
+    /// queue: each answer reaches whoever sent its request, the editor or the hub's own work, and
+    /// a replaced engine's answers are forgotten with it.
+    #[test]
+    fn answers_reach_who_asked() {
+        let mut routed = Routed::default();
+        routed.sync(1);
+        for owner in [Owner::Editor, Owner::Hub, Owner::Editor] {
+            routed.sent(owner);
+        }
+        for answer in [1, 2, 3] {
+            routed.arrived(answer);
+        }
+        assert_eq!(routed.take(Owner::Hub), Some(2));
+        assert_eq!(routed.take(Owner::Hub), None);
+        assert_eq!(routed.take(Owner::Editor), Some(1));
+        routed.sent(Owner::Hub);
+        routed.sync(2);
+        routed.arrived(4);
+        assert_eq!(routed.take(Owner::Editor), Some(4), "the old engine's answers and owners are gone");
+        assert_eq!(routed.take(Owner::Hub), None);
     }
 
     #[test]

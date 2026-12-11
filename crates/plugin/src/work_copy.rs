@@ -16,19 +16,34 @@
 //! - A copy the host loads is kept as the saved text, as given, until a refresh replaces it; it
 //!   seeds the store. Text that does not decode is kept as it is and the error recorded; one of a
 //!   later layout version is pinned too, as this build cannot read it and must not write over it.
+//!
+//! **Rebuild.** Only the first engine start after the host loads a state may rebuild the work
+//! (see [`Phase`]): when that start did not use the delta (`RestoreReport::Fresh`, or there was
+//! none), the V-Synth OS runs and the host gave a copy that decodes, the refresher sends
+//! `FlowRequest::RestoreWork` with it once the engine is ready. A copy the host gives while such a
+//! start is pending is pinned at once, before any refresh can replace it with the fresh boot's;
+//! the pin goes when the delta turns out restored, or after a rebuild that brought everything
+//! back. A rebuild that did not keeps the copy pinned (the samples that failed stay in it) until
+//! a later load rebuilds it fully or the user resets to factory. Switching the V-Card, choosing
+//! another package, Reset to factory and later restarts never rebuild. The editor's SETUP shows
+//! what happened ([`Hub::restore_note`]).
+//!
+//! **Read-back.** The refresher also reads back, one at a time while the synth is idle, the
+//! samples the OS lists with no file kept (see [`ReadBack`]); SOUNDS only shows which are flagged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nih_plug::params::persist::PersistentField;
-use vxt_engine::disk::{AudioFile, ProjectFile};
-use vxt_engine::flow::ImportedWave;
+use vxt_engine::disk::{AudioFile, DiskReply, DiskRequest, DiskResult, ProjectFile};
+use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave};
 use vxt_engine::synth_state::UserSample;
 use vxt_engine::work_copy::encode_samples;
-use vxt_engine::{PatchPart, SampleFile, WorkCopy, WorkCopyError};
+use vxt_engine::{CardMode, PatchPart, RestoreReport, SampleFile, WorkCopy, WorkCopyError};
 
-use crate::hub::Hub;
+use crate::hub::{Hub, Owner, Start};
 use crate::state::{decode_base64, encode_base64};
 
 /// Files larger than this are refused before they are read, and never kept: the synth's sample
@@ -332,6 +347,10 @@ pub struct WorkCopyState {
     /// The samples the OS listed at the last refresh, for SOUNDS (shared, so a frame takes it
     /// without copying).
     listed: Mutex<Arc<Vec<UserSample>>>,
+    /// Where the rebuild after a host load stands, and its note.
+    rebuild: Mutex<Rebuild>,
+    /// The samples read back from the internal disk, or flagged.
+    read_back: Mutex<HubReadBack>,
     #[cfg(test)]
     record_encodes: AtomicU64,
     #[cfg(test)]
@@ -388,14 +407,16 @@ impl WorkCopyState {
         self.pin(false);
     }
 
-    /// The host loaded `copy`: its samples become the store, and it is kept for the rebuild.
-    pub(crate) fn offer(&self, copy: WorkCopy) {
+    /// The host loaded `copy`: its samples become the store, and it is kept for the rebuild;
+    /// `pinned` when the refresher must leave it (a rebuild may be due). Pinned before the epoch
+    /// moves, so no refresh that reads the new epoch writes over it.
+    pub(crate) fn offer(&self, copy: WorkCopy, pinned: bool) {
+        self.pin(pinned);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(copy.samples.clone());
         *lock(&self.listed) = Arc::default();
         *lock(&self.offered) = Some(copy);
         *lock(&self.error) = None;
-        self.pin(false);
     }
 
     /// Text the host loaded, saved again as given.
@@ -473,6 +494,298 @@ impl WorkCopyState {
     }
 }
 
+/// Where the rebuild after a host load stands. See the module docs.
+#[derive(Debug, Default)]
+enum Phase {
+    /// No rebuild is due.
+    #[default]
+    Idle,
+    /// The host set a saved state; the engine start it brings has not begun (no engine runs: the
+    /// plugin's activation starts it).
+    Loaded,
+    /// The first start after the host load: the engine of this generation. The decision waits for
+    /// its restore report, and for the copy.
+    Started(u64),
+    /// The rebuild was sent to the engine of `generation`; `reason` is why the delta was not used.
+    Running { generation: u64, reason: String },
+}
+
+/// The rebuild's phase and the note of its outcome, for the engine of a generation.
+#[derive(Debug, Default)]
+struct Rebuild {
+    phase: Phase,
+    note: Option<(u64, String)>,
+}
+
+/// The read-back run by the hub: [`ReadBack`], and the samples asked for, oldest first, which the
+/// disk's answers come back for in order.
+#[derive(Debug, Default)]
+struct HubReadBack {
+    generation: u64,
+    read_back: ReadBack,
+    asked: VecDeque<UserSample>,
+}
+
+impl HubReadBack {
+    fn sync(&mut self, generation: u64) {
+        if generation != self.generation {
+            *self = Self { generation, ..Self::default() };
+            self.read_back.sync(generation);
+        }
+    }
+}
+
+/// Why the delta was not used, for the rebuild's note, when the project had none.
+const NO_DELTA: &str = "the project had no saved machine state";
+
+/// The note of a start that did not use its delta: why.
+fn fresh_note(report: &RestoreReport) -> String {
+    match report {
+        RestoreReport::Fresh(reason) => format!("Saved state not used: {reason}. Started fresh."),
+        _ => String::new(),
+    }
+}
+
+impl Hub {
+    /// The host set a saved state: the engine start it brings may rebuild the work.
+    pub(crate) fn note_host_load(&self) {
+        lock(&self.work.rebuild).phase = Phase::Loaded;
+    }
+
+    /// The host's state is set. When an engine runs and was not restarted for it (it runs that
+    /// state already, or there was none and it runs the right card), no start came of the load,
+    /// and nothing is rebuilt.
+    pub(crate) fn host_load_set(&self) {
+        let running = self.has_engine();
+        let mut rebuild = lock(&self.work.rebuild);
+        if running && matches!(rebuild.phase, Phase::Loaded) {
+            rebuild.phase = Phase::Idle;
+        }
+    }
+
+    /// The engine of `generation` was started, for `why`. A start for the host while the load's
+    /// decision is still to come is the load's start; any other start ends the chance of a
+    /// rebuild.
+    pub(crate) fn work_started(&self, generation: u64, why: Start) {
+        let mut rebuild = lock(&self.work.rebuild);
+        rebuild.phase = match (&rebuild.phase, why) {
+            (Phase::Loaded | Phase::Started(_), Start::Host) => Phase::Started(generation),
+            _ => Phase::Idle,
+        };
+    }
+
+    /// The host loaded a work copy: its samples become the sample store, and it is kept for the
+    /// rebuild ([`Hub::offered_work_copy`]). Pinned when a host load's start is still to decide,
+    /// so no refresh of the fresh boot replaces it; otherwise unpinned.
+    pub fn offer_work_copy(&self, copy: WorkCopy) {
+        let rebuild = lock(&self.work.rebuild);
+        let due = matches!(rebuild.phase, Phase::Loaded | Phase::Started(_));
+        self.work.offer(copy, due);
+    }
+
+    /// After a capture by an engine running `card`: keep the patch part as the work copy (see
+    /// `WorkCopyState::refreshed`). Runs on the refresher, never on a host callback. A capture
+    /// that replaced the copy before the host's arrived ends the chance of a rebuild.
+    pub(crate) fn keep_work_copy(&self, part: Option<&PatchPart>, card: CardMode, epoch: u64) -> bool {
+        let kept = self.work.refreshed(part, card == CardMode::VSynth, epoch);
+        if kept {
+            let mut rebuild = lock(&self.work.rebuild);
+            if matches!(rebuild.phase, Phase::Started(_)) {
+                rebuild.phase = Phase::Idle;
+            }
+        }
+        kept
+    }
+
+    /// The copy to rebuild now, once: the first engine start after a host load is ready, did not
+    /// use its delta (or had none), runs the V-Synth OS, and the host's copy decodes. A restored
+    /// delta unpins the copy; a damaged copy is ignored with a note. Waits (returns `None`) while
+    /// the engine starts and while the copy has not arrived.
+    pub(crate) fn rebuild_due(&self) -> Option<WorkCopy> {
+        self.rebuild_due_with(self.engine_restore_report(), self.engine_card())
+    }
+
+    /// [`Hub::rebuild_due`] with the engine's restore report (`None` before it is ready) and card.
+    pub(crate) fn rebuild_due_with(&self, report: Option<RestoreReport>, card: Option<CardMode>) -> Option<WorkCopy> {
+        let generation = self.generation();
+        let mut rebuild = lock(&self.work.rebuild);
+        if !matches!(rebuild.phase, Phase::Started(g) if g == generation) {
+            return None;
+        }
+        let report = report?;
+        if card != Some(CardMode::VSynth) {
+            // A card OS has no V-Synth work to rebuild; the copy, if pinned, stays the project's.
+            rebuild.phase = Phase::Idle;
+            return None;
+        }
+        let reason = match &report {
+            RestoreReport::Restored => {
+                rebuild.phase = Phase::Idle;
+                // The delta wins: the refresher writes the copy again. A copy of a later version
+                // stays pinned: this build cannot read it.
+                if self.work.error().is_none() {
+                    self.work.pin(false);
+                }
+                return None;
+            }
+            RestoreReport::Fresh(reason) => reason.clone(),
+            RestoreReport::NotRequested => NO_DELTA.to_owned(),
+        };
+        if let Some(error) = self.work.error() {
+            rebuild.phase = Phase::Idle;
+            let kept = if self.work.pinned() { "it is kept as it is" } else { "it is not kept" };
+            let note = format!("{} Your work could not be rebuilt: its saved copy could not be read ({error}); {kept}.", fresh_note(&report));
+            rebuild.note = Some((generation, note.trim_start().to_owned()));
+            return None;
+        }
+        let copy = self.work.offered()?;
+        rebuild.phase = Phase::Running { generation, reason };
+        Some(copy)
+    }
+
+    /// The rebuild's answer: a rebuild that brought everything back unpins the copy, so the
+    /// refresher writes the rebuilt work again; anything less keeps it. Notes what happened.
+    pub(crate) fn finish_rebuild(&self, result: FlowResult) {
+        let mut rebuild = lock(&self.work.rebuild);
+        let Phase::Running { generation, reason } = std::mem::take(&mut rebuild.phase) else { return };
+        let note = match result {
+            Ok(FlowReply::WorkRestored(done)) => {
+                let mut note =
+                    format!("Rebuilt your work from its saved copy: {} patches, {} samples ({reason}).", done.patches, done.samples);
+                for (file, why) in &done.failed {
+                    log::warn!("VXT Emulator: the work copy's sample {file} could not be rebuilt: {why}");
+                }
+                if let Some(e) = &done.save_error {
+                    log::warn!("VXT Emulator: the rebuilt work could not be saved on the internal disk: {e}");
+                }
+                if done.failed.is_empty() {
+                    self.work.pin(false);
+                    self.saved.note_change();
+                } else {
+                    let _ = write!(note, " {} samples could not be rebuilt; the saved copy is kept.", done.failed.len());
+                }
+                note
+            }
+            other => {
+                let why = match other {
+                    Err(e) => e.to_string(),
+                    Ok(reply) => format!("unexpected answer {reply:?}"),
+                };
+                log::warn!("VXT Emulator: the work copy could not be rebuilt: {why}");
+                format!("Saved state not used: {reason}. Your work could not be rebuilt from its saved copy ({why}); the saved copy is kept.")
+            }
+        };
+        rebuild.note = Some((generation, note));
+    }
+
+    /// The rebuild's note for the running engine, if it has one.
+    pub(crate) fn rebuild_note(&self) -> Option<String> {
+        let generation = self.generation();
+        lock(&self.work.rebuild).note.as_ref().filter(|(g, _)| *g == generation).map(|(_, note)| note.clone())
+    }
+
+    /// Why the saved state was not used and what was rebuilt, as a line for the editor; `None`
+    /// when it was used or none was given and nothing was rebuilt.
+    #[must_use]
+    pub fn restore_note(&self) -> Option<String> {
+        self.restore_note_with(self.engine_restore_report())
+    }
+
+    /// [`Hub::restore_note`] with the engine's restore report.
+    pub(crate) fn restore_note_with(&self, report: Option<RestoreReport>) -> Option<String> {
+        let report = report?;
+        if let Some(note) = self.rebuild_note() {
+            return Some(note);
+        }
+        let generation = self.generation();
+        let rebuilding = matches!(lock(&self.work.rebuild).phase, Phase::Running { generation: g, .. } if g == generation);
+        let mut note = fresh_note(&report);
+        if rebuilding {
+            if !note.is_empty() {
+                note.push(' ');
+            }
+            note.push_str("Rebuilding your work from its saved copy\u{2026}");
+        }
+        (!note.is_empty()).then_some(note)
+    }
+
+    /// The refresher's work on the copy, each tick: the rebuild (send it once due, take its
+    /// answer), then the read-back. Never on a host callback.
+    pub(crate) fn tend_work_copy(&self) {
+        let running = matches!(lock(&self.work.rebuild).phase, Phase::Running { .. });
+        if running {
+            if let Some(result) = self.take_flow(Owner::Hub) {
+                self.finish_rebuild(result);
+            }
+        } else if let Some(copy) = self.rebuild_due()
+            && !self.send_flow(Owner::Hub, None, FlowRequest::RestoreWork(Box::new(copy)))
+        {
+            // The engine went between: the copy stays pinned, for a later load.
+            lock(&self.work.rebuild).phase = Phase::Idle;
+        }
+        self.tend_read_back();
+    }
+
+    /// One read-back round: take the disk's answers, then ask for the next sample when the synth
+    /// is idle (the V-Synth OS ready, no flow, no card operation).
+    fn tend_read_back(&self) {
+        let ready = self.engine_card() == Some(CardMode::VSynth)
+            && self.engine_ready()
+            && !self.flow_busy()
+            && !self.pc_card_status().busy;
+        self.read_back_step(ready, || self.take_disk(Owner::Hub), |number| {
+            self.send_disk(Owner::Hub, DiskRequest::ReadProjectWave { number })
+        });
+    }
+
+    /// A read-back round with `take` for the disk's next answer and `send` to ask for a sample's
+    /// WAV, asking only when `ready` (see [`ReadBack`]).
+    pub(crate) fn read_back_step(
+        &self,
+        ready: bool,
+        mut take: impl FnMut() -> Option<DiskResult>,
+        send: impl FnOnce(u16) -> bool,
+    ) {
+        let mut state = lock(&self.work.read_back);
+        state.sync(self.generation());
+        while !state.asked.is_empty()
+            && let Some(result) = take()
+        {
+            let Some(sample) = state.asked.pop_front() else { break };
+            let file = match result {
+                Ok(DiskReply::ProjectWave(file)) => file,
+                Ok(other) => {
+                    log::warn!("VXT Emulator: unexpected answer to the read-back of sample {}: {other:?}", sample.number);
+                    None
+                }
+                Err(e) => {
+                    log::info!("VXT Emulator: sample {} could not be read from the internal disk ({e})", sample.number);
+                    None
+                }
+            };
+            let read_back = &mut state.read_back;
+            self.with_sample_store(|store| read_back.answered(store, &sample, file));
+        }
+        if !ready || state.read_back.is_waiting() {
+            return;
+        }
+        let listed = self.listed_samples();
+        let read_back = &state.read_back;
+        let Some(sample) = self.with_sample_store(|store| read_back.next(&listed, store).cloned()) else { return };
+        if send(sample.number) {
+            state.read_back.asking(sample.number);
+            state.asked.push_back(sample);
+        }
+    }
+
+    /// The samples SOUNDS flags `not in the saved copy` (see [`ReadBack::flagged`]).
+    pub(crate) fn flagged_samples(&self) -> Vec<UserSample> {
+        let listed = self.listed_samples();
+        let state = lock(&self.work.read_back);
+        self.with_sample_store(|store| state.read_back.flagged(&listed, store).into_iter().cloned().collect())
+    }
+}
+
 /// The persisted `work-copy` field: base64 text of the work copy (empty for none). See the
 /// module docs.
 pub struct WorkCopyField {
@@ -525,12 +838,14 @@ mod tests {
     use std::path::Path;
 
     use nih_plug::params::persist::PersistentField;
+    use vxt_engine::disk::DiskReply;
+    use vxt_engine::flow::{FlowReply, WorkRestore};
     use vxt_engine::p00::BODY_LEN;
     use vxt_engine::synth_state::UserSample;
-    use vxt_engine::{CardMode, PatchPart, WorkCopy};
+    use vxt_engine::{CardMode, PatchPart, RestoreReport, WorkCopy};
 
     use crate::hub::Hub;
-    use crate::state::{decode_base64, encode_base64};
+    use crate::state::{MachineState, decode_base64, encode_base64};
 
     fn listed(number: u16, name: &str) -> UserSample {
         UserSample { number, name: name.into(), edited: false, bytes: 0 }
@@ -844,6 +1159,268 @@ mod tests {
         crate::state::MachineState::new(Arc::clone(&hub)).set(String::new());
         assert_eq!(*hub.work_copy_text(), "");
         assert_eq!(hub.with_sample_store(|s| s.files().count()), 0);
+        hub.stop();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The rebuild after a host load
+    // -----------------------------------------------------------------------------------------
+
+    fn copy() -> WorkCopy {
+        WorkCopy {
+            current_patch: 16,
+            edit_buffer: [4; BODY_LEN],
+            edited: true,
+            project_saved: false,
+            slots: vec![(16, [5; BODY_LEN])],
+            samples: vec![vxt_engine::SampleFile {
+                number: 225,
+                os_name: "Tone".into(),
+                file_name: "tone.wav".into(),
+                edited: false,
+                bytes: vec![6; 8],
+            }],
+        }
+    }
+
+    const REASON: &str = "snapshot format version 9, this build is version 8";
+
+    #[allow(clippy::unnecessary_wraps, reason = "as `rebuild_due_with` takes the engine's report")]
+    fn fresh() -> Option<RestoreReport> {
+        Some(RestoreReport::Fresh(REASON.into()))
+    }
+
+    const VSYNTH: Option<CardMode> = Some(CardMode::VSynth);
+
+    /// An engine runs (it cannot load: no OS boots, so the restore report is given by the test),
+    /// and the host loads a state with `copy`: the engine restarts for the state, the first start
+    /// after the load.
+    fn loaded(copy: Option<&WorkCopy>) -> Arc<Hub> {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[7u8; 32]));
+        if let Some(copy) = copy {
+            WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy.encode()));
+        }
+        hub
+    }
+
+    /// The rebuild's reply, with `failed` samples that did not come back.
+    #[allow(clippy::unnecessary_wraps, reason = "the flow's result, as `finish_rebuild` takes it")]
+    fn rebuilt(failed: usize) -> vxt_engine::flow::FlowResult {
+        Ok(FlowReply::WorkRestored(WorkRestore {
+            patches: 1,
+            samples: 1 - failed.min(1),
+            remapped: 0,
+            failed: (0..failed).map(|i| (format!("s{i}.wav"), "there is no room left for it in sample memory".into())).collect(),
+            saved: false,
+            save_error: None,
+        }))
+    }
+
+    /// The delta restored: the copy is not applied, and is no longer kept from the refresher.
+    #[test]
+    fn a_restored_delta_does_not_rebuild() {
+        let hub = loaded(Some(&copy()));
+        assert!(hub.work_copy_pinned(), "kept from the refresher until the restore is known");
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::Restored), VSYNTH), None);
+        assert!(!hub.work_copy_pinned(), "the delta wins: the refresher writes the copy again");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "decided once");
+        assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert_eq!(hub.rebuild_note(), None);
+        hub.stop();
+    }
+
+    /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
+    /// a later restart in the same session rebuilds nothing.
+    #[test]
+    fn a_fresh_start_after_a_host_load_rebuilds_once() {
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(None, VSYNTH), None, "the engine is not ready yet");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()));
+        assert!(hub.work_copy_pinned());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "once");
+        hub.finish_rebuild(rebuilt(0));
+        hub.drop_engine();
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "a later restart");
+        hub.stop();
+
+        // No delta at all, and a copy: rebuilt too.
+        let hub = Arc::new(Hub::new());
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy().encode()));
+        assert!(hub.work_copy_pinned());
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(copy()));
+        hub.finish_rebuild(rebuilt(0));
+        assert_eq!(
+            hub.rebuild_note().as_deref(),
+            Some("Rebuilt your work from its saved copy: 1 patches, 1 samples (the project had no saved machine state).")
+        );
+        hub.stop();
+    }
+
+    /// Deliberate fresh starts keep their behaviour: switching the V-Card, choosing another
+    /// package and Reset to factory never rebuild; nor does a start on a card OS.
+    #[test]
+    fn card_switch_package_change_and_reset_never_rebuild() {
+        type Change<'a> = (&'a str, &'a dyn Fn(&Hub));
+        let changes: [Change<'_>; 3] = [
+            ("card switch", &|hub| hub.set_card(CardMode::Vc1)),
+            ("package change", &|hub| hub.set_package(Path::new(crate::hub::tests::MISSING))),
+            ("reset", &|hub| assert!(hub.reset_to_factory())),
+        ];
+        for (what, change) in changes {
+            let hub = loaded(Some(&copy()));
+            change(&hub);
+            assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "{what}");
+            hub.stop();
+        }
+        let hub = loaded(Some(&copy()));
+        assert!(hub.reset_to_factory());
+        assert!(!hub.work_copy_pinned(), "reset drops the copy and its pin");
+        assert_eq!(*hub.work_copy_text(), "");
+        hub.stop();
+
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), Some(CardMode::Vc1)), None, "a card OS runs");
+        assert!(hub.work_copy_pinned(), "the V-Synth work is kept");
+        hub.stop();
+    }
+
+    /// `work-copy` sorts after `machine-state`, so it arrives after the engine started: the
+    /// decision waits for it. A copy that comes after a capture replaced it rebuilds nothing.
+    #[test]
+    fn the_copy_may_arrive_after_the_engine_started() {
+        let hub = loaded(None);
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "no copy yet");
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy().encode()));
+        assert!(hub.work_copy_pinned());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()));
+        hub.stop();
+
+        let hub = loaded(None);
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None);
+        assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy().encode()));
+        assert!(!hub.work_copy_pinned());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "a capture came first");
+        hub.stop();
+    }
+
+    /// A rebuild that did not bring everything back keeps the loaded copy, failed samples and
+    /// all; so does one that failed.
+    #[test]
+    fn a_partial_rebuild_pins_the_copy() {
+        let hub = loaded(Some(&copy()));
+        let text = hub.work_copy_text();
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        hub.finish_rebuild(rebuilt(1));
+        assert!(hub.work_copy_pinned());
+        assert_eq!(
+            hub.rebuild_note().as_deref(),
+            Some(
+                "Rebuilt your work from its saved copy: 1 patches, 0 samples (snapshot format version 9, this build is \
+                 version 8). 1 samples could not be rebuilt; the saved copy is kept."
+            )
+        );
+        assert!(!hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert_eq!(hub.work_copy_text(), text);
+        hub.stop();
+
+        let hub = loaded(Some(&copy()));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        hub.finish_rebuild(Err(vxt_engine::disk::DiskError::NotVSynth));
+        assert!(hub.work_copy_pinned());
+        let note = hub.rebuild_note().expect("a note");
+        assert!(note.starts_with(&format!("Saved state not used: {REASON}.")) && note.ends_with("the saved copy is kept."), "{note}");
+        hub.stop();
+    }
+
+    #[test]
+    fn a_full_rebuild_unpins_it() {
+        let hub = loaded(Some(&copy()));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        assert_eq!(
+            hub.restore_note_with(fresh()).as_deref(),
+            Some(&*format!("Saved state not used: {REASON}. Started fresh. Rebuilding your work from its saved copy\u{2026}"))
+        );
+        hub.finish_rebuild(rebuilt(0));
+        assert!(!hub.work_copy_pinned());
+        let done = format!("Rebuilt your work from its saved copy: 1 patches, 1 samples ({REASON}).");
+        assert_eq!(hub.rebuild_note().as_deref(), Some(&*done));
+        assert_eq!(hub.restore_note_with(fresh()).as_deref(), Some(&*done), "the editor shows it");
+        assert!(hub.saved.is_dirty(), "the rebuilt work is saved again");
+        assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        hub.stop();
+    }
+
+    #[test]
+    fn host_save_during_a_rebuild_returns_the_loaded_copy() {
+        let hub = loaded(Some(&copy()));
+        let field = WorkCopyField::new(Arc::clone(&hub));
+        let loaded_text = field.map(String::clone);
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        assert!(!hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        assert_eq!(field.map(String::clone), loaded_text);
+        assert_eq!(saved(&hub), copy());
+        hub.stop();
+    }
+
+    /// A copy that does not decode is not rebuilt; the note says so, after why the delta was not
+    /// used.
+    #[test]
+    fn a_damaged_copy_is_ignored_with_a_note() {
+        let hub = loaded(None);
+        WorkCopyField::new(Arc::clone(&hub)).set("not base64!".into());
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None);
+        let note = hub.rebuild_note().expect("a note");
+        assert!(
+            note.starts_with(&format!("Saved state not used: {REASON}. Started fresh.")) && note.contains("could not be read"),
+            "{note}"
+        );
+        assert!(!hub.work_copy_pinned(), "damaged: the next refresh replaces it");
+        hub.stop();
+    }
+
+    /// The hub reads samples back from the internal disk itself, with no editor: one at a time,
+    /// only while the synth is idle, only unedited samples, each once per engine run.
+    #[test]
+    fn the_hub_reads_samples_back_without_the_editor() {
+        let hub = Hub::new();
+        let listing = vec![listed(225, "Pad"), listed(226, "Lost"), UserSample { edited: true, ..listed(230, "Take 1") }];
+        assert!(hub.keep_work_copy(Some(&part(0, listing)), CardMode::VSynth, hub.work.epoch()));
+        let mut sent = Vec::new();
+        hub.read_back_step(false, || None, |n| {
+            sent.push(n);
+            true
+        });
+        assert_eq!(sent, [0u16; 0], "not while the synth is busy");
+        for _ in 0..2 {
+            hub.read_back_step(true, || None, |n| {
+                sent.push(n);
+                true
+            });
+        }
+        assert_eq!(sent, [225], "one at a time");
+        let flagged = |hub: &Hub| hub.flagged_samples().iter().map(|s| s.number).collect::<Vec<_>>();
+        assert_eq!(flagged(&hub), [230], "an edited sample at once");
+        let mut answers = vec![Ok(DiskReply::ProjectWave(Some(AudioFile { name: "225 Pad.wav".into(), bytes: vec![5; 64] })))].into_iter();
+        hub.read_back_step(true, || answers.next(), |n| {
+            sent.push(n);
+            true
+        });
+        assert_eq!(hub.with_sample_store(|s| numbers(s)), [225]);
+        assert!(hub.saved.is_dirty(), "the work copy is saved again");
+        assert_eq!(sent, [225, 226], "the next one is asked for");
+        let mut answers = vec![Ok(DiskReply::ProjectWave(None))].into_iter();
+        hub.read_back_step(true, || answers.next(), |n| {
+            sent.push(n);
+            true
+        });
+        assert_eq!(sent, [225, 226], "each once per engine run");
+        assert_eq!(flagged(&hub), [226, 230]);
         hub.stop();
     }
 
