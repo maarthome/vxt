@@ -42,7 +42,7 @@ pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, Panel
 pub use engine::ProfileCounters;
 pub use synth_state::{SynthCatalog, SynthState, SysexImage};
 pub use work_copy::{SampleFile, WORK_COPY_VERSION, WorkCopy, WorkCopyError};
-pub use state::{release_snapshot_base, PatchPart, RestoreReport, StateError, StateRequester, StateTiming};
+pub use state::{release_snapshot_base, PatchPart, RestoreReport, StateError, StateRequester, StateTiming, PREBUFFER, PREBUFFER_WAIT};
 pub use framebuffer::Framebuffer;
 pub use load_mute::{LoadHold, LoadMute};
 pub use port::{AudioPort, MidiTap};

@@ -181,6 +181,19 @@ impl Machine {
         bincode::serde::encode_into_std_write(&self.board.dsp, &mut *out, cfg).expect("the DSP encodes");
     }
 
+    /// [`payload_into`](Self::payload_into), asking `stop` before each `piece` bytes (and before the
+    /// first): once it says yes the encode ends there, `out` holds only the part made so far, and
+    /// this returns `false`. Run to the end it returns `true` and `out` holds the same bytes as
+    /// `payload_into` gives. The machine is not touched, so a caller that stops loses nothing but
+    /// the time spent; one that finishes has a consistent state.
+    pub fn payload_into_until(&self, out: &mut Vec<u8>, piece: usize, stop: impl FnMut() -> bool) -> bool {
+        let cfg = bincode::config::standard();
+        out.clear();
+        let mut pieces = Pieces { out, piece: piece.max(1), next: 0, stop };
+        bincode::serde::encode_into_std_write(self, &mut pieces, cfg).is_ok()
+            && bincode::serde::encode_into_std_write(&self.board.dsp, &mut pieces, cfg).is_ok()
+    }
+
     /// Length in bytes of [`payload`](Self::payload), counted without building it. A caller that
     /// will encode into a buffer sizes the buffer from this, so the encode does not grow it.
     ///
@@ -214,6 +227,38 @@ impl Machine {
     pub fn from_delta(base: &[u8], delta: &[u8], package: &str) -> Result<Machine, DeltaError> {
         let payload = apply_pages(base, delta, package)?;
         from_payload(&payload)
+    }
+}
+
+/// A writer into a `Vec` that asks `stop` before every `piece` bytes and fails the write once it
+/// says yes (see [`Machine::payload_into_until`]). A write longer than what is left of a piece is
+/// taken in part, so a large memory is split too.
+struct Pieces<'a, F: FnMut() -> bool> {
+    out: &'a mut Vec<u8>,
+    piece: usize,
+    /// The length at which `stop` is asked next.
+    next: usize,
+    stop: F,
+}
+
+impl<F: FnMut() -> bool> Write for Pieces<'_, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.out.len() >= self.next {
+            if (self.stop)() {
+                return Err(io::Error::other("the encode was stopped"));
+            }
+            self.next = self.out.len() + self.piece;
+        }
+        let n = buf.len().min(self.next - self.out.len());
+        self.out.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -628,6 +673,30 @@ mod tests {
         let delta = encode_pages(&base, &shorter, "pkg");
         assert!(delta.len() < 2 * PAGE_SIZE, "a 7-byte removal costs about one page, got {} bytes", delta.len());
         assert_eq!(apply_pages(&base, &delta, "pkg").expect("apply"), shorter);
+    }
+
+    /// Encoded in pieces, the payload is byte for byte the whole one; stopped, it ends within a
+    /// piece of where it was stopped, and the machine is as it was.
+    #[test]
+    fn a_payload_in_pieces_is_the_whole_one_and_stops_within_a_piece() {
+        let mut machine = Machine::new(counter_flash(), Model::VSynthXt, None);
+        machine.run(1_000, None);
+        let whole = machine.payload();
+        let mut out = Vec::new();
+        let mut asked = 0;
+        assert!(machine.payload_into_until(&mut out, 1 << 16, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(out, whole);
+        assert!(asked >= whole.len() / (1 << 16), "asked before each piece: {asked}");
+        let mut left = 3;
+        assert!(!machine.payload_into_until(&mut out, 1 << 16, || {
+            left -= 1;
+            left == 0
+        }));
+        assert_eq!(out.len(), 2 << 16, "stopped before the third piece");
+        assert_eq!(machine.payload(), whole, "the machine is untouched");
     }
 
     #[test]

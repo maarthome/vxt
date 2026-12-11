@@ -130,6 +130,9 @@ pub(crate) struct Shared {
     pub card_results: Mutex<VecDeque<CardFileResult>>,
     /// Card operations sent that the worker has not yet taken and published as queued.
     pub card_pending_in: AtomicU64,
+    /// Inputs of any kind sent on the panel channel that the worker has not yet taken off it.
+    /// Counted before the send. A state capture gives way while this is not zero.
+    pub panel_in: AtomicU64,
 }
 
 impl Shared {
@@ -181,6 +184,7 @@ impl Shared {
             card_status: Mutex::new(CardStatus::default()),
             card_results: Mutex::new(VecDeque::new()),
             card_pending_in: AtomicU64::new(0),
+            panel_in: AtomicU64::new(0),
         }
     }
 

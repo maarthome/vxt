@@ -483,10 +483,22 @@ impl EngineHandle {
         self.shared.dsp_gate.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Send `input` on the panel channel, counted in `panel_in` until the worker takes it. Returns
+    /// `false` if the worker has stopped.
+    fn post(&self, input: PanelInput) -> bool {
+        self.shared.panel_in.fetch_add(1, Ordering::AcqRel);
+        if self.panel.send(input).is_ok() {
+            true
+        } else {
+            self.shared.panel_in.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+
     /// Queue an input for the front-panel model. Returns `false` if the worker has stopped. Safe to
     /// call from any thread except the audio thread (it takes no locks, but it is not needed there).
     pub fn send_panel_input(&self, input: PanelInput) -> bool {
-        self.panel.send(input).is_ok()
+        self.post(input)
     }
 
     /// MIDI messages not yet sent to the firmware: those still in the channel from `send_midi_raw`,
@@ -504,7 +516,7 @@ impl EngineHandle {
     pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
         // Counted before the send so the worker's decrement can never run first.
         self.shared.pending_in.fetch_add(1, Ordering::Release);
-        if self.panel.send(PanelInput::MidiRaw(bytes)).is_ok() {
+        if self.post(PanelInput::MidiRaw(bytes)) {
             true
         } else {
             self.shared.pending_in.fetch_sub(1, Ordering::Release);
@@ -518,7 +530,7 @@ impl EngineHandle {
         let count = messages.len() as u64;
         // Counted before the send so the worker's decrement can never run first.
         self.shared.file_pending_in.fetch_add(count, Ordering::Release);
-        if self.panel.send(PanelInput::SysexFile(messages)).is_ok() {
+        if self.post(PanelInput::SysexFile(messages)) {
             true
         } else {
             self.shared.file_pending_in.fetch_sub(count, Ordering::Release);
@@ -528,13 +540,13 @@ impl EngineHandle {
 
     /// Drop the file messages still waiting. Returns `false` if the worker has stopped.
     pub fn cancel_sysex_file(&self) -> bool {
-        self.panel.send(PanelInput::CancelSysexFile).is_ok()
+        self.post(PanelInput::CancelSysexFile)
     }
 
     /// Queue `.p00` patches to be written into their user patch slots (see [`PanelInput::LoadPatches`]).
     /// Returns `false` if the worker has stopped.
     pub fn load_patches(&self, patches: Vec<PatchFile>) -> bool {
-        self.panel.send(PanelInput::LoadPatches(patches)).is_ok()
+        self.post(PanelInput::LoadPatches(patches))
     }
 
     /// The outcome of the last [`EngineHandle::load_patches`], or `None` if none is waiting. Taken once.
@@ -552,7 +564,7 @@ impl EngineHandle {
 
     /// Queue a disk operation on the project folder at `target` (see [`EngineHandle::run_disk`]).
     pub fn run_disk_on(&self, target: DiskTarget, request: DiskRequest) -> bool {
-        self.panel.send(PanelInput::Disk { target, request }).is_ok()
+        self.post(PanelInput::Disk { target, request })
     }
 
     /// The outcome of the oldest finished disk operation, or `None` if none is waiting. Taken once.
@@ -577,7 +589,7 @@ impl EngineHandle {
 
     fn send_flow(&self, target: Option<DiskTarget>, request: FlowRequest) -> bool {
         self.shared.flow_busy.store(true, Ordering::Relaxed);
-        self.panel.send(PanelInput::Flow { target, request }).is_ok()
+        self.post(PanelInput::Flow { target, request })
     }
 
     /// Format a new card image of `size_bytes` (see [`crate::pc_card::DEFAULT_CARD_BYTES`]), write
@@ -605,7 +617,7 @@ impl EngineHandle {
     fn send_card(&self, command: CardCommand) -> bool {
         // Counted before the send, so the status shows the operation from now on.
         self.shared.card_pending_in.fetch_add(1, Ordering::AcqRel);
-        if self.panel.send(PanelInput::PcCard(command)).is_ok() {
+        if self.post(PanelInput::PcCard(command)) {
             true
         } else {
             self.shared.card_pending_in.fetch_sub(1, Ordering::AcqRel);

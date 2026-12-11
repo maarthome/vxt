@@ -1145,8 +1145,9 @@ fn same_work(a: &WorkCopy, b: &WorkCopy) -> bool {
 
 impl PersistentField<'_, String> for WorkCopyField {
     fn set(&self, text: String) {
-        // The host load's turn, through the whole set. An empty state set again is claimed before
-        // anything else, so the refresher cannot settle it while a large copy decodes.
+        // The host load's turn, held through the whole set: the refresher cannot settle the empty
+        // state set again while a large copy decodes. Taking the waiting record first tells this
+        // set that it follows such a repeat.
         let mut turn = self.hub.work.load_turn();
         let repeat = turn.take().is_some();
         // The state the engine runs, set again: its copy, the rebuild and the pin stay as they are.
@@ -2036,6 +2037,30 @@ mod tests {
             assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), None, "the rebuild runs on, not sent again");
         }
         hub.stop();
+    }
+
+    /// A newer load's first fields (`card`, `card-file`) come before its `machine-state`: an empty
+    /// state set again just before is not settled in that gap (an engine start for nothing; the
+    /// newer load's own set decides).
+    #[test]
+    fn a_newer_load_drops_a_waiting_empty_repeat() {
+        for field in ["card", "card-file"] {
+            let hub = Arc::new(Hub::new());
+            hub.set_package(Path::new(crate::hub::tests::MISSING));
+            let text = |copy: &WorkCopy| encode_base64(&copy.encode());
+            MachineState::new(Arc::clone(&hub)).set(String::new());
+            WorkCopyField::new(Arc::clone(&hub)).set(text(&copy()));
+            assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(copy()));
+            let running = hub.generation();
+            MachineState::new(Arc::clone(&hub)).set(String::new());
+            match field {
+                "card" => crate::state::CardField::new(Arc::clone(&hub)).set("vsynth".into()),
+                _ => crate::state::PcCardField::new(Arc::clone(&hub)).set(String::new()),
+            }
+            hub.settle_empty_repeat(Instant::now() + LOAD_FIELDS);
+            assert_eq!(hub.generation(), running, "{field}: nothing settled in the gap");
+            hub.stop();
+        }
     }
 
     /// The refresher's settle and the host's field sets take turns. A copy that decodes slowly
