@@ -14,9 +14,11 @@
 //!   capture is due once the last change is [`SETTLE`] old and the synth is not playing
 //!   ([`SavedState::is_playing`]): a capture pauses the engine for 13–77 ms, which a small buffer
 //!   cannot cover while it sounds, so playback always wins. A state changed while the synth plays
-//!   is captured once it stops. A held note or a playing transport counts only while the host
-//!   processes ([`PROCESS_GONE`]), and a reset, a deactivation or a new engine port forgets them,
-//!   so a lost note-off never holds captures back for good. Closing the editor takes one more, if
+//!   is captured once it stops. The playing windows are measured in processed audio, not in wall
+//!   time ([`SavedState::note_block`]): an offline render, however fast or slow, reads as real time
+//!   does, and nothing lapses because blocks stop coming. A held note or a playing transport stands
+//!   as the last block left it; a reset, a deactivation or a new engine port forgets them, so a lost
+//!   note-off never holds captures back for good. Closing the editor takes one more, if
 //!   changed and not playing; deactivating the plugin takes one, if changed, on a helper thread. A
 //!   capture begun before the last change settled leaves it logged for the next one.
 //! - No state is taken while a flow drives the OS through its Disk screens: the engine answers
@@ -49,12 +51,13 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_millis(1500);
 /// browse through patches moves it on with each step, so one capture follows the edit instead of
 /// one per step; short enough that a save made a moment after the edit finds it.
 pub const SETTLE: Duration = Duration::from_secs(1);
-/// After any note-on (any channel), the synth counts as playing this long, even when no note is
-/// held: a player or a sequencer pauses between notes, and a capture in the gap would land on the
-/// next one. Two seconds is a bar at 120 bpm.
+/// After any note-on (any channel), the synth counts as playing until this much audio has been
+/// processed, even when no note is held: a player or a sequencer pauses between notes, and a
+/// capture in the gap would land on the next one. Two seconds is a bar at 120 bpm.
 pub const NOTE_QUIET: Duration = Duration::from_secs(2);
-/// The output counts as sounding until it has been below [`SOUND_FLOOR`] this long: a release or
-/// an effect tail that dies away is still sound, and a capture that pauses the engine would cut it.
+/// The output counts as sounding until this much audio has been processed below [`SOUND_FLOOR`]: a
+/// release or an effect tail that dies away is still sound, and a capture that pauses the engine
+/// would cut it.
 pub const SOUND_QUIET: Duration = Duration::from_millis(300);
 /// A block sounds when its swing reaches this (either channel, before the output gain): -80 dBFS,
 /// well under anything audible. The swing is the distance from the output's running DC level
@@ -65,13 +68,6 @@ pub const SOUND_FLOOR: f32 = 1e-4;
 /// period of any note (a 20 Hz tone moves it by under 2 %), short enough that the offset's step
 /// at a patch change is under the floor again within about half a second.
 pub const DC_TIME: Duration = Duration::from_millis(500);
-/// When no audio block has come for this long, the host has stopped processing (a muted or
-/// suspended track, a bypass) without a reset or a deactivation: the transport and held notes the
-/// last block left say nothing any more. Blocks come every few to some tens of milliseconds while
-/// it processes; a realtime host that stalls for longer than this has bigger problems, and a stall
-/// any shorter keeps the guards. Offline rendering never times them out (see
-/// [`SavedState::set_offline`]).
-pub const PROCESS_GONE: Duration = Duration::from_secs(5);
 /// After a refresh failed (the engine did not answer in time), the next is asked this long after:
 /// a stalled engine is not asked again every tick.
 pub const FAILED_RETRY: Duration = Duration::from_secs(30);
@@ -118,48 +114,24 @@ impl PersistentField<'_, String> for MachineState {
         // a project opens; an undo, an A/B compare): the engine keeps running as it is, so its
         // work copy, the rebuild and the pin stay as they are, and the `work-copy` set that
         // follows is passed over.
-        // An empty state again while the empty load before it rebuilds its copy is the same too.
-        let same = decoded
-            .as_ref()
-            .is_ok_and(|delta| self.hub.runs_state(delta) || delta.is_empty() && self.hub.rebuilds_empty_load());
+        let same = decoded.as_ref().is_ok_and(|delta| self.hub.runs_state(delta));
         self.hub.work.note_same_load(same);
         if same {
-            if let Ok(delta) = &decoded
-                && !delta.is_empty()
-            {
+            if let Ok(delta) = &decoded {
                 self.hub.offer_restore(delta);
             }
             return;
         }
-        self.hub.work.note_load_empty(decoded.as_ref().is_ok_and(Vec::is_empty));
-        // The engine start this load brings is the one that may rebuild the work. Noted before
-        // the clear: from here until that start moves the generation, no capture is kept (see
-        // `Hub::keep_capture`), also one that reads the epoch after the clear and captures the
-        // engine this load replaces, which would write its work as this project's copy.
-        self.hub.note_host_load();
-        // The changes logged so far were the replaced machine's: none of them is captured now.
-        // Whether any was made since the running engine started says if it is still as it booted
-        // (a capture empties the log, not this).
-        let untouched = !self.hub.saved.engine_changed();
-        self.hub.saved.clear_changes_for_load();
-        // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
-        // one, so the project's copy, if it has one, is set next; a project saved before that
-        // field existed has none, and must not keep this instance's.
-        self.hub.clear_work_copy();
-        #[cfg(test)]
-        self.hub.run_point("host load cleared");
-        match decoded {
-            // No delta: the factory state, on the card restored just before (see
-            // `Hub::load_factory_state`).
-            Ok(delta) if delta.is_empty() => self.hub.load_factory_state(untouched),
-            Ok(delta) => {
-                // Until the `work-copy` set that follows brings the project's copy.
-                self.hub.work.note_copy_missing(true);
-                self.hub.offer_restore(&delta);
-            }
-            Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
+        // An empty state again while the empty load before it rebuilds its copy is the same load
+        // only if the copy that follows is the same work too: the `work-copy` set decides, or the
+        // refresher once none came (see `Hub::settle_empty_repeat`). Another preset's empty state,
+        // with another copy or none, takes effect then.
+        let repeat = decoded.as_ref().is_ok_and(Vec::is_empty) && self.hub.rebuilds_empty_load();
+        self.hub.work.note_empty_repeat(repeat);
+        if repeat {
+            return;
         }
-        self.hub.host_load_set();
+        self.hub.load_machine_state(decoded, false);
     }
 
     fn map<F, R>(&self, f: F) -> R
@@ -368,15 +340,16 @@ pub struct SavedState {
     last_change: AtomicU64,
     /// One bit per (channel, note): set while the note is held. 16 channels x 128 notes.
     held: [AtomicU64; 32],
-    /// When the last note-on came (any channel), in the same form as `last_change`.
+    /// How much audio the host has processed, in nanoseconds at the host's rate: the clock the
+    /// note-on and sound windows are measured on ([`SavedState::note_block`]).
+    processed: AtomicU64,
+    /// Where `processed` stood when the last note-on came (any channel), plus one; zero for none.
     last_note_on: AtomicU64,
     /// Whether the host's transport played in the last audio block.
     transport_playing: AtomicBool,
-    /// When the last audio block came, in the same form as `last_change` (see [`PROCESS_GONE`]).
+    /// When the last audio block came (wall time), in the same form as `last_change`. Only read by
+    /// [`SavedState::last_block_age`]: no guard lapses with it.
     last_block: AtomicU64,
-    /// Whether the host renders offline (`ProcessMode::Offline`): blocks come as fast or as slowly
-    /// as the host renders, so the guards are read at the last block's time, not the clock's.
-    offline: AtomicBool,
     /// Set by any change since the running engine started (cleared by [`SavedState::engine_started`]):
     /// unlike the change log, a capture does not clear it, so it says whether the engine still
     /// runs the state it started with.
@@ -386,7 +359,8 @@ pub struct SavedState {
     load_epoch: AtomicU64,
     /// The `load_epoch` the running refresh began in.
     refresh_epoch: AtomicU64,
-    /// When the output's swing last reached [`SOUND_FLOOR`], in the same form as `last_change`.
+    /// Where `processed` stood after the last block whose swing reached [`SOUND_FLOOR`], in the
+    /// same form as `last_note_on`.
     last_sound: AtomicU64,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
     turn: Mutex<()>,
@@ -484,7 +458,7 @@ impl SavedState {
         let channel = usize::from(status & 0x0F);
         match (status & 0xF0, data) {
             (0x90, [note, velocity]) if *velocity > 0 => {
-                self.last_note_on.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
+                self.last_note_on.store(self.processed_stamp(), Ordering::Relaxed);
                 self.set_held(channel, *note, true);
             }
             (0x90 | 0x80, [note, _]) => self.set_held(channel, *note, false),
@@ -497,10 +471,52 @@ impl SavedState {
         }
     }
 
-    /// An audio block at `at`, and whether the host's transport plays in it. Atomics only.
-    pub fn note_block(&self, playing: bool, at: Instant) {
+    /// An audio block of `frames` at the host's `rate`, begun at `at`, and whether the host's
+    /// transport plays in it. Called before the block's events and output are noted, so it moves
+    /// the processed-audio clock on by the whole block first: a note-on or a sound in the block
+    /// counts from the block's end. Atomics only.
+    ///
+    /// The note-on and sound windows ([`NOTE_QUIET`], [`SOUND_QUIET`]) count only processed audio,
+    /// so they read the same whether the host renders in real time or offline, faster or slower,
+    /// and a host that stops processing leaves them where they stood. The transport and the held
+    /// notes stand as the last block left them too, until a block, a reset, a deactivation or a new
+    /// engine port changes them ([`SavedState::note_stopped`]).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a block is far below 2^52 frames, and a non-positive rate adds nothing"
+    )]
+    pub fn note_block(&self, playing: bool, frames: usize, rate: f64, at: Instant) {
         self.transport_playing.store(playing, Ordering::Relaxed);
         self.last_block.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
+        if rate > 0.0 {
+            let ns = (frames as f64 * 1e9 / rate).round() as u64;
+            self.processed.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// The processed-audio clock now, as a stamp: plus one, so zero stays "never".
+    fn processed_stamp(&self) -> u64 {
+        self.processed.load(Ordering::Relaxed).saturating_add(1)
+    }
+
+    /// Whether less than `window` of audio has been processed since `stamp` (a
+    /// [`processed_stamp`](Self::processed_stamp), zero for never).
+    fn processed_within(&self, stamp: &AtomicU64, window: Duration) -> bool {
+        let last = stamp.load(Ordering::Relaxed);
+        last != 0
+            && Duration::from_nanos(self.processed.load(Ordering::Relaxed).saturating_sub(last - 1)) < window
+    }
+
+    /// How long ago (wall time) the last audio block came, if any came. No guard lapses with it:
+    /// a host that stops processing while the synth sounds, plays or holds a note keeps captures
+    /// back until it processes again or resets; this is where a later rule for one that stopped
+    /// would read how long it has been.
+    #[must_use]
+    pub fn last_block_age(&self, now: Instant) -> Option<Duration> {
+        let last = self.last_block.load(Ordering::Relaxed);
+        (last != 0).then(|| Duration::from_nanos(ns_since_epoch(now).saturating_sub(last - 1)))
     }
 
     /// A CLAP choke on `channel` and `note`: the note is no longer held. 255 (CLAP's -1) is any
@@ -515,11 +531,6 @@ impl SavedState {
                 self.set_held(ch, note, false);
             }
         }
-    }
-
-    /// The host renders offline (`true`) or in real time; set at each `initialize`.
-    pub fn set_offline(&self, offline: bool) {
-        self.offline.store(offline, Ordering::Relaxed);
     }
 
     /// A new engine starts: no change has been made to it yet.
@@ -541,12 +552,12 @@ impl SavedState {
         self.transport_playing.store(false, Ordering::Relaxed);
     }
 
-    /// The swing of an audio block's output ([`OutputLevel::swing`]), at the block's time `at`: a
-    /// block at or over [`SOUND_FLOOR`] is sound, and so is one whose swing is not a number.
-    /// Atomics only.
-    pub fn note_output(&self, swing: f32, at: Instant) {
+    /// The swing of the output of the block [`note_block`](Self::note_block) last noted
+    /// ([`OutputLevel::swing`]): a block at or over [`SOUND_FLOOR`] is sound, and so is one whose
+    /// swing is not a number. Silence is then only the processed blocks after it. Atomics only.
+    pub fn note_output(&self, swing: f32) {
         if swing >= SOUND_FLOOR || swing.is_nan() {
-            self.last_sound.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
+            self.last_sound.store(self.processed_stamp(), Ordering::Relaxed);
         }
     }
 
@@ -624,7 +635,7 @@ impl SavedState {
         if recent(&self.last_failed, FAILED_RETRY) {
             return Some("failed");
         }
-        if let Some(playing) = self.playing_reason(now) {
+        if let Some(playing) = self.playing_reason() {
             return Some(playing);
         }
         if Self::within(&self.last_change, now, SETTLE) {
@@ -633,42 +644,28 @@ impl SavedState {
         None
     }
 
-    /// The time the note-on and sound windows are read at, and whether the transport and held
-    /// notes the last block left still count. In real time: `now`, and while an audio block came
-    /// within [`PROCESS_GONE`]. Offline: the last block's time, and always: a slow render leaves
-    /// long gaps between blocks while it plays, and only a reset or a deactivation stops it.
-    fn clock(&self, now: Instant) -> (Instant, bool) {
-        let last = self.last_block.load(Ordering::Relaxed);
-        if self.offline.load(Ordering::Relaxed) {
-            let at = if last == 0 { now } else { epoch() + Duration::from_nanos(last - 1) };
-            (at, true)
-        } else {
-            (now, Self::within(&self.last_block, now, PROCESS_GONE))
-        }
-    }
-
-    /// What says the synth plays at `now`, if anything: the transport plays or a note is held
-    /// (while they count, see [`SavedState::clock`]), a note-on came within [`NOTE_QUIET`], or the
-    /// output sounded within [`SOUND_QUIET`].
-    fn playing_reason(&self, now: Instant) -> Option<&'static str> {
-        let (at, live) = self.clock(now);
-        if live && self.transport_playing.load(Ordering::Relaxed) {
+    /// What says the synth plays, if anything: the last block's transport plays, a note is held,
+    /// less than [`NOTE_QUIET`] of audio was processed since the last note-on, or less than
+    /// [`SOUND_QUIET`] since the output last sounded. None of it depends on the wall clock (see
+    /// [`SavedState::note_block`]).
+    pub(crate) fn playing_reason(&self) -> Option<&'static str> {
+        if self.transport_playing.load(Ordering::Relaxed) {
             Some("transport")
-        } else if live && self.held_notes() > 0 {
+        } else if self.held_notes() > 0 {
             Some("held notes")
-        } else if Self::within(&self.last_note_on, at, NOTE_QUIET) {
+        } else if self.processed_within(&self.last_note_on, NOTE_QUIET) {
             Some("note-on")
-        } else if Self::within(&self.last_sound, at, SOUND_QUIET) {
+        } else if self.processed_within(&self.last_sound, SOUND_QUIET) {
             Some("sound")
         } else {
             None
         }
     }
 
-    /// Whether the synth plays at `now` ([`SavedState::playing_reason`]). No capture runs then.
+    /// Whether the synth plays ([`SavedState::playing_reason`]). No capture runs then.
     #[must_use]
-    pub fn is_playing(&self, now: Instant) -> bool {
-        self.playing_reason(now).is_some()
+    pub fn is_playing(&self) -> bool {
+        self.playing_reason().is_some()
     }
 
     /// Whether the synth is not playing ([`SavedState::is_playing`]) and the last change is
@@ -676,7 +673,7 @@ impl SavedState {
     /// internal disk, which pauses the engine as a capture does.
     #[must_use]
     pub fn is_quiet(&self, now: Instant) -> bool {
-        !self.is_playing(now) && !Self::within(&self.last_change, now, SETTLE)
+        !self.is_playing() && !Self::within(&self.last_change, now, SETTLE)
     }
 
     /// Take the change log before a refresh starts: the refresh covers these changes. A change made
@@ -765,6 +762,41 @@ fn fingerprint(delta: &[u8]) -> u64 {
 }
 
 impl Hub {
+    /// A host load of the machine state `decoded` (see `MachineState::set`): the running engine
+    /// is replaced, or the delta waits for the next start. `restart` starts an engine that runs an
+    /// untouched fresh boot again for an empty state too (it may already rebuild a replaced copy).
+    pub(crate) fn load_machine_state(&self, decoded: Result<Vec<u8>, String>, restart: bool) {
+        self.work.note_load_empty(decoded.as_ref().is_ok_and(Vec::is_empty));
+        // The engine start this load brings is the one that may rebuild the work. Noted before
+        // the clear: from here until that start moves the generation, no capture is kept (see
+        // `Hub::keep_capture`), also one that reads the epoch after the clear and captures the
+        // engine this load replaces, which would write its work as this project's copy.
+        self.note_host_load();
+        // The changes logged so far were the replaced machine's: none of them is captured now.
+        // Whether any was made since the running engine started says if it is still as it booted
+        // (a capture empties the log, not this).
+        let untouched = !restart && !self.saved.engine_changed();
+        self.saved.clear_changes_for_load();
+        // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
+        // one, so the project's copy, if it has one, is set next; a project saved before that
+        // field existed has none, and must not keep this instance's.
+        self.clear_work_copy();
+        #[cfg(test)]
+        self.run_point("host load cleared");
+        match decoded {
+            // No delta: the factory state, on the card restored just before (see
+            // `Hub::load_factory_state`).
+            Ok(delta) if delta.is_empty() => self.load_factory_state(untouched),
+            Ok(delta) => {
+                // Until the `work-copy` set that follows brings the project's copy.
+                self.work.note_copy_missing(true);
+                self.offer_restore(&delta);
+            }
+            Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
+        }
+        self.host_load_set();
+    }
+
     /// The newest delta as base64 text, empty when there is none. Never waits for the engine, and
     /// never takes the engine's lock: the host calls this from its save path.
     #[must_use]
@@ -918,7 +950,7 @@ impl Hub {
 
     /// Whether [`Hub::save_soon`] may capture now: changed, not stopping, and parked or not playing.
     fn flush_allowed(&self) -> bool {
-        self.saved.is_dirty() && !self.saved.is_stopping() && (self.is_parked() || !self.saved.is_playing(Instant::now()))
+        self.saved.is_dirty() && !self.saved.is_stopping() && (self.is_parked() || !self.saved.is_playing())
     }
 
     /// Whether an engine runs that was started from `delta` (not empty): setting it again
@@ -964,6 +996,8 @@ impl Hub {
                 // A parked engine (deactivated, within its grace period) is neither refreshed nor
                 // logged: it does no work, and its counters would only repeat.
                 let parked = hub.is_parked();
+                // An empty state set again that no copy followed takes effect, parked or not.
+                hub.settle_empty_repeat(now);
                 // The rebuild and the read-back first: a refresh after the rebuild's end then
                 // finds the copy unpinned.
                 if !parked {
@@ -975,8 +1009,13 @@ impl Hub {
                 // What a logged change waits for, when that changes: why a state is not captured.
                 let waits = if parked { None } else { hub.saved.capture_waits_for(now) };
                 if waits != last_waits {
+                    // How long ago the host processed: a guard that holds while no block comes.
+                    let age = hub
+                        .saved
+                        .last_block_age(now)
+                        .map_or_else(|| "never".to_owned(), |d| format!("{:.1} s ago", d.as_secs_f64()));
                     crate::perf::note_line(format!(
-                        "t={:.3} capture waits for: {} (changes={})",
+                        "t={:.3} capture waits for: {} (changes={}, last block {age})",
                         wall_secs(),
                         waits.unwrap_or("nothing"),
                         Change::names(hub.saved.changes())
@@ -1184,6 +1223,22 @@ mod tests {
         assert!(hub.saved.take_pending().is_none(), "no delta waits for the next start");
         assert!(hub.saved.text().is_empty());
 
+        // Parked (deactivated, within the grace): the park stands and nothing starts. A fresh boot
+        // is kept until the release; an engine that runs the replaced machine goes now.
+        hub.set_package(std::path::Path::new(MISSING));
+        hub.saved.begin_refresh();
+        let booted = hub.generation();
+        hub.park_for(Duration::from_mins(1));
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert!(hub.is_parked(), "the park stands");
+        assert!(hub.has_engine() && hub.generation() == booted, "the fresh boot is kept");
+        hub.saved.note_change(Change::Edit);
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert!(hub.is_parked(), "the park stands");
+        assert_eq!(hub.generation(), booted, "nothing is started");
+        assert!(!hub.has_engine(), "the replaced machine is let go");
+        assert!(hub.saved.take_pending().is_none() && hub.saved.text().is_empty(), "the next start boots fresh");
+
         // Released after a deactivation: nothing is started (it would never be released); the
         // next activation boots fresh.
         hub.saved.note_change(Change::Edit);
@@ -1284,7 +1339,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(!saved.refresh_due(t0 + Duration::from_hours(1)), "a new instance captures nothing");
         saved.note_midi(&[0x90, 60, 100]);
-        saved.note_output(0.5, t0);
+        saved.note_output(0.5);
         saved.note_midi(&[0x80, 60, 0]);
         assert!(!saved.refresh_due(t0 + Duration::from_hours(1)), "notes played, nothing changed");
     }
@@ -1338,23 +1393,37 @@ mod tests {
         let saved = SavedState::default();
         saved.note_change(Change::Patch);
         let settled = Instant::now() + SETTLE;
-        saved.note_output(f32::NAN, settled);
-        assert!(!saved.refresh_due(settled + Duration::from_millis(100)), "a NaN swing is sound");
-        assert!(saved.refresh_due(settled + SOUND_QUIET));
+        saved.note_output(f32::NAN);
+        assert!(!saved.refresh_due(settled), "a NaN swing is sound");
+        render(&saved, false, SOUND_QUIET, 0.0);
+        assert!(saved.refresh_due(settled));
     }
 
-    /// While the transport plays, a note is held, a note-on is recent or the output sounds, no
-    /// capture is due, however long ago the change was.
+    /// Process `audio` in 10 ms blocks (480 frames at 48 kHz), each with the output swing `swing`
+    /// and the transport `playing`, all stamped at the same wall time: only the audio counts.
+    fn render(saved: &SavedState, playing: bool, audio: Duration, swing: f32) {
+        let blocks = audio.as_millis() / 10;
+        assert_eq!(Duration::from_millis(u64::try_from(blocks).unwrap() * 10), audio, "whole blocks");
+        for _ in 0..blocks {
+            saved.note_block(playing, 480, 48_000.0, Instant::now());
+            saved.note_output(swing);
+        }
+    }
+
+    const BLOCK: Duration = Duration::from_millis(10);
+
+    /// While the transport plays, a note is held, less than [`NOTE_QUIET`] of audio was processed
+    /// since a note-on, or less than [`SOUND_QUIET`] since the output sounded, no capture is due,
+    /// however long ago the change was.
     #[test]
     fn never_due_while_playing_however_long() {
         let saved = SavedState::default();
         saved.note_midi(&[0xC0, 7]);
-        let t0 = Instant::now();
-        let later = t0 + Duration::from_hours(1);
+        let later = Instant::now() + Duration::from_hours(1);
 
-        saved.note_block(true, later);
+        render(&saved, true, BLOCK, 0.0);
         assert!(!saved.refresh_due(later), "the transport plays");
-        saved.note_block(false, later);
+        render(&saved, false, BLOCK, 0.0);
         assert!(saved.refresh_due(later), "due once it stops");
 
         saved.note_midi(&[0x91, 60, 100]);
@@ -1362,16 +1431,20 @@ mod tests {
         saved.note_midi(&[0x82, 60, 0]);
         assert_eq!(saved.held_notes(), 1, "a note-off on another channel leaves the note held");
         saved.note_midi(&[0x81, 60, 0]);
-        let off = Instant::now();
-        assert!(!saved.refresh_due(off + Duration::from_secs(1)), "a note-on within NOTE_QUIET");
-        saved.note_block(false, off + NOTE_QUIET + SETTLE);
-        assert!(saved.refresh_due(off + NOTE_QUIET + SETTLE), "due once the notes have paused");
+        assert!(!saved.refresh_due(later), "no audio processed since the note-on");
+        render(&saved, false, NOTE_QUIET.saturating_sub(BLOCK), 0.0);
+        assert!(!saved.refresh_due(later), "less than NOTE_QUIET of audio since the note-on");
+        render(&saved, false, BLOCK, 0.0);
+        assert!(saved.refresh_due(later), "due once NOTE_QUIET of audio was processed after it");
 
-        saved.note_output(0.01, later);
-        assert!(!saved.refresh_due(later + Duration::from_millis(100)), "the output sounds");
-        assert!(saved.refresh_due(later + SOUND_QUIET), "due once it has been silent for SOUND_QUIET");
-        saved.note_output(SOUND_FLOOR / 2.0, later + Duration::from_secs(5));
-        assert!(saved.refresh_due(later + Duration::from_secs(5)), "under the floor is silence");
+        render(&saved, false, BLOCK, 0.01);
+        assert!(!saved.refresh_due(later), "the output sounds");
+        render(&saved, false, SOUND_QUIET.saturating_sub(BLOCK), 0.0);
+        assert!(!saved.refresh_due(later), "less than SOUND_QUIET of silent audio");
+        render(&saved, false, BLOCK, 0.0);
+        assert!(saved.refresh_due(later), "due once SOUND_QUIET of silent audio was processed");
+        render(&saved, false, BLOCK, SOUND_FLOOR / 2.0);
+        assert!(saved.refresh_due(later), "under the floor is silence");
 
         // Held notes: all-notes-off and panic release them.
         saved.note_midi(&[0x92, 60, 90]);
@@ -1384,58 +1457,123 @@ mod tests {
         assert_eq!(saved.held_notes(), 0, "panic forgets every held note");
     }
 
-    /// A note-off that never came (lost to a bypass or a deactivation mid-note) or a transport left
-    /// playing (the host stopped calling `process`) holds no capture back for good: once no block
-    /// has come for [`PROCESS_GONE`] they count for nothing, and a stop clears them.
+    /// A host that stops processing (a gap of ten seconds and more, a stalled or suspended render)
+    /// lapses no guard: the transport and a held note stand as the last block left them, and the
+    /// note-on and sound windows wait for audio to be processed. Only a stop (reset, deactivation,
+    /// a new engine port) forgets the transport and the held notes.
     #[test]
-    fn a_stuck_note_or_transport_stops_counting_when_blocks_stop() {
+    fn the_guards_hold_across_a_gap_in_the_blocks() {
         let saved = SavedState::default();
+        assert_eq!(saved.last_block_age(Instant::now()), None, "no block yet");
         saved.note_change(Change::Patch);
-        let t0 = Instant::now() + NOTE_QUIET + SETTLE;
-        saved.note_midi(&[0x90, 60, 100]);
-        saved.note_block(true, t0);
-        assert!(!saved.refresh_due(t0 + Duration::from_millis(100)), "playing while blocks come");
-        assert!(saved.refresh_due(t0 + PROCESS_GONE), "no block for PROCESS_GONE: nothing plays");
-        assert_eq!(saved.held_notes(), 1, "the note is still marked held");
+        let t0 = Instant::now() + SETTLE;
+        let gap = t0 + Duration::from_secs(10);
+        let long = t0 + Duration::from_hours(1);
 
-        saved.note_block(true, t0 + Duration::from_secs(1));
-        assert!(!saved.refresh_due(t0 + Duration::from_secs(2)), "a realtime stall of a second keeps them");
-        assert!(!saved.refresh_due(t0 + Duration::from_secs(1)), "blocks again: it plays again");
+        render(&saved, true, BLOCK, 0.0);
+        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "the transport played in the last block");
+        render(&saved, false, BLOCK, 0.0);
+        assert!(saved.refresh_due(gap), "the last block stopped it");
+
+        saved.note_midi(&[0x90, 60, 100]);
+        render(&saved, false, NOTE_QUIET, 0.0);
+        assert_eq!(saved.playing_reason(), Some("held notes"));
+        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "a held note stands");
+        saved.note_midi(&[0x80, 60, 0]);
+        assert!(saved.refresh_due(gap), "released");
+
+        render(&saved, false, BLOCK, 0.5);
+        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "the last block sounded");
+        render(&saved, false, SOUND_QUIET, 0.0);
+        assert!(saved.refresh_due(gap), "silent audio after it");
+
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_midi(&[0x80, 60, 0]);
+        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "no audio since the note-on");
+        render(&saved, false, NOTE_QUIET, 0.0);
+        assert!(saved.refresh_due(gap));
+
+        // A stop forgets a held note and the transport, however the last block left them.
+        saved.note_midi(&[0x90, 60, 100]);
+        render(&saved, true, NOTE_QUIET, 0.0);
+        assert_eq!(saved.playing_reason(), Some("transport"));
         saved.note_stopped();
         assert_eq!(saved.held_notes(), 0, "a stop forgets the held notes");
-        assert!(saved.refresh_due(t0 + Duration::from_secs(1)), "and the transport");
+        assert!(saved.refresh_due(gap), "and the transport");
+
+        // The hook for a later rule: how long ago the host processed.
+        let at = Instant::now();
+        saved.note_block(false, 480, 48_000.0, at);
+        assert_eq!(saved.last_block_age(at + Duration::from_secs(10)), Some(Duration::from_secs(10)));
     }
 
-    /// Offline the guards never time out: a slow render leaves long gaps between blocks while the
-    /// transport plays, a note is held or the last block sounded, and no capture may start in
-    /// one. The note-on and sound windows are read at the last block's time. Only blocks that
-    /// say nothing plays let a capture run.
+    /// Silence is processed silent audio: wall time alone ends no sound, and a sounding block
+    /// starts the silence over.
     #[test]
-    fn offline_rendering_never_times_the_guards_out() {
+    fn silence_is_processed_silent_audio() {
         let saved = SavedState::default();
-        saved.set_offline(true);
-        saved.note_change(Change::Controller);
-        let t0 = Instant::now() + SETTLE;
-        let hours = t0 + Duration::from_hours(1);
-        saved.note_block(true, t0);
-        assert!(!saved.refresh_due(hours), "the transport played in the last block");
-        saved.note_block(false, t0);
-        saved.note_midi(&[0x90, 60, 100]);
-        assert!(!saved.refresh_due(hours), "a note is held");
-        saved.note_midi(&[0x80, 60, 0]);
-        saved.note_output(0.5, t0);
-        assert!(!saved.refresh_due(hours), "the last block sounded");
+        saved.note_change(Change::Edit);
+        let long = Instant::now() + Duration::from_hours(1);
+        render(&saved, false, BLOCK, 0.5);
+        assert!(!saved.refresh_due(long), "an hour of wall time and no audio: still sounding");
+        render(&saved, false, Duration::from_millis(200), 0.0);
+        render(&saved, false, BLOCK, 0.5);
+        render(&saved, false, Duration::from_millis(200), 0.0);
+        assert!(!saved.refresh_due(long), "a sounding block started the silence over");
+        render(&saved, false, Duration::from_millis(100), 0.0);
+        assert!(saved.refresh_due(long), "SOUND_QUIET of silent audio since the last sound");
+        saved.note_output(f32::NAN);
+        assert!(!saved.refresh_due(long), "a NaN swing is sound");
+    }
 
-        // A silent block, past the note-on's window: nothing plays.
-        let quiet = t0 + NOTE_QUIET + SOUND_QUIET;
-        saved.note_block(false, quiet);
-        assert!(saved.refresh_due(hours), "the render's last blocks are silent");
-
-        // In real time the same sound an hour ago is long gone.
-        saved.note_output(0.5, quiet);
-        assert!(!saved.refresh_due(hours));
-        saved.set_offline(false);
-        assert!(saved.refresh_due(hours), "real time reads the clock");
+    /// A fast offline bounce (large blocks at another rate, all at one wall-clock instant) reads
+    /// exactly as the same audio played in real time (small blocks, a block's length apart): the
+    /// guards are measured in processed audio. Compared at every 2048 frames at 48 kHz.
+    #[test]
+    fn a_fast_offline_bounce_reads_as_real_time() {
+        let realtime = SavedState::default();
+        let bounce = SavedState::default();
+        let t0 = Instant::now();
+        let step = Duration::from_secs_f64(512.0 / 48_000.0);
+        let mut at = t0;
+        let mut reasons = Vec::new();
+        // In 2048-frame steps at 48 kHz (42.7 ms): the transport plays, then a note, then its
+        // release sounds, then silence.
+        for i in 0..200u32 {
+            let playing = i < 20;
+            let sounding = (20..40).contains(&i);
+            if i == 20 {
+                realtime.note_midi(&[0x90, 60, 100]);
+                bounce.note_midi(&[0x90, 60, 100]);
+            }
+            if i == 30 {
+                realtime.note_midi(&[0x80, 60, 0]);
+                bounce.note_midi(&[0x80, 60, 0]);
+            }
+            let swing = if sounding { 0.2 } else { 0.0 };
+            for _ in 0..4 {
+                realtime.note_block(playing, 512, 48_000.0, at);
+                realtime.note_output(swing);
+                at += step;
+            }
+            bounce.note_block(playing, 4096, 96_000.0, t0);
+            bounce.note_output(swing);
+            assert_eq!(bounce.playing_reason(), realtime.playing_reason(), "step {i}");
+            reasons.push(realtime.playing_reason());
+        }
+        // Each guard held where it should: the held note until its note-off (step 30), the note-on
+        // for NOTE_QUIET of audio after its step (20) began, through step 65; the release sound
+        // (to step 39) ends within that.
+        assert_eq!(reasons[19], Some("transport"));
+        assert_eq!(reasons[25], Some("held notes"));
+        assert_eq!(reasons[35], Some("note-on"));
+        assert_eq!(reasons[65], Some("note-on"));
+        assert_eq!(reasons[66], None, "NOTE_QUIET of audio after the note-on");
+        assert!(reasons[66..].iter().all(Option::is_none), "nothing after");
+        let quiet = Instant::now() + SETTLE;
+        realtime.note_change(Change::Edit);
+        bounce.note_change(Change::Edit);
+        assert_eq!(bounce.refresh_due(quiet), realtime.refresh_due(quiet));
     }
 
     /// A host load empties the change log, and a refresh running across the load puts back none of
@@ -1481,7 +1619,7 @@ mod tests {
         assert!(!hub.flush_allowed(), "nothing changed");
         hub.saved.note_change(Change::Edit);
         hub.saved.note_midi(&[0x90, 60, 100]);
-        hub.saved.note_block(true, Instant::now() + Duration::from_secs(1));
+        hub.saved.note_block(true, 512, 48_000.0, Instant::now());
         assert!(!hub.flush_allowed(), "the editor closes while the synth plays: refused");
         hub.park_for(Duration::from_mins(1));
         assert!(hub.flush_allowed(), "parked: allowed");

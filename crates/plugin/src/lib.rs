@@ -279,10 +279,11 @@ impl VxtEmulator {
     /// Work out this block's clock bytes from the host transport, and tell the engine whether the
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
     /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
-    /// block came at `at` and whether the host plays: no state is captured while it does.
+    /// block of `samples` came at `at` (the processed audio its playing windows count) and whether
+    /// the host plays: no state is captured while it does.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize, at: std::time::Instant) {
-        self.hub.saved.note_block(transport.playing, at);
+        self.hub.saved.note_block(transport.playing, samples, self.sample_rate, at);
         if let Ok(setting) = self.params.daw_sync.try_lock() {
             self.daw_sync = setting.as_str() != "off";
         }
@@ -419,7 +420,6 @@ impl Plugin for VxtEmulator {
         self.scratch = vec![[0.0; 2]; max_block];
         self.in_scratch = vec![[0.0; 2]; max_block];
         self.output_level = state::OutputLevel::new(buffer_config.sample_rate);
-        self.hub.saved.set_offline(buffer_config.process_mode == ProcessMode::Offline);
         self.resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
@@ -553,7 +553,7 @@ impl Plugin for VxtEmulator {
         }
         // The engine's own output level, before the mute and the gain, for the refresher: no
         // state is captured while the synth sounds, a tail included.
-        self.hub.saved.note_output(self.output_level.swing(&self.scratch[..n]), t0);
+        self.hub.saved.note_output(self.output_level.swing(&self.scratch[..n]));
         // The mute ramps the output (never skipping the pop above, so the engine keeps draining):
         // while anything loads, and while the editor writes a random patch. The editor waits for the
         // acknowledgement before it rewrites the patch. With neither, the gain is exactly one.
@@ -667,12 +667,12 @@ mod tests {
     fn a_stop_forgets_held_notes_and_the_transport() {
         let playing = |plugin: &VxtEmulator| {
             plugin.hub.saved.note_midi(&[0x90, 60, 100]);
-            plugin.hub.saved.note_block(true, std::time::Instant::now());
+            plugin.hub.saved.note_block(true, 512, 48_000.0, std::time::Instant::now());
         };
+        // Only the note-on is left, and only processed audio ends it.
         let stopped = |plugin: &VxtEmulator, what: &str| {
             assert_eq!(plugin.hub.saved.held_notes(), 0, "{what}: no note held");
-            let later = std::time::Instant::now() + crate::state::NOTE_QUIET;
-            assert!(!plugin.hub.saved.is_playing(later), "{what}: the transport is not playing");
+            assert_eq!(plugin.hub.saved.playing_reason(), Some("note-on"), "{what}: the transport is not playing");
         };
         let mut plugin = VxtEmulator::default();
         playing(&plugin);

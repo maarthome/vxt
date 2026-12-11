@@ -402,6 +402,9 @@ pub struct WorkCopyState {
     same_load: AtomicBool,
     /// Whether the last host load (not a set of the running state again) had no machine state.
     last_load_empty: AtomicBool,
+    /// When an empty state was set again while the empty load before it rebuilds its copy: the
+    /// `work-copy` set that follows says whether it is the same load (see `MachineState::set`).
+    empty_repeat: Mutex<Option<Instant>>,
     /// When a host load that brought a machine state was set; cleared by the `work-copy` set that
     /// brings its copy. A project saved without a copy (by an older version, or before anything
     /// changed) gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
@@ -436,6 +439,22 @@ impl WorkCopyState {
     /// Whether the host load being set has no machine state.
     pub(crate) fn note_load_empty(&self, empty: bool) {
         self.last_load_empty.store(empty, Ordering::Release);
+    }
+
+    /// Whether the `machine-state` set just made was an empty state again while the empty load
+    /// before it rebuilds its copy (see `MachineState::set`).
+    pub(crate) fn note_empty_repeat(&self, repeat: bool) {
+        *lock(&self.empty_repeat) = repeat.then(Instant::now);
+    }
+
+    /// Take the empty state set again, if one waits for its copy: when it was set.
+    fn take_empty_repeat(&self) -> Option<Instant> {
+        lock(&self.empty_repeat).take()
+    }
+
+    /// Whether the copy the host loaded holds the same work as `copy` (see [`same_work`]).
+    fn offered_is(&self, copy: &WorkCopy) -> bool {
+        lock(&self.offered).as_ref().is_some_and(|offered| same_work(offered, copy))
     }
 
     /// Whether the host load being set brought a machine state but (so far) no copy.
@@ -964,6 +983,24 @@ impl Hub {
         self.tend_read_back(now);
     }
 
+    /// An empty state set again while the load before it rebuilds its copy, with no `work-copy`
+    /// set after it once [`LOAD_FIELDS`] passed at `now` (a project saved before that field
+    /// existed): another preset's, with no copy, so it takes effect as `WorkCopyField::set` would
+    /// let it. The refresher calls it each tick, parked or not.
+    pub(crate) fn settle_empty_repeat(&self, now: Instant) {
+        let due = {
+            let mut repeat = lock(&self.work.empty_repeat);
+            let due = repeat.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS);
+            if due {
+                *repeat = None;
+            }
+            due
+        };
+        if due {
+            self.load_machine_state(Ok(Vec::new()), true);
+        }
+    }
+
     /// A host load brought a machine state and no copy (none, an empty one): once the load's
     /// engine runs and the load is [`LOAD_FIELDS`] old at `now`, log a change, so the next capture
     /// writes the copy of the machine's work. Not before: the copy's field is set after the
@@ -1099,23 +1136,51 @@ impl WorkCopyField {
     }
 }
 
+/// Whether two copies hold the same work: everything but the pin, which says only how far a
+/// rebuild of it got. Every field is named, so a new one is compared too.
+fn same_work(a: &WorkCopy, b: &WorkCopy) -> bool {
+    let WorkCopy { current_patch, edit_buffer, edited, project_saved, pinned: _, slots, samples } = a;
+    *current_patch == b.current_patch
+        && *edit_buffer == b.edit_buffer
+        && *edited == b.edited
+        && *project_saved == b.project_saved
+        && *slots == b.slots
+        && *samples == b.samples
+}
+
 impl PersistentField<'_, String> for WorkCopyField {
     fn set(&self, text: String) {
         // The state the engine runs, set again: its copy, the rebuild and the pin stay as they are.
         if self.hub.work.same_load.swap(false, Ordering::AcqRel) {
             return;
         }
-        if text.trim().is_empty() {
+        // `None`: the project brings no copy.
+        let decoded = (!text.trim().is_empty()).then(|| {
+            decode_base64(&text)
+                .map_err(|e| (format!("the saved work copy is not valid base64: {e}"), false))
+                .and_then(|bytes| {
+                    WorkCopy::decode(&bytes).map_err(|e| (e.to_string(), matches!(e, WorkCopyError::UnknownVersion(_))))
+                })
+        });
+        // An empty state set again while the load before it rebuilds its copy: the same load if
+        // this is the same work (the pin aside), and nothing changes. Otherwise it is another
+        // preset's, with another copy or none, and it takes effect now: the engine starts again
+        // from a fresh boot (it may already rebuild the replaced copy), and this copy is offered to
+        // it as to any load's start.
+        if self.hub.work.take_empty_repeat().is_some() {
+            if let Some(Ok(copy)) = &decoded
+                && self.hub.work.offered_is(copy)
+            {
+                return;
+            }
+            self.hub.load_machine_state(Ok(Vec::new()), true);
+        }
+        let Some(decoded) = decoded else {
             self.hub.clear_work_copy();
             return;
-        }
+        };
         // The project brings a copy (an unreadable one is kept as it is).
         self.hub.work.note_copy_missing(false);
-        let decoded = decode_base64(&text)
-            .map_err(|e| (format!("the saved work copy is not valid base64: {e}"), false))
-            .and_then(|bytes| {
-                WorkCopy::decode(&bytes).map_err(|e| (e.to_string(), matches!(e, WorkCopyError::UnknownVersion(_))))
-            });
         match decoded {
             Ok(copy) => {
                 self.hub.offer_work_copy(copy);
@@ -1914,6 +1979,64 @@ mod tests {
         hub.stop();
     }
 
+    /// While the rebuild of an empty state's copy runs, another preset's empty state (with another
+    /// copy, an empty one, or none at all) takes effect: the engine starts again from a fresh boot
+    /// and the preset's copy, if any, is the one rebuilt. Only the same work set again is passed
+    /// over.
+    #[test]
+    fn another_empty_preset_during_the_rebuild_takes_effect() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let state = |hub: &Arc<Hub>| MachineState::new(Arc::clone(hub)).set(String::new());
+        let field = |hub: &Arc<Hub>, text: String| WorkCopyField::new(Arc::clone(hub)).set(text);
+        let text = |copy: &WorkCopy| encode_base64(&copy.encode());
+        let other = WorkCopy { current_patch: copy().current_patch + 1, ..copy() };
+        // An empty state and `copy`, its rebuild running.
+        let rebuilding = |hub: &Arc<Hub>, copy: &WorkCopy| {
+            state(hub);
+            field(hub, text(copy));
+            assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH).as_ref(), Some(copy));
+            assert!(hub.rebuild_pending());
+            hub.generation()
+        };
+
+        let first = rebuilding(&hub, &copy());
+        state(&hub);
+        field(&hub, text(&other));
+        assert!(hub.generation() > first, "another copy: started again");
+        assert_eq!(hub.offered_work_copy(), Some(other.clone()));
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(other.clone()), "its copy is rebuilt");
+
+        let second = hub.generation();
+        state(&hub);
+        field(&hub, String::new());
+        assert!(hub.generation() > second, "an empty copy: started again");
+        assert_eq!(hub.offered_work_copy(), None);
+        assert!(!hub.rebuild_pending(), "nothing to rebuild");
+
+        // No `work-copy` set at all: the refresher lets it take effect once the fields are set.
+        let third = rebuilding(&hub, &copy());
+        state(&hub);
+        let now = Instant::now();
+        hub.settle_empty_repeat(now);
+        assert_eq!(hub.generation(), third, "the copy's field may still come");
+        hub.settle_empty_repeat(now + LOAD_FIELDS);
+        assert!(hub.generation() > third, "none came: started again");
+        assert_eq!(hub.offered_work_copy(), None);
+
+        // The same work set again, pinned or not: passed over.
+        let fourth = rebuilding(&hub, &other);
+        for pinned in [true, false] {
+            state(&hub);
+            field(&hub, text(&WorkCopy { pinned, ..other.clone() }));
+            hub.settle_empty_repeat(Instant::now() + LOAD_FIELDS);
+            assert_eq!(hub.generation(), fourth, "the same load (pinned: {pinned}): nothing restarts");
+            assert!(hub.rebuild_pending());
+            assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), None, "the rebuild runs on, not sent again");
+        }
+        hub.stop();
+    }
+
     /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
     /// a later restart in the same session rebuilds nothing.
     #[test]
@@ -2388,7 +2511,8 @@ mod tests {
     /// The read-back copies the internal disk on the emulation thread, so it waits for the synth
     /// to be idle and not playing, with the last change settled, as captures do
     /// (`SavedState::is_quiet`): no transport playing, no note held, no note-on in the last
-    /// `NOTE_QUIET`, no sound in the last `SOUND_QUIET`, no change in the last `SETTLE`.
+    /// `NOTE_QUIET` of processed audio, no sound in the last `SOUND_QUIET` of it, no change in the
+    /// last `SETTLE`.
     #[test]
     fn the_read_back_waits_while_the_user_plays() {
         use std::time::Duration;
@@ -2404,23 +2528,32 @@ mod tests {
         assert!(!hub.read_back_gate(true, input + Duration::from_millis(500)), "panel input");
         assert!(hub.read_back_gate(true, input + SETTLE));
 
-        hub.saved.note_midi(&[0x90, 60, 100]);
+        // The host processes `audio` in 10 ms blocks.
+        let process = |playing: bool, audio: Duration, swing: f32| {
+            for _ in 0..audio.as_millis() / 10 {
+                hub.saved.note_block(playing, 480, 48_000.0, Instant::now());
+                hub.saved.note_output(swing);
+            }
+        };
         let late = Instant::now() + Duration::from_hours(1);
-        // Blocks keep coming: the host processes.
-        hub.saved.note_block(false, late);
+        hub.saved.note_midi(&[0x90, 60, 100]);
+        process(false, NOTE_QUIET, 0.0);
         assert!(!hub.read_back_gate(true, late), "a note is held, however long");
         hub.saved.note_midi(&[0x80, 60, 0]);
-        let off = Instant::now();
-        assert!(!hub.read_back_gate(true, off + Duration::from_secs(1)), "a note-on a second ago");
-        assert!(hub.read_back_gate(true, off + NOTE_QUIET));
+        assert!(hub.read_back_gate(true, late), "released, NOTE_QUIET of audio after its note-on");
+        hub.saved.note_midi(&[0x90, 60, 100]);
+        hub.saved.note_midi(&[0x80, 60, 0]);
+        process(false, Duration::from_secs(1), 0.0);
+        assert!(!hub.read_back_gate(true, late), "a note-on a second of audio ago");
+        process(false, NOTE_QUIET.saturating_sub(Duration::from_secs(1)), 0.0);
+        assert!(hub.read_back_gate(true, late));
 
-        hub.saved.note_block(true, late);
+        process(true, Duration::from_millis(10), 0.0);
         assert!(!hub.read_back_gate(true, late), "the transport plays");
-        hub.saved.note_block(false, late);
-        let sounded = Instant::now();
-        hub.saved.note_output(0.2, sounded);
-        assert!(!hub.read_back_gate(true, sounded + Duration::from_millis(100)), "the output sounds");
-        assert!(hub.read_back_gate(true, sounded + NOTE_QUIET.max(SOUND_QUIET)));
+        process(false, Duration::from_millis(10), 0.2);
+        assert!(!hub.read_back_gate(true, late), "the output sounds");
+        process(false, SOUND_QUIET, 0.0);
+        assert!(hub.read_back_gate(true, late));
 
         hub.stop();
     }

@@ -389,6 +389,11 @@ impl Hub {
     /// of a session finds the engine the activation just booted. It is the load's start, so a work
     /// copy that follows is rebuilt into it as into a new one. Any other engine starts again from
     /// a fresh boot, so the preset takes effect.
+    ///
+    /// A parked plugin (deactivated, within the grace) stays parked: its release is not cancelled
+    /// and nothing is started. An engine that runs the factory state is kept until the release;
+    /// any other goes now, as the release would let it go but keeping nothing, so the next
+    /// activation boots fresh.
     pub(crate) fn load_factory_state(&self, untouched: bool) {
         let fresh = untouched && self.saved.runs_fresh_boot();
         self.saved.set_factory();
@@ -397,9 +402,17 @@ impl Hub {
             return;
         }
         let card = self.card();
-        self.unpark();
         if fresh && self.runs_package_and_card(&package, card) {
             self.work_started(self.generation(), Start::Host);
+        } else if self.is_parked() {
+            let engine = {
+                let mut slot = self.lock_slot();
+                slot.note_pc_card();
+                slot.engine.take()
+            };
+            if let Some(engine) = engine {
+                self.stop_in_background(engine);
+            }
         } else {
             self.set_package_and_card(&package, card, Start::Host);
         }
@@ -927,12 +940,13 @@ impl Hub {
     pub fn panel_input(&self, input: PanelInput) -> bool {
         // An analog value already sent changes nothing: the editor sends them all again to each
         // new engine. A channel's first value is a change (the editor's position, sent as it
-        // opens, may not be the machine's): at worst one capture too many, never an edit missed.
+        // opens, may not be the machine's): at worst one capture too many, never an edit missed. A
+        // channel the panel does not have changes nothing.
         let changed = match input {
             PanelInput::Analog { ch, value } => self
                 .analog_sent
                 .get(usize::from(ch))
-                .is_none_or(|sent| sent.swap(u32::from(value) + 1, Ordering::Relaxed) != u32::from(value) + 1),
+                .is_some_and(|sent| sent.swap(u32::from(value) + 1, Ordering::Relaxed) != u32::from(value) + 1),
             _ => true,
         };
         if changed {
@@ -1292,7 +1306,9 @@ pub(crate) mod tests {
         hub.saved.begin_refresh();
         hub.panel_input(PanelInput::Tap { switch: vxt_engine::Switch::Enter });
         assert_eq!(hub.saved.changes(), Change::Edit.bit(), "a key is an edit");
+        hub.saved.begin_refresh();
         hub.panel_input(PanelInput::Analog { ch: 200, value: 1 });
+        assert_eq!(hub.saved.changes(), 0, "a channel out of range is no change");
         hub.stop();
     }
 

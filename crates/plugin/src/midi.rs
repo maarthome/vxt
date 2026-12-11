@@ -183,10 +183,13 @@ pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
 
 /// A CLAP choke's channel and note, for the held-note count (`state`): it has no MIDI of its own
 /// ([`encode`] returns `None` for it), and the notes it ends are no longer held. CLAP's -1 (any
-/// channel, any key) comes through as 255.
+/// channel, any key) comes through as 255. A choke of one voice only (a note id, with any channel
+/// and any key) is none: which note that voice plays is not known here, and it must not end every
+/// held note.
 #[must_use]
 pub fn choke<S>(event: &NoteEvent<S>) -> Option<(u8, u8)> {
     match *event {
+        NoteEvent::Choke { voice_id: Some(_), channel: 255, note: 255, .. } => None,
         NoteEvent::Choke { channel, note, .. } => Some((channel, note)),
         _ => None,
     }
@@ -217,6 +220,12 @@ mod tests {
         assert!(encode(&event(2, 60)).is_none(), "no MIDI goes to the engine for it");
         let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 0.8 };
         assert_eq!(choke(&on), None);
+        // One voice by its note id: not every note.
+        let voice = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: Some(7), channel, note };
+        assert_eq!(choke(&voice(255, 255)), None, "a note id alone ends no held note");
+        assert_eq!(choke(&voice(2, 60)), Some((2, 60)), "a voice with its key still ends that key");
+        assert_eq!(choke(&voice(255, 60)), Some((255, 60)));
+        assert_eq!(choke(&event(255, 255)), Some((255, 255)), "no note id: everything");
 
         let saved = crate::state::SavedState::default();
         let hold = |notes: &[(u8, u8)]| {
