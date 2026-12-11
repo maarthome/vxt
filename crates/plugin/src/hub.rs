@@ -657,11 +657,13 @@ impl Hub {
         self.lock_slot().package.clone()
     }
 
-    /// A requester for the engine, if it is ready. The slot lock is released before any waiting.
-    pub(crate) fn ready_requester(&self) -> Option<StateRequester> {
+    /// A requester for the engine, if it is ready, with the engine's generation (read under the
+    /// same slot lock: the generation of that engine). The slot lock is released before any
+    /// waiting.
+    pub(crate) fn ready_requester(&self) -> Option<(StateRequester, u64)> {
         let slot = self.lock_slot();
         let engine = slot.engine.as_ref()?;
-        matches!(engine.status(), Status::Ready { .. }).then(|| engine.state_requester())
+        matches!(engine.status(), Status::Ready { .. }).then(|| (engine.state_requester(), self.generation()))
     }
 
     /// Whether the engine is ready (booted, and not stopped).

@@ -491,19 +491,24 @@ impl Hub {
     /// work copy read from the same capture (see `work_copy`). Blocks for up to `timeout`, so only
     /// the refresher and the flush helper call it, never a host callback.
     pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
+        // Read before the requester: a reset or a load after it keeps its work copy and its delta.
+        let epoch = self.work.epoch();
         #[cfg(test)]
         if let Some(delta) = SavedState::lock(&self.saved.stand_in).clone() {
-            return self.take_delta_from(|| Ok((delta, StateTiming::default(), None)));
+            return self.take_delta_from(epoch, self.generation(), || Ok((delta, StateTiming::default(), None)));
         }
-        let Some(requester) = self.ready_requester() else {
+        let Some((requester, generation)) = self.ready_requester() else {
             return Refresh::NotReady;
         };
-        self.take_delta_from(|| requester.request_work(timeout))
+        self.take_delta_from(epoch, generation, || requester.request_work(timeout))
     }
 
-    /// [`Hub::take_delta`] from a ready engine's `capture`.
+    /// [`Hub::take_delta`] from the `capture` of the ready engine of `generation`, requested at the
+    /// work copy's `epoch`.
     fn take_delta_from(
         &self,
+        epoch: u64,
+        generation: u64,
         capture: impl FnOnce() -> Result<(Vec<u8>, StateTiming, Option<vxt_engine::PatchPart>), StateError>,
     ) -> Refresh {
         // The machine before the rebuild is decided is no state to keep (see `keep_capture`):
@@ -511,11 +516,13 @@ impl Hub {
         if self.rebuild_pending() {
             return Refresh::Busy;
         }
-        // Read before the capture: a reset or a load after it keeps its work copy.
-        let epoch = self.work.epoch();
         match capture() {
             Ok((delta, timing, part)) => {
-                if self.keep_capture(&delta, part.as_ref(), epoch) { Refresh::Taken(timing) } else { Refresh::Busy }
+                if self.keep_capture(&delta, part.as_ref(), epoch, generation) {
+                    Refresh::Taken(timing)
+                } else {
+                    Refresh::Busy
+                }
             }
             // Not a failure: the last delta is the one to keep while a flow runs.
             Err(StateError::Busy) => Refresh::Busy,
@@ -536,9 +543,22 @@ impl Hub {
     /// a work-copy load (the work copy's epoch moved since `epoch`): it read the machine they
     /// replace. A host load bumps the epoch before it stores its delta, and the check is made
     /// under the lock that store takes ([`SavedState::store_if`]), so a capture either lands
-    /// before the load's delta (which replaces it) or is dropped. Returns whether it was kept.
-    pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64) -> bool {
-        if !self.saved.store_if(delta, || self.work.epoch() == epoch && !self.rebuild_pending()) {
+    /// before the load's delta (which replaces it) or is dropped.
+    ///
+    /// Nor, either, is a capture of an engine that is no longer the running one (`generation`, the
+    /// requester's, taken with it under the slot lock): a load or a reset keeps the engine it
+    /// replaces in the slot until its restart, after the epoch moved and its delta was stored, so
+    /// a refresh that starts in between reads the new epoch but captures the old machine. While
+    /// a host load's restart is still to come ([`Hub::host_load_starting`]) nothing is kept
+    /// either: the generation has not moved yet. Returns whether it was kept.
+    pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64, generation: u64) -> bool {
+        let current = || {
+            self.work.epoch() == epoch
+                && self.generation() == generation
+                && !self.host_load_starting()
+                && !self.rebuild_pending()
+        };
+        if !self.saved.store_if(delta, current) {
             return false;
         }
         if let Some(card) = self.engine_card() {

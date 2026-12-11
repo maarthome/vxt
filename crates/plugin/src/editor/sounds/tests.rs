@@ -1296,7 +1296,7 @@ fn work_survives_a_rejected_state() {
 
     // The machine as the OS has it now.
     std::thread::sleep(Duration::from_secs(2));
-    let requester = s.hub.ready_requester().expect("ready");
+    let (requester, _) = s.hub.ready_requester().expect("ready");
     let (_, _, part) = requester.request_work(Duration::from_secs(5)).expect("a capture");
     let part = part.expect("the V-Synth OS");
     assert_eq!(part.current_patch, 16, "017 is selected");

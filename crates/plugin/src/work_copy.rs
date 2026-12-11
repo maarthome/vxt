@@ -718,6 +718,14 @@ impl Hub {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_)) && self.work.pinned()
     }
 
+    /// Whether a host load is being set and the engine start it brings has not begun: the engine
+    /// running now is the one it replaces. From the `machine-state` set's start until that start
+    /// records itself ([`Hub::work_started`], after the generation moved) or the set ends with the
+    /// engine it found still running ([`Hub::host_load_set`]).
+    pub(crate) fn host_load_starting(&self) -> bool {
+        matches!(lock(&self.work.rebuild).phase, Phase::Loaded)
+    }
+
     /// Make the phase wait for the engine of `generation` (tests only).
     #[cfg(test)]
     pub(crate) fn force_started(&self, generation: u64) {
@@ -1518,7 +1526,7 @@ mod tests {
     fn a_capture_before_the_decision_keeps_the_hosts_delta() {
         let host = [7u8; 32];
         let hub = loaded(Some(&copy()));
-        assert!(!hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch()));
+        assert!(!hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch(), hub.generation()));
         assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
         assert_eq!(*hub.work_copy_text(), encode_base64(&copy().encode()), "and the loaded copy");
         hub.stop();
@@ -1535,13 +1543,61 @@ mod tests {
         hub.set_package(Path::new(crate::hub::tests::MISSING));
         let requested = hub.work.epoch();
         MachineState::new(Arc::clone(&hub)).set(encode_base64(&host));
-        assert!(!hub.keep_capture(&[9u8; 32], None, requested), "between the two fields");
+        assert!(!hub.keep_capture(&[9u8; 32], None, requested, hub.generation()), "between the two fields");
         assert_eq!(*hub.saved_state_text(), encode_base64(&host));
         WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy().encode()));
-        assert!(!hub.keep_capture(&[9u8; 32], None, requested), "after both");
+        assert!(!hub.keep_capture(&[9u8; 32], None, requested, hub.generation()), "after both");
         assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
         hub.saved.keep_newest_for_restart();
         assert_eq!(hub.saved.take_pending().as_deref(), Some(&host[..]), "the next start's is the host's delta");
+        hub.stop();
+    }
+
+    /// A refresh that starts while a host load is set reads the load's epoch (after its clear) but
+    /// takes its requester from the engine the load replaces, still in the slot until the restart.
+    /// Its capture is not kept, also for a project with no work copy (nothing pins a copy), and
+    /// the host's delta stays the saved one and the next start's. The new engine's is kept.
+    #[test]
+    fn a_capture_of_the_engine_a_host_load_replaces_is_not_kept() {
+        let host = [7u8; 32];
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let replaced = hub.generation();
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&host));
+        assert!(hub.generation() > replaced, "the load restarted the engine");
+        let epoch = hub.work.epoch();
+        assert!(!hub.keep_capture(&[9u8; 32], None, epoch, replaced), "the replaced engine's capture");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        hub.saved.keep_newest_for_restart();
+        assert_eq!(hub.saved.take_pending().as_deref(), Some(&host[..]), "the next start's is the host's delta");
+        assert!(hub.keep_capture(&[9u8; 32], None, epoch, hub.generation()), "the new engine's capture is kept");
+        hub.stop();
+
+        // The capture lands before the restart, after the load stored its delta: the steps of
+        // `MachineState::set`, with the capture between the store and the restart.
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let replaced = hub.generation();
+        hub.clear_work_copy();
+        hub.note_host_load();
+        hub.saved.set_pending(&host);
+        assert!(!hub.keep_capture(&[9u8; 32], None, hub.work.epoch(), replaced), "before the restart");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        hub.restart_for_host(Path::new(crate::hub::tests::MISSING));
+        hub.host_load_set();
+        assert!(hub.saved.applied_is(&host), "the restart starts from the host's delta");
+        hub.stop();
+    }
+
+    /// A capture of the machine a reset replaces, requested after the reset cleared the copy: not
+    /// kept, and the factory state's empty delta stays the saved one.
+    #[test]
+    fn a_capture_of_the_engine_a_reset_replaces_is_not_kept() {
+        let hub = loaded(None);
+        let replaced = hub.generation();
+        assert!(hub.reset_to_factory());
+        assert!(!hub.keep_capture(&[9u8; 32], None, hub.work.epoch(), replaced));
+        assert_eq!(*hub.saved_state_text(), encode_base64(&[]), "a host save gets the factory state");
         hub.stop();
     }
 
