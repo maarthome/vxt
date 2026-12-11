@@ -239,9 +239,9 @@ pub(super) struct Sounds {
     info_at: Option<Instant>,
     info_generation: u64,
     info_asked: Option<Instant>,
-    /// The disk requests waiting for their answers, oldest first, and the engine they went to.
-    disk_waiting: VecDeque<DiskAsk>,
-    disk_generation: u64,
+    /// The disk requests waiting for their answers, oldest first, each with the generation of the
+    /// engine it went to (as the hub reports it at the send, not as the tab last saw it).
+    disk_waiting: VecDeque<(DiskAsk, u64)>,
 }
 
 impl Default for Sounds {
@@ -261,7 +261,6 @@ impl Default for Sounds {
             info_generation: 0,
             info_asked: None,
             disk_waiting: VecDeque::new(),
-            disk_generation: 0,
         }
     }
 }
@@ -402,9 +401,12 @@ fn poll_running(ctx: &egui::Context, state: &mut State) {
 fn poll_disk(state: &mut State) {
     let generation = state.hub.generation();
     let tab = &mut state.sounds;
-    if tab.disk_generation != generation {
-        tab.disk_generation = generation;
-        tab.disk_waiting.clear();
+    // Only the asks of a replaced engine go: the hub dropped their answers with it. An ask sent
+    // to the engine running now stays, even when the tab saw the restart only after sending it;
+    // dropping it would leave its answer to be read as the next request's.
+    let before = tab.disk_waiting.len();
+    tab.disk_waiting.retain(|&(_, sent_to)| sent_to == generation);
+    if tab.disk_waiting.len() != before {
         tab.info_asked = None;
     }
     // The info is asked for again after a while; a late answer still pairs with its request.
@@ -414,7 +416,7 @@ fn poll_disk(state: &mut State) {
     while !state.sounds.disk_waiting.is_empty()
         && let Some(result) = state.hub.take_disk_result()
     {
-        let Some(ask) = state.sounds.disk_waiting.pop_front() else { break };
+        let Some((ask, _)) = state.sounds.disk_waiting.pop_front() else { break };
         disk_reply(state, &ask, result);
     }
 }
@@ -438,9 +440,14 @@ fn want_info(state: &mut State, snap: &Snapshot, busy: bool) {
     let tab = &state.sounds;
     let ready = matches!(snap.status, Some(Status::Ready { .. })) && state.card == CardMode::VSynth;
     let outdated = tab.info_generation != state.hub.generation() || tab.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY);
-    if ready && !busy && tab.info_asked.is_none() && outdated && state.hub.request_disk_info().is_some() {
+    if ready
+        && !busy
+        && tab.info_asked.is_none()
+        && outdated
+        && let Some(sent_to) = state.hub.request_disk_info()
+    {
         state.sounds.info_asked = Some(Instant::now());
-        state.sounds.disk_waiting.push_back(DiskAsk::Info);
+        state.sounds.disk_waiting.push_back((DiskAsk::Info, sent_to));
     }
     if state.sounds.info_generation != state.hub.generation() && state.sounds.info_asked.is_none() {
         state.sounds.info = None;

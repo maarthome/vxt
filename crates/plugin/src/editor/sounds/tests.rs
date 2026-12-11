@@ -18,6 +18,27 @@ fn wave(number: u16, name: &str) -> ImportedWave {
 
 /// The SAVE PRESET… and LOAD PRESET… menus live inside SETUP: closing SETUP, by its key or by its
 /// window, closes them, so opening it again shows neither.
+/// A disk request sent to the engine running now keeps its place after a restart the tab had
+/// not seen yet when it sent it: its answer pairs with it, not with the next request (which then
+/// read the answer before its own, the disk as it was a request earlier). The asks of a replaced
+/// engine go, as their answers did.
+#[test]
+fn a_disk_ask_waits_for_its_own_answer_across_a_restart() {
+    let mut s = state();
+    let old = s.hub.generation();
+    s.hub.set_package(Path::new(crate::hub::tests::MISSING));
+    let now = s.hub.generation();
+    assert_ne!(old, now);
+    s.sounds.disk_waiting.push_back((DiskAsk::Info, old));
+    s.sounds.disk_waiting.push_back((DiskAsk::Info, now));
+    s.sounds.info_asked = Some(Instant::now());
+    poll_disk(&mut s);
+    assert_eq!(s.sounds.disk_waiting.iter().map(|&(_, g)| g).collect::<Vec<_>>(), [now], "the replaced engine's ask goes");
+    poll_disk(&mut s);
+    assert_eq!(s.sounds.disk_waiting.len(), 1, "the running engine's ask stays until its answer comes");
+    s.hub.stop();
+}
+
 /// A preset load's reply keeps the folder's audio files in the work copy's store, by the numbers
 /// the OS gave them; a sample the patch does not play (not imported) is not kept.
 #[test]
