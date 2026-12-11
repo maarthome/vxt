@@ -397,6 +397,9 @@ pub struct WorkCopyState {
     record_encodes: AtomicU64,
     #[cfg(test)]
     section_encodes: AtomicU64,
+    /// How often the pin went from set to clear.
+    #[cfg(test)]
+    unpins: AtomicU64,
 }
 
 impl WorkCopyState {
@@ -422,6 +425,10 @@ impl WorkCopyState {
     }
 
     pub(crate) fn pin(&self, pinned: bool) {
+        #[cfg(test)]
+        if !pinned && self.pinned() {
+            self.unpins.fetch_add(1, Ordering::Relaxed);
+        }
         self.pinned.store(pinned, Ordering::Release);
     }
 
@@ -450,17 +457,24 @@ impl WorkCopyState {
         Arc::clone(&lock(&self.listed))
     }
 
-    /// No copy and no files: what Reset to factory and an empty field leave. Under the copy's
-    /// lock, as a load, so a refresh that unpins a copy whose work is back cannot unpin another.
+    /// No copy and no files: what Reset to factory and an empty field leave.
     pub(crate) fn clear(&self) {
+        self.reset(String::new(), None, false);
+    }
+
+    /// `text` saved as it is, with no copy read from it and no files, `error` for why, pinned as
+    /// `pin` says. The pin is set before the epoch moves, so a copy kept pinned is never unpinned
+    /// on the way; all under the copy's lock, as a load, so a refresh that unpins a copy whose
+    /// work is back cannot unpin another.
+    fn reset(&self, text: String, error: Option<String>, pin: bool) {
         let mut offered = lock(&self.offered);
+        self.pin(pin);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(Vec::new());
         *lock(&self.listed) = Arc::default();
-        *lock(&self.text) = Arc::new(String::new());
+        *lock(&self.text) = Arc::new(text);
         *offered = None;
-        *lock(&self.error) = None;
-        self.pin(false);
+        *lock(&self.error) = error;
     }
 
     /// The host loaded `copy`: its samples become the store, and it is kept for the rebuild;
@@ -534,10 +548,7 @@ impl WorkCopyState {
 
     /// The host's text could not be read: kept as it is, with why. A later version is pinned.
     fn keep_unreadable(&self, text: String, error: &str, pin: bool) {
-        self.clear();
-        self.keep_text(text);
-        *lock(&self.error) = Some(error.to_owned());
-        self.pin(pin);
+        self.reset(text, Some(error.to_owned()), pin);
     }
 
     /// After a capture: with the V-Synth OS's patch part, prune the store to its samples and make
@@ -1285,6 +1296,24 @@ mod tests {
         assert!(hub.work_copy_pinned(), "a later version is kept whatever this build reads");
         hub.keep_work_copy(Some(&part(2, Vec::new())), CardMode::VSynth, hub.work.epoch());
         assert_eq!(field.map(String::clone), text);
+        hub.stop();
+    }
+
+    /// A copy of a later version loaded over one kept pinned is never unpinned on the way: no
+    /// refresh can write over either.
+    #[test]
+    fn a_later_version_copy_is_pinned_without_a_gap() {
+        let hub = Arc::new(Hub::new());
+        let field = WorkCopyField::new(Arc::clone(&hub));
+        let mut later = copy().encode();
+        later[4..6].copy_from_slice(&(vxt_engine::WORK_COPY_VERSION + 1).to_le_bytes());
+        let text = encode_base64(&later);
+        field.set(text.clone());
+        assert!(hub.work_copy_pinned());
+        field.set(text.clone());
+        assert!(hub.work_copy_pinned());
+        assert_eq!(hub.work.unpins.load(Ordering::Relaxed), 0, "never unpinned on the way");
+        assert_eq!(*hub.work_copy_text(), text);
         hub.stop();
     }
 
