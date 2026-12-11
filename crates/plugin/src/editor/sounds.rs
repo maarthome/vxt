@@ -36,7 +36,7 @@ const DEFAULT_CARD_SIZE: usize = 1;
 const INFO_EVERY: Duration = Duration::from_secs(10);
 /// An info request with no answer after this long is given up (the next one is sent).
 const INFO_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a lone `.p00` load waits for the engine (as the PATCHES row's LOAD .P00).
+/// How long a lone `.p00` load waits for the engine.
 const PATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Files larger than this are refused before they are read: the synth's sample memory holds about
 /// 24 MB, so no sample file this large can fit, even at 24 bits.
@@ -1058,13 +1058,6 @@ fn is_busy(state: &State, card: &CardStatus) -> bool {
         || state.sounds.dialog_place().is_some()
         || state.hub.flow_busy()
         || card.busy
-        || state.p00_load.is_some()
-        || state.syx.loading
-}
-
-/// Whether SOUNDS holds the engine: the PATCHES row's loaders wait while it does.
-pub(super) fn holds_engine(state: &State) -> bool {
-    state.sounds.running.is_some() || state.sounds.dialog_place().is_some() || state.hub.flow_busy()
 }
 
 /// The buttons of a row, left to right, 20 pt high.

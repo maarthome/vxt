@@ -16,7 +16,6 @@
 //! every value from its own on-screen UI. SETUP opens the package, backlight and engine numbers.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -30,8 +29,8 @@ use nih_plug_egui::egui::{
 };
 use crate::buffer::Buffer;
 use vxt_engine::controllers::Controller;
-use vxt_engine::p00::{self, P00Error, PatchFile, PatchLoadResult, FILE_LEN};
-use vxt_engine::{syx, CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
+use vxt_engine::p00::{self, P00Error, FILE_LEN};
+use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
 
 use crate::config;
 use crate::controller::{self, ControllerEdit};
@@ -94,37 +93,8 @@ const PANEL: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
 
 /// The package file dialog's future. `Send` so the editor state can cross threads.
 type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
-/// The several-file dialog's future (LOAD .P00 lets the user pick a whole project at once).
+/// The several-file dialog's future (LOAD PROJECT lets the user pick a whole project at once).
 type PickManyFuture = Pin<Box<dyn Future<Output = Option<Vec<rfd::FileHandle>>> + Send>>;
-
-/// How long a `.p00` load waits for the engine. The engine answers in about 1 ms, but can take about
-/// 2 s right after it starts while it warms up, so this is generous.
-const P00_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// A LOAD .SYX in progress, or the note its last run left: the message count, the messages sent so
-/// far, and the outcome the PATCHES row shows.
-#[derive(Default)]
-struct SyxLoad {
-    total: u64,
-    sent: u64,
-    loading: bool,
-    cancelled: bool,
-    /// The note under the PATCHES row, and whether it is an error.
-    message: Option<(String, bool)>,
-}
-
-/// A LOAD .P00 in progress: the patch numbers sent, the files skipped, and when it was sent.
-struct P00Load {
-    /// The lowest and highest patch numbers sent, 1-based as the patch list shows them.
-    lo: u16,
-    hi: u16,
-    /// Files that were not loaded, and the first one's note (`"{file name}: {error}"`).
-    skipped: usize,
-    first_skip: String,
-    /// `.wav` files in the project's `Wave` folder, when the picked files are in a project.
-    samples: usize,
-    since: Instant,
-}
 
 /// Editor state. Kept by the plugin's editor for as long as the plugin lives, so the controls
 /// keep their values between openings.
@@ -172,14 +142,6 @@ pub struct State {
     pub(crate) cpu_load: Option<f64>,
     /// The package file dialog while it is open. Polled once per frame, never blocked on.
     pub(crate) pending_pick: Arc<Mutex<Option<PickFuture>>>,
-    /// The `.syx` file dialog while it is open. Polled once per frame, like the package dialog.
-    pending_syx_pick: Arc<Mutex<Option<PickFuture>>>,
-    /// The LOAD .SYX state shown in the PATCHES row.
-    syx: SyxLoad,
-    /// The `.p00` file dialog while it is open. Polled once per frame, like the `.syx` dialog.
-    pending_p00_pick: Arc<Mutex<Option<PickManyFuture>>>,
-    /// The `.p00` load waiting for the engine's answer, if any.
-    p00_load: Option<P00Load>,
     /// The SOUNDS tab's samples, presets, projects, PC card and reset.
     sounds: sounds::Sounds,
     /// Level knob gestures made this frame, applied through the host in [`update`].
@@ -222,10 +184,6 @@ impl State {
             speed: None,
             cpu_load: None,
             pending_pick: Arc::new(Mutex::new(None)),
-            pending_syx_pick: Arc::new(Mutex::new(None)),
-            syx: SyxLoad::default(),
-            pending_p00_pick: Arc::new(Mutex::new(None)),
-            p00_load: None,
             sounds: sounds::Sounds::default(),
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
@@ -319,10 +277,6 @@ pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
 pub fn draw(ctx: &egui::Context, state: &mut State) {
     resend_panel_state(state);
     poll_choose_package(ctx, state);
-    poll_syx_pick(ctx, state);
-    poll_syx_load(ctx, state);
-    poll_p00_pick(ctx, state);
-    poll_p00_load(ctx, state);
     sounds::poll(ctx, state);
     refresh_lcd(ctx, state);
     sample_rates(state);
@@ -374,7 +328,7 @@ fn send_analog(hub: &Hub, ch: usize, value: u16) {
 fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     adopt_hub_card(state);
     // Every frame: the hub call takes the slot lock and the catalog mutex only to clone an `Arc`.
-    // The engine publishes a new catalog after a flow, a disk operation or a `.syx` load.
+    // The engine publishes a new catalog after a flow or a disk operation.
     if let Some(catalog) = state.hub.synth_catalog()
         && !state.catalog.as_ref().is_some_and(|held| Arc::ptr_eq(held, &catalog))
     {
@@ -1170,9 +1124,8 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     update_section(ui);
 }
 
-/// SOUNDS: the patches, then the samples, presets, projects, PC card, memory and reset.
+/// SOUNDS: the samples, presets, projects, PC card, memory and reset.
 fn sounds_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    patches_row(ui, state);
     sounds::rows(ui, state, snap);
 }
 
@@ -1434,150 +1387,6 @@ fn apply_package(state: &mut State, path: &Path) {
     state.hub.set_package(path);
 }
 
-/// The PATCHES row: LOAD .SYX while idle, the progress and CANCEL while a file loads, and the note
-/// of the last load under them.
-fn patches_row(ui: &mut egui::Ui, state: &mut State) {
-    row(ui, "PATCHES", |ui| {
-        if state.syx.loading {
-            let (sent, total) = (state.syx.sent, state.syx.total);
-            ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let font = theme::font_ui(ui.painter(), 12.0);
-                ui.label(RichText::new(format!("LOADING {sent} / {total}")).font(font).color(theme::INK));
-                ui.add_space(10.0);
-                if outline_button(ui, "CANCEL", true) {
-                    cancel_syx(state);
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                let picking = lock_syx_pick(state).is_some();
-                let label = if picking { "CHOOSING\u{2026}" } else { "LOAD .SYX" };
-                if outline_button(ui, label, !picking && !sounds::holds_engine(state)) {
-                    start_load_syx(state);
-                }
-                if state.card == CardMode::VSynth {
-                    patch_p00_button(ui, state);
-                }
-            });
-        }
-        if let Some((text, error)) = &state.syx.message {
-            ui.add_space(4.0);
-            let colour = if *error { DOT_ERROR } else { theme::INK_SEC };
-            ui.label(RichText::new(text.as_str()).font(theme::font_ui(ui.painter(), 11.0)).color(colour));
-        }
-    });
-}
-
-/// Start the `.syx` file dialog. Like the package dialog it is polled by [`poll_syx_pick`].
-fn start_load_syx(state: &mut State) {
-    open_dialog(&state.pending_syx_pick, || {
-        Box::pin(
-            rfd::AsyncFileDialog::new()
-                .set_title("Load a SysEx patch file")
-                .add_filter("SysEx (.syx)", &["syx", "SYX"])
-                .pick_file(),
-        )
-    });
-}
-
-/// The LOAD .P00 button, right of LOAD .SYX. It is disabled while its dialog is open or a load waits.
-fn patch_p00_button(ui: &mut egui::Ui, state: &mut State) {
-    let choosing = lock_p00_pick(state).is_some();
-    let label = if choosing { "CHOOSING\u{2026}" } else { "LOAD .P00" };
-    if outline_button(ui, label, !choosing && state.p00_load.is_none() && !sounds::holds_engine(state)) {
-        start_load_p00(state);
-    }
-}
-
-/// Start the `.p00` file dialog. Several files can be picked; [`poll_p00_pick`] loads them.
-fn start_load_p00(state: &mut State) {
-    open_dialog(&state.pending_p00_pick, || {
-        Box::pin(
-            rfd::AsyncFileDialog::new()
-                .set_title("Load V-Synth patches (select several to load a whole project)")
-                .add_filter("V-Synth patch (.p00)", &["p00", "P00"])
-                .pick_files(),
-        )
-    });
-}
-
-/// The pending `.p00` dialog slot. A poisoned lock still holds a valid slot, so its contents are used.
-fn lock_p00_pick(state: &State) -> std::sync::MutexGuard<'_, Option<PickManyFuture>> {
-    state.pending_p00_pick.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Poll the open `.p00` dialog without blocking. The chosen files are read and sent.
-fn poll_p00_pick(ctx: &egui::Context, state: &mut State) {
-    let mut slot = lock_p00_pick(state);
-    let Some(future) = slot.as_mut() else {
-        return;
-    };
-    let mut cx = Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut cx) {
-        Poll::Ready(picked) => {
-            *slot = None;
-            drop(slot);
-            if let Some(files) = picked.filter(|files| !files.is_empty()) {
-                let paths: Vec<&Path> = files.iter().map(rfd::FileHandle::path).collect();
-                load_p00(state, &paths);
-            }
-        }
-        Poll::Pending => {
-            drop(slot);
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
-}
-
-/// Read the chosen `.p00` files and send the valid ones to the engine, each to the patch number in its
-/// name (a later file for the same number wins). Files that fail are skipped and named in the note. When
-/// none is valid, nothing is sent and the note is the first failure.
-fn load_p00(state: &mut State, paths: &[&Path]) {
-    let mut valid = BTreeMap::new();
-    let mut skipped = 0;
-    let mut first_skip = String::new();
-    for path in paths {
-        match read_p00(path) {
-            Ok(patch) => {
-                valid.insert(patch.slot, patch);
-            }
-            Err(text) => {
-                if skipped == 0 {
-                    first_skip = text;
-                }
-                skipped += 1;
-            }
-        }
-    }
-    let (Some(&lo), Some(&hi)) = (valid.keys().next(), valid.keys().next_back()) else {
-        state.syx.message = Some((first_skip, true));
-        return;
-    };
-    let patches: Vec<PatchFile> = valid.into_values().collect();
-    // Drop a result left by an earlier load that timed out, so it is not read as this load's.
-    let _ = state.hub.take_patch_load();
-    if state.hub.load_patches(patches) {
-        state.syx.message = None;
-        state.p00_load = Some(P00Load {
-            lo: lo + 1,
-            hi: hi + 1,
-            skipped,
-            first_skip,
-            samples: project_samples(paths.first().copied()),
-            since: Instant::now(),
-        });
-    } else {
-        state.syx.message = Some(("The synth is not running.".to_owned(), true));
-    }
-}
-
-/// Read one `.p00` file and parse it. The error text is `"{file name}: {error}"`. A file larger than a
-/// patch is refused without being read whole.
-fn read_p00(path: &Path) -> Result<PatchFile, String> {
-    let (name, bytes) = read_p00_bytes(path)?;
-    p00::parse(&name, &bytes).map_err(|error| format!("{name}: {error}"))
-}
-
 /// Read one `.p00` file's body whatever its name (for a load into a slot the user picks), with the
 /// errors of [`read_p00`].
 fn read_p00_body(path: &Path) -> Result<Vec<u8>, String> {
@@ -1594,169 +1403,6 @@ fn read_p00_bytes(path: &Path) -> Result<(String, Vec<u8>), String> {
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{name}: {error}"))?;
     Ok((name, bytes))
-}
-
-/// The `.wav` files in the project's `Wave` folder, when `first` sits in a project's `Patch` folder. Zero
-/// otherwise. Patches that use these samples play the internal wave instead, so the note says so.
-fn project_samples(first: Option<&Path>) -> usize {
-    let Some(patch_dir) = first.and_then(Path::parent) else {
-        return 0;
-    };
-    if !patch_dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Patch")) {
-        return 0;
-    }
-    let Some(wave_dir) = patch_dir.parent().map(|project| project.join("Wave")) else {
-        return 0;
-    };
-    std::fs::read_dir(wave_dir).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")))
-            .count()
-    })
-}
-
-/// Follow a running `.p00` load: its note once the engine has written the patches, or a timeout note
-/// when it does not answer. Repaints every 100 ms while it waits.
-fn poll_p00_load(ctx: &egui::Context, state: &mut State) {
-    let Some(since) = state.p00_load.as_ref().map(|load| load.since) else {
-        return;
-    };
-    let Some(result) = state.hub.take_patch_load() else {
-        if since.elapsed() < P00_TIMEOUT {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
-            state.p00_load = None;
-            state.syx.message = Some(("The synth did not answer.".to_owned(), true));
-        }
-        return;
-    };
-    let Some(load) = state.p00_load.take() else {
-        return;
-    };
-    let (text, error) = p00_note(&load, result);
-    state.syx.message = Some((text, error));
-}
-
-/// The note for a `.p00` load's outcome, and whether it is an error.
-fn p00_note(load: &P00Load, result: PatchLoadResult) -> (String, bool) {
-    match result {
-        PatchLoadResult::Loaded(count) => (loaded_note(load, count), false),
-        PatchLoadResult::NotVSynth => ("Switch V-CARD to V-Synth to load .p00 patches.".to_owned(), true),
-        PatchLoadResult::UnknownLayout => (
-            "This OS keeps its patches where the plugin does not expect them. Nothing was loaded.".to_owned(),
-            true,
-        ),
-    }
-}
-
-/// The note after `count` patches were loaded: the numbers, any skipped files, and the project samples.
-fn loaded_note(load: &P00Load, count: usize) -> String {
-    let (lo, hi) = (load.lo, load.hi);
-    let mut parts = vec![if count == 1 {
-        format!("Loaded patch {lo:03}.")
-    } else if usize::from(hi - lo) + 1 == count {
-        format!("Loaded {count} patches into {lo:03}\u{2013}{hi:03}.")
-    } else {
-        format!("Loaded {count} patches between {lo:03} and {hi:03}.")
-    }];
-    if load.skipped > 0 {
-        parts.push(format!("Skipped {}: {}", load.skipped, load.first_skip));
-    }
-    if load.samples > 0 {
-        parts.push(format!(
-            "This project has {} samples of its own; patches that use them play the internal waves with the same numbers.",
-            load.samples
-        ));
-    }
-    parts.join(" ")
-}
-
-/// The pending `.syx` dialog slot. A poisoned lock still holds a valid slot, so its contents are used.
-fn lock_syx_pick(state: &State) -> std::sync::MutexGuard<'_, Option<PickFuture>> {
-    state.pending_syx_pick.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Poll the open `.syx` dialog without blocking. A chosen file is read and sent.
-fn poll_syx_pick(ctx: &egui::Context, state: &mut State) {
-    let mut slot = lock_syx_pick(state);
-    let Some(future) = slot.as_mut() else {
-        return;
-    };
-    let mut cx = Context::from_waker(Waker::noop());
-    match future.as_mut().poll(&mut cx) {
-        Poll::Ready(picked) => {
-            *slot = None;
-            drop(slot);
-            if let Some(handle) = picked {
-                load_syx(state, handle.path());
-            }
-        }
-        Poll::Pending => {
-            drop(slot);
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
-}
-
-/// Read a chosen `.syx` file and queue its messages to the engine. A file for another card than the
-/// one selected is refused with a note, and nothing is sent.
-fn load_syx(state: &mut State, path: &Path) {
-    let loaded = std::fs::read(path)
-        .map_err(|error| error.to_string())
-        .and_then(|bytes| syx::split(&bytes).map_err(|error| error.to_string()));
-    let messages = match loaded {
-        Ok(messages) => messages,
-        Err(error) => {
-            state.syx.message = Some((error, true));
-            return;
-        }
-    };
-    let target = syx::target(&messages);
-    if let Some(card) = target.card()
-        && card != state.card
-    {
-        let text = format!("This file holds {} data. Switch V-CARD to {} to load it.", target.label(), card.label());
-        state.syx.message = Some((text, true));
-        return;
-    }
-    let total = u64::try_from(messages.len()).unwrap_or(u64::MAX);
-    if state.hub.send_sysex_file(messages) {
-        state.syx = SyxLoad { total, loading: true, ..SyxLoad::default() };
-    } else {
-        state.syx.message = Some(("The synth is not running.".to_owned(), true));
-    }
-}
-
-/// Stop a load: the engine drops the messages still waiting. The note reports how many were sent.
-fn cancel_syx(state: &mut State) {
-    let remaining = state.hub.sysex_file_remaining().min(state.syx.total);
-    state.syx.sent = state.syx.total - remaining;
-    state.syx.cancelled = true;
-    state.hub.cancel_sysex_file();
-}
-
-/// Follow a running `.syx` load: its progress while it runs (repainting every 100 ms) and its note
-/// when the last message has started on the wire.
-fn poll_syx_load(ctx: &egui::Context, state: &mut State) {
-    if state.syx.loading {
-        let remaining = state.hub.sysex_file_remaining();
-        if remaining == 0 {
-            let total = state.syx.total;
-            state.syx.loading = false;
-            state.syx.message = Some(if state.syx.cancelled {
-                (format!("Cancelled after {} of {total}.", state.syx.sent), false)
-            } else {
-                state.syx.sent = total;
-                (format!("Sent {total} messages."), false)
-            });
-            state.syx.cancelled = false;
-        } else {
-            state.syx.sent = state.syx.total - remaining.min(state.syx.total);
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-    }
 }
 
 /// Wraps the egui editor so the engine publishes its framebuffer only while a window is open, and
@@ -2161,83 +1807,6 @@ mod tests {
         bytes[16..24].copy_from_slice(b"PATaKATE");
         bytes[28..32].copy_from_slice(&[0x00, 0x00, 0x14, 0xFA]);
         bytes
-    }
-
-    /// A pending load for patches `lo` to `hi` (1-based), with no skips and no samples.
-    fn pending(lo: u16, hi: u16) -> P00Load {
-        P00Load { lo, hi, skipped: 0, first_skip: String::new(), samples: 0, since: Instant::now() }
-    }
-
-    #[test]
-    fn the_p00_note_names_the_patch_numbers() {
-        assert_eq!(loaded_note(&pending(5, 5), 1), "Loaded patch 005.");
-        assert_eq!(loaded_note(&pending(5, 7), 3), "Loaded 3 patches into 005\u{2013}007.");
-        assert_eq!(loaded_note(&pending(5, 9), 3), "Loaded 3 patches between 005 and 009.");
-    }
-
-    #[test]
-    fn the_p00_note_says_what_was_skipped_and_the_samples() {
-        let load = P00Load {
-            skipped: 2,
-            first_skip: "Test.p00: The file name does not start with a patch number (001\u{2013}512).".into(),
-            samples: 4,
-            ..pending(1, 2)
-        };
-        let note = loaded_note(&load, 2);
-        assert!(note.starts_with("Loaded 2 patches into 001\u{2013}002. Skipped 2: Test.p00: "), "{note}");
-        assert!(note.ends_with("This project has 4 samples of its own; patches that use them play the internal waves with the same numbers."), "{note}");
-    }
-
-    #[test]
-    fn the_p00_result_maps_to_its_note() {
-        let load = pending(1, 1);
-        assert_eq!(p00_note(&load, PatchLoadResult::NotVSynth), ("Switch V-CARD to V-Synth to load .p00 patches.".to_owned(), true));
-        assert!(p00_note(&load, PatchLoadResult::UnknownLayout).1);
-        assert_eq!(p00_note(&load, PatchLoadResult::Loaded(1)), ("Loaded patch 001.".to_owned(), false));
-    }
-
-    #[test]
-    fn read_p00_names_the_file_when_it_is_refused() {
-        let dir = std::env::temp_dir().join(format!("vxt-p00-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let good = dir.join("007 Test.p00");
-        std::fs::write(&good, p00_bytes(FILE_LEN)).expect("write");
-        let short = dir.join("008 Short.p00");
-        std::fs::write(&short, p00_bytes(FILE_LEN - 1)).expect("write");
-        assert_eq!(read_p00(&good).map(|patch| patch.slot), Ok(6));
-        assert_eq!(read_p00(&short), Err(format!("008 Short.p00: {}", P00Error::WrongSize)));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn project_samples_counts_the_wave_folder_of_a_patch_folder() {
-        let project = std::env::temp_dir().join(format!("vxt-p00-samples-{}", std::process::id()));
-        let patch_dir = project.join("Patch");
-        let wave_dir = project.join("Wave");
-        std::fs::create_dir_all(&patch_dir).expect("patch dir");
-        std::fs::create_dir_all(&wave_dir).expect("wave dir");
-        std::fs::write(wave_dir.join("kick.WAV"), b"").expect("write");
-        std::fs::write(wave_dir.join("snare.wav"), b"").expect("write");
-        std::fs::write(wave_dir.join("notes.txt"), b"").expect("write");
-        let inside = patch_dir.join("005 Orbit.p00");
-        assert_eq!(project_samples(Some(&inside)), 2);
-        assert_eq!(project_samples(Some(&project.join("005 Orbit.p00"))), 0, "not in a Patch folder");
-        std::fs::remove_dir_all(&project).ok();
-    }
-
-    #[test]
-    fn a_p00_pick_with_no_valid_file_sends_nothing_and_notes_the_failure() {
-        let mut s = state();
-        let dir = std::env::temp_dir().join(format!("vxt-p00-invalid-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let bad = dir.join("Test.p00");
-        std::fs::write(&bad, p00_bytes(FILE_LEN)).expect("write");
-        load_p00(&mut s, &[bad.as_path()]);
-        assert!(s.p00_load.is_none(), "nothing is pending");
-        let (text, error) = s.syx.message.clone().expect("a note");
-        assert!(error);
-        assert_eq!(text, format!("Test.p00: {}", P00Error::NoNumber));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Renders the SETUP window over the HD screen size, closed analog section and open, to

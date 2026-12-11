@@ -13,6 +13,10 @@ Each release's notes. The section of a version also goes into its GitHub release
 - RESET TO FACTORY… returns an instance to the package's own disk and patches. The card file is kept.
 - SETUP is split into GENERAL, SOUNDS, DISPLAY and ENGINE tabs, and remembers the last one.
 
+### Changed
+
+- The PATCHES row (LOAD .SYX, LOAD .P00) is gone from SETUP → SOUNDS. LOAD PRESET… and LOAD PROJECT… load `.p00` files.
+
 ### Fixed
 
 - User samples play. The synth used to stop when a patch played one.
