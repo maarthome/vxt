@@ -109,6 +109,25 @@ impl SampleStore {
         }
     }
 
+    /// The rebuild gave samples new numbers, `(saved, new)`: their files move to the new numbers,
+    /// each keeping its file and the OS name it was imported under. A file left on a number
+    /// another one moved to is no longer the OS's sample there and goes.
+    pub fn renumber(&mut self, moves: &[(u16, u16)]) {
+        if moves.is_empty() {
+            return;
+        }
+        let taken: BTreeSet<u16> = moves.iter().map(|&(_, new)| new).collect();
+        let mut files = std::mem::take(&mut self.files);
+        files.retain_mut(|f| match moves.iter().find(|&&(saved, _)| saved == f.number) {
+            Some(&(_, new)) => {
+                f.number = new;
+                true
+            }
+            None => !taken.contains(&f.number),
+        });
+        self.replace(files);
+    }
+
     /// The samples the OS lists that have no file kept.
     #[must_use]
     pub fn missing(&self, samples: &[UserSample]) -> Vec<u16> {
@@ -658,6 +677,9 @@ impl Hub {
                 if let Some(e) = &done.save_error {
                     log::warn!("VXT Emulator: the rebuilt work could not be saved on the internal disk: {e}");
                 }
+                // The files follow the samples to the numbers the OS gave them, before the copy is
+                // written again from the store: under the old numbers the next refresh would drop them.
+                self.with_sample_store(|store| store.renumber(&done.renumbered));
                 if done.failed.is_empty() {
                     self.work.pin(false);
                     self.saved.note_change();
@@ -1228,6 +1250,7 @@ mod tests {
             failed: (0..failed).map(|i| (format!("s{i}.wav"), "there is no room left for it in sample memory".into())).collect(),
             saved: false,
             save_error: None,
+            renumbered: Vec::new(),
         }))
     }
 
@@ -1391,6 +1414,44 @@ mod tests {
         assert_eq!(hub.restore_note_with(fresh()).as_deref(), Some(&*done), "the editor shows it");
         assert!(hub.saved.is_dirty(), "the rebuilt work is saved again");
         assert!(hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch()));
+        hub.stop();
+    }
+
+    /// A rebuild that gives a sample another number (the copy's numbers had a gap the OS filled):
+    /// its file moves to the new number, so the next refresh keeps both samples' files.
+    #[test]
+    fn a_renumbered_sample_keeps_its_file() {
+        let mut store = SampleStore::default();
+        store.insert(225, "Tone", "tone.wav", vec![1]);
+        store.insert(226, "Stale", "stale.wav", vec![2]);
+        store.insert(230, "Gap Tone", "gap.wav", vec![3]);
+        let before = store.generation();
+        store.renumber(&[(230, 226)]);
+        let kept: Vec<_> = store.files().map(|f| (f.number, f.os_name.as_str(), f.file_name.as_str(), f.bytes.clone())).collect();
+        assert_eq!(kept, [(225, "Tone", "tone.wav", vec![1]), (226, "Gap Tone", "gap.wav", vec![3])], "the stale 226 goes");
+        assert!(store.generation() > before);
+        store.renumber(&[]);
+
+        let mut gap = copy();
+        gap.samples.push(vxt_engine::SampleFile {
+            number: 230,
+            os_name: "Gap Tone".into(),
+            file_name: "gap.wav".into(),
+            edited: false,
+            bytes: vec![7; 8],
+        });
+        let hub = loaded(Some(&gap));
+        assert!(hub.rebuild_due_with(fresh(), VSYNTH).is_some());
+        let Ok(FlowReply::WorkRestored(mut done)) = rebuilt(0) else { unreachable!() };
+        done.samples = 2;
+        done.renumbered = vec![(230, 226)];
+        hub.finish_rebuild(Ok(FlowReply::WorkRestored(done)));
+        assert!(!hub.work_copy_pinned());
+        assert_eq!(hub.with_sample_store(|s| numbers(s)), [225, 226]);
+        let listing = vec![listed(225, "Tone"), listed(226, "Gap Tone")];
+        assert!(hub.keep_work_copy(Some(&part(16, listing)), CardMode::VSynth, hub.work.epoch()));
+        let files: Vec<_> = saved(&hub).samples.into_iter().map(|f| (f.number, f.file_name, f.bytes)).collect();
+        assert_eq!(files, [(225, "tone.wav".to_owned(), vec![6; 8]), (226, "gap.wav".to_owned(), vec![7; 8])], "both files are in the copy");
         hub.stop();
     }
 

@@ -177,6 +177,9 @@ pub struct WorkRestore {
     pub saved: bool,
     /// Why Save Project failed, when it was run and did not succeed.
     pub save_error: Option<String>,
+    /// The samples the OS gave another number than the copy's: (saved number, new number), in
+    /// saved number order. A copy of the work keeps its samples' files under the new numbers.
+    pub renumbered: Vec<(u16, u16)>,
 }
 
 /// A sample [`FlowRequest::ImportSamples`] imported.
@@ -1091,7 +1094,15 @@ fn restore_work(copy: Box<WorkCopy>) -> Vec<Step> {
         let mut copy = copy;
         let mut samples = std::mem::take(&mut copy.samples);
         samples.sort_by_key(|s| s.number);
-        let mut report = WorkRestore { patches: 0, samples: 0, remapped: 0, failed: Vec::new(), saved: false, save_error: None };
+        let mut report = WorkRestore {
+            patches: 0,
+            samples: 0,
+            remapped: 0,
+            failed: Vec::new(),
+            saved: false,
+            save_error: None,
+            renumbered: Vec::new(),
+        };
         let mut room = synth_state::sample_memory_free(xt).unwrap_or(disk::SAMPLE_MEMORY_BYTES);
         let (mut files, mut sent) = (Vec::new(), Vec::new());
         for s in samples {
@@ -1282,7 +1293,8 @@ fn edit_after_save() -> Step {
 /// The reply of [`FlowRequest::RestoreWork`].
 fn restore_reply() -> Step {
     then(|ctx, _, _| {
-        let r = ctx.restore.take().ok_or(DiskError::Internal)?;
+        let mut r = ctx.restore.take().ok_or(DiskError::Internal)?;
+        r.report.renumbered = r.map.iter().filter(|(saved, new)| saved != new).map(|(&saved, &new)| (saved, new)).collect();
         ctx.reply = Some(FlowReply::WorkRestored(r.report));
         Ok(Vec::new())
     })
