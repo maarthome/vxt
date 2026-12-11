@@ -125,6 +125,8 @@ pub struct VxtEmulator {
     in_resampler: Option<InputResampler>,
     scratch: Vec<[f32; 2]>,
     in_scratch: Vec<[f32; 2]>,
+    /// The engine output's running DC level, for the refresher's sound check (see `state`).
+    output_level: state::OutputLevel,
     sample_rate: f64,
     /// The fill (engine frames) last reported to the host as latency.
     reported_fill: usize,
@@ -250,6 +252,8 @@ impl Default for VxtEmulator {
             in_resampler: None,
             scratch: Vec::new(),
             in_scratch: Vec::new(),
+            // At the host's rate from `initialize` on.
+            output_level: state::OutputLevel::new(48_000.0),
             sample_rate: ENGINE_RATE,
             reported_fill: 0,
             largest_block: 0,
@@ -259,13 +263,26 @@ impl Default for VxtEmulator {
 }
 
 impl VxtEmulator {
+    /// A new engine port is switched in here, between blocks. This never waits: if the hub is
+    /// busy the old port stays, and the MIDI after it still reaches it. A new port releases the
+    /// notes that were held on the old one (see `Relay::new_port`), and the new engine holds none.
+    fn take_new_port(&mut self) {
+        if self.hub.exchange_audio(&mut self.audio) {
+            self.relay.new_port();
+            self.hub.saved.note_stopped();
+            if let Some(r) = self.resampler.as_mut() {
+                r.new_port();
+            }
+        }
+    }
+
     /// Work out this block's clock bytes from the host transport, and tell the engine whether the
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
-    /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher whether
-    /// the host plays: no state is captured while it does.
+    /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
+    /// block came and whether the host plays: no state is captured while it does.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
     fn prepare_clock(&mut self, transport: &Transport, samples: usize) {
-        self.hub.saved.note_transport(transport.playing);
+        self.hub.saved.note_block(transport.playing, std::time::Instant::now());
         if let Ok(setting) = self.params.daw_sync.try_lock() {
             self.daw_sync = setting.as_str() != "off";
         }
@@ -371,6 +388,7 @@ impl Plugin for VxtEmulator {
     /// block starts the clock afresh instead of reading its position as a jump.
     fn reset(&mut self) {
         self.clock.reset();
+        self.hub.saved.note_stopped();
     }
 
     /// The host has stopped processing: take the state now, off the audio thread, so the save that
@@ -378,6 +396,7 @@ impl Plugin for VxtEmulator {
     fn deactivate(&mut self) {
         // Parked first: a parked plugin plays nothing, so the capture may run whatever the last
         // block played (see `Hub::save_soon`).
+        self.hub.saved.note_stopped();
         self.hub.park();
         self.hub.save_soon();
     }
@@ -399,6 +418,7 @@ impl Plugin for VxtEmulator {
         let max_block = buffer_config.max_buffer_size as usize;
         self.scratch = vec![[0.0; 2]; max_block];
         self.in_scratch = vec![[0.0; 2]; max_block];
+        self.output_level = state::OutputLevel::new(buffer_config.sample_rate);
         self.resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
@@ -442,15 +462,7 @@ impl Plugin for VxtEmulator {
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let t0 = std::time::Instant::now();
-        // A new engine port is switched in here, between blocks. This never waits: if the hub is
-        // busy the old port stays, and the MIDI below still reaches it. A new port releases the
-        // notes that were held on the old one (see `Relay::new_port`).
-        if self.hub.exchange_audio(&mut self.audio) {
-            self.relay.new_port();
-            if let Some(r) = self.resampler.as_mut() {
-                r.new_port();
-            }
-        }
+        self.take_new_port();
 
         self.apply_buffer(buffer.samples(), context);
         let t_exchange = t0.elapsed();
@@ -477,6 +489,9 @@ impl Plugin for VxtEmulator {
                 // A program change, a bank select, a controller or `SysEx` is logged as a change to
                 // capture; notes only say the synth plays. Atomics only; captures run elsewhere.
                 self.hub.saved.note_midi(&bytes[..len]);
+            } else if let Some(off) = midi::choke_as_note_off(&event) {
+                // A choke ends the note as a note-off does, for the held-note count.
+                self.hub.saved.note_midi(&off);
             }
         }
         self.relay_clock(clock_sent, u32::MAX, to_engine);
@@ -537,7 +552,7 @@ impl Plugin for VxtEmulator {
         }
         // The engine's own output level, before the mute and the gain, for the refresher: no
         // state is captured while the synth sounds, a tail included.
-        self.hub.saved.note_output_frames(&self.scratch[..n], t0);
+        self.hub.saved.note_output(self.output_level.swing(&self.scratch[..n]), t0);
         // The mute ramps the output (never skipping the pop above, so the engine keeps draining):
         // while anything loads, and while the editor writes a random patch. The editor waits for the
         // acknowledgement before it rewrites the patch. With neither, the gain is exactly one.
@@ -642,6 +657,49 @@ mod tests {
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
         pin_editor_size(&params.editor_state, SkinMode::Hd);
         assert_eq!(params.editor_state.size(), scaled);
+    }
+
+    /// A held note whose note-off never comes, and a playing transport, are forgotten when the host
+    /// resets or deactivates the plugin, and when a new engine port comes in: none of them holds
+    /// captures back afterwards.
+    #[test]
+    fn a_stop_forgets_held_notes_and_the_transport() {
+        let playing = |plugin: &VxtEmulator| {
+            plugin.hub.saved.note_midi(&[0x90, 60, 100]);
+            plugin.hub.saved.note_block(true, std::time::Instant::now());
+        };
+        let stopped = |plugin: &VxtEmulator, what: &str| {
+            assert_eq!(plugin.hub.saved.held_notes(), 0, "{what}: no note held");
+            let later = std::time::Instant::now() + crate::state::NOTE_QUIET;
+            assert!(!plugin.hub.saved.is_playing(later), "{what}: the transport is not playing");
+        };
+        let mut plugin = VxtEmulator::default();
+        playing(&plugin);
+        plugin.reset();
+        stopped(&plugin, "reset");
+
+        playing(&plugin);
+        let (port, _tap) = AudioPort::with_midi_tap(64);
+        plugin.hub.offer_audio(port);
+        plugin.take_new_port();
+        stopped(&plugin, "a new port");
+
+        playing(&plugin);
+        plugin.deactivate();
+        stopped(&plugin, "deactivate");
+    }
+
+    /// Deactivation parks the plugin before it asks for the flush: a parked plugin plays nothing,
+    /// so the flush runs even though the last block played.
+    #[test]
+    fn deactivate_parks_before_it_flushes() {
+        let mut plugin = VxtEmulator::default();
+        plugin.hub.saved.note_change(crate::state::Change::Edit);
+        // A note-on a moment ago: the synth still plays by the note-on's NOTE_QUIET.
+        plugin.hub.saved.note_midi(&[0x90, 60, 100]);
+        plugin.hub.saved.note_midi(&[0x80, 60, 0]);
+        plugin.deactivate();
+        assert_eq!(plugin.hub.saved.flushes.load(Ordering::Relaxed), 1, "the flush was asked for");
     }
 
     /// The host deactivates the plugin and destroys it at once, with every kind of helper thread

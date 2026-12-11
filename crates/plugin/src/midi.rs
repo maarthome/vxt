@@ -181,6 +181,16 @@ pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
     Some(([status, a, b], len))
 }
 
+/// A CLAP choke as the note-off it amounts to, for the held-note count (`state`): it has no MIDI
+/// of its own ([`encode`] returns `None` for it), and the note it ends is no longer held.
+#[must_use]
+pub fn choke_as_note_off<S>(event: &NoteEvent<S>) -> Option<[u8; 3]> {
+    match *event {
+        NoteEvent::Choke { channel, note, .. } => Some([0x80 | (channel & 0x0F), note & 0x7F, 0]),
+        _ => None,
+    }
+}
+
 /// Normalised `0..=1` to a MIDI 7-bit value.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=127 first")]
 fn to_7bit(v: f32) -> u8 {
@@ -196,6 +206,21 @@ fn pitch_bend_14bit(v: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A choke ends its note for the held-note count, as a note-off does; nothing else is one.
+    #[test]
+    fn a_choke_counts_as_a_note_off() {
+        let choke: NoteEvent<()> = NoteEvent::Choke { timing: 0, voice_id: None, channel: 2, note: 60 };
+        assert_eq!(choke_as_note_off(&choke), Some([0x82, 60, 0]));
+        assert!(encode(&choke).is_none(), "no MIDI goes to the engine for it");
+        let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 0.8 };
+        assert_eq!(choke_as_note_off(&on), None);
+
+        let saved = crate::state::SavedState::default();
+        saved.note_midi(&[0x92, 60, 100]);
+        saved.note_midi(&choke_as_note_off(&choke).unwrap_or_default());
+        assert_eq!(saved.held_notes(), 0);
+    }
 
     #[test]
     fn note_on_is_channel_note_velocity() {

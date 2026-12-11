@@ -14,8 +14,11 @@
 //!   capture is due once the last change is [`SETTLE`] old and the synth is not playing
 //!   ([`SavedState::is_playing`]): a capture pauses the engine for 13–77 ms, which a small buffer
 //!   cannot cover while it sounds, so playback always wins. A state changed while the synth plays
-//!   is captured once it stops. Closing the editor takes one more, if changed and not playing;
-//!   deactivating the plugin takes one, if changed, on a helper thread.
+//!   is captured once it stops. A held note or a playing transport counts only while the host
+//!   processes ([`PROCESS_GONE`]), and a reset, a deactivation or a new engine port forgets them,
+//!   so a lost note-off never holds captures back for good. Closing the editor takes one more, if
+//!   changed and not playing; deactivating the plugin takes one, if changed, on a helper thread. A
+//!   capture begun before the last change settled leaves it logged for the next one.
 //! - No state is taken while a flow drives the OS through its Disk screens: the engine answers
 //!   busy (`vxt_engine::StateError::Busy`), because a state saved there restores on a Disk screen
 //!   where the OS keeps its sound off. The last delta stays the saved one, the state stays dirty,
@@ -24,7 +27,10 @@
 //!   only if it was made for the same package and emulator version; otherwise the engine boots as
 //!   it would without one, rebuilds the user's work from the work copy (see `work_copy`), and the
 //!   editor says why. Until that rebuild is decided no delta is kept (`Hub::keep_capture`): the
-//!   fresh boot's would restore at the next start and the work would never be rebuilt.
+//!   fresh boot's would restore at the next start and the work would never be rebuilt. A load
+//!   empties the change log (those were the replaced machine's changes). A load of no delta is
+//!   the factory state: the engine starts again from a fresh boot unless it runs one, untouched
+//!   (`Hub::load_factory_state`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -51,10 +57,18 @@ pub const NOTE_QUIET: Duration = Duration::from_secs(2);
 /// an effect tail that dies away is still sound, and a capture that pauses the engine would cut it.
 pub const SOUND_QUIET: Duration = Duration::from_millis(300);
 /// A block sounds when its swing reaches this (either channel, before the output gain): -80 dBFS,
-/// well under anything audible. The swing is the peak around the block's own mean, not around
-/// zero: a silent engine still puts out a small DC offset, up to about -70 dBFS on some patches,
-/// and that offset is no sound.
+/// well under anything audible. The swing is the distance from the output's running DC level
+/// ([`OutputLevel`]), not from zero: a silent engine still puts out a small DC offset, up to about
+/// -70 dBFS on some patches, and that offset is no sound.
 pub const SOUND_FLOOR: f32 = 1e-4;
+/// The time constant of the running DC level the swing is measured from: long against the
+/// period of any note (a 20 Hz tone moves it by under 2 %), short enough that the offset's step
+/// at a patch change is under the floor again within about half a second.
+pub const DC_TIME: Duration = Duration::from_millis(500);
+/// When no audio block has come for this long, the host has stopped processing (a muted or
+/// suspended track, a bypass): the transport and held notes the last block left say nothing
+/// any more. Blocks come every few to some tens of milliseconds while it processes.
+pub const PROCESS_GONE: Duration = Duration::from_millis(500);
 /// After a refresh failed (the engine did not answer in time), the next is asked this long after:
 /// a stalled engine is not asked again every tick.
 pub const FAILED_RETRY: Duration = Duration::from_secs(30);
@@ -114,6 +128,9 @@ impl PersistentField<'_, String> for MachineState {
         // `Hub::keep_capture`), also one that reads the epoch after the clear and captures the
         // engine this load replaces, which would write its work as this project's copy.
         self.hub.note_host_load();
+        // The changes logged so far were the replaced machine's: none of them is captured now.
+        // Whether there were any says if the running machine is still as it booted.
+        let untouched = self.hub.saved.clear_changes_for_load() == 0;
         // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
@@ -121,15 +138,9 @@ impl PersistentField<'_, String> for MachineState {
         #[cfg(test)]
         self.hub.run_point("host load cleared");
         match decoded {
-            Ok(delta) if delta.is_empty() => {
-                // No delta, but the card was restored just before (`card` sorts before this field:
-                // the host restores fields in key order, see `Hub::prefer_card`). The engine must
-                // run that card, or the screen stays blank and the next save pairs the card with
-                // another card's delta. Restarts only when the running card differs.
-                if let Some(package) = self.hub.package() {
-                    self.hub.ensure_package_and_card(&package, self.hub.card());
-                }
-            }
+            // No delta: the factory state, on the card restored just before (see
+            // `Hub::load_factory_state`).
+            Ok(delta) if delta.is_empty() => self.hub.load_factory_state(untouched),
             Ok(delta) => {
                 // Until the `work-copy` set that follows brings the project's copy.
                 self.hub.work.note_copy_missing(true);
@@ -241,7 +252,7 @@ pub enum Change {
 impl Change {
     const ALL: [Self; 6] = [Self::Patch, Self::Edit, Self::Controller, Self::SysEx, Self::Disk, Self::Other];
 
-    const fn bit(self) -> u8 {
+    pub(crate) const fn bit(self) -> u8 {
         1 << self as u8
     }
 
@@ -252,17 +263,47 @@ impl Change {
     }
 }
 
-/// The largest distance of a sample from its channel's mean over `frames`: the block's swing,
-/// blind to a DC offset. Allocation-free: the audio thread calls it.
-fn block_swing(frames: &[[f32; 2]]) -> f32 {
-    if frames.is_empty() {
-        return 0.0;
+/// The output's running DC level, per channel, and each block's swing around it: the level the
+/// refresher reads as sound ([`SavedState::note_output`]). Kept across blocks by the audio thread,
+/// so a block of any size, one frame too, is measured the same way.
+pub struct OutputLevel {
+    dc: [f32; 2],
+    /// The one-pole filter's step per frame: `1 - exp(-1 / (DC_TIME * rate))`.
+    alpha: f32,
+    /// Whether `dc` has a sample yet: the first one starts it, so the first block is not swing.
+    primed: bool,
+}
+
+impl OutputLevel {
+    /// The DC tracker for output at `sample_rate` frames a second.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, reason = "a filter step between 0 and 1")]
+    pub fn new(sample_rate: f32) -> Self {
+        let frames = DC_TIME.as_secs_f64() * f64::from(sample_rate.max(1.0));
+        Self { dc: [0.0; 2], alpha: (1.0 - (-1.0 / frames).exp()) as f32, primed: false }
     }
-    #[allow(clippy::cast_precision_loss, reason = "an audio block is far under 2^24 frames")]
-    let n = frames.len() as f32;
-    let sum = frames.iter().fold([0.0f32; 2], |s, f| [s[0] + f[0], s[1] + f[1]]);
-    let mean = [sum[0] / n, sum[1] / n];
-    frames.iter().fold(0.0f32, |m, f| m.max((f[0] - mean[0]).abs()).max((f[1] - mean[1]).abs()))
+
+    /// The block's swing: the largest distance of a sample from the running DC level, which each
+    /// sample moves on. A sample that is not finite (NaN, infinity) is infinite swing, sound: it is
+    /// not taken into the level. Allocation-free: the audio thread calls it once per block.
+    pub fn swing(&mut self, frames: &[[f32; 2]]) -> f32 {
+        let mut swing = 0.0f32;
+        for frame in frames {
+            if !(frame[0].is_finite() && frame[1].is_finite()) {
+                swing = f32::INFINITY;
+                continue;
+            }
+            if !self.primed {
+                self.dc = *frame;
+                self.primed = true;
+            }
+            for (dc, &x) in self.dc.iter_mut().zip(frame) {
+                swing = swing.max((x - *dc).abs());
+                *dc += self.alpha * (x - *dc);
+            }
+        }
+        swing
+    }
 }
 
 /// The change a MIDI message makes to the machine's saved state, if any: a program change or a bank
@@ -320,6 +361,13 @@ pub struct SavedState {
     last_note_on: AtomicU64,
     /// Whether the host's transport played in the last audio block.
     transport_playing: AtomicBool,
+    /// When the last audio block came, in the same form as `last_change` (see [`PROCESS_GONE`]).
+    last_block: AtomicU64,
+    /// Moved by each host load: the changes a refresh took before a load are not put back after
+    /// it ([`SavedState::clear_changes_for_load`]).
+    load_epoch: AtomicU64,
+    /// The `load_epoch` the running refresh began in.
+    refresh_epoch: AtomicU64,
     /// When the output's swing last reached [`SOUND_FLOOR`], in the same form as `last_change`.
     last_sound: AtomicU64,
     /// Held while a refresh runs, so the refresher and a flush never ask the engine at once.
@@ -330,6 +378,9 @@ pub struct SavedState {
     /// tests): set, a refresh captures it whether or not an engine is ready.
     #[cfg(test)]
     pub(crate) stand_in: Mutex<Option<Vec<u8>>>,
+    /// How many flushes `Hub::save_soon` started (tests only).
+    #[cfg(test)]
+    pub(crate) flushes: AtomicU64,
 }
 
 impl SavedState {
@@ -381,6 +432,19 @@ impl SavedState {
         *Self::lock(&self.applied) == Some(fingerprint(delta))
     }
 
+    /// Whether the running engine was started from no delta (a fresh boot) and none was taken
+    /// since: with no change logged either, it runs the factory state.
+    #[must_use]
+    pub(crate) fn runs_fresh_boot(&self) -> bool {
+        Self::lock(&self.applied).is_none() && self.text().is_empty()
+    }
+
+    /// A host load of no machine state: the factory state is the one to save and to start from.
+    pub(crate) fn set_factory(&self) {
+        self.store(&[]);
+        *Self::lock(&self.pending) = None;
+    }
+
     /// The machine's state changed by a `change`: logged, and captured once the changes have
     /// settled and the synth is not playing. Atomics only, safe on the audio thread.
     pub fn note_change(&self, change: Change) {
@@ -414,22 +478,25 @@ impl SavedState {
         }
     }
 
-    /// Whether the host's transport plays, once per audio block. Atomics only.
-    pub fn note_transport(&self, playing: bool) {
+    /// An audio block at `at`, and whether the host's transport plays in it. Atomics only.
+    pub fn note_block(&self, playing: bool, at: Instant) {
         self.transport_playing.store(playing, Ordering::Relaxed);
+        self.last_block.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
     }
 
-    /// An audio block's output `frames`, at the block's time `at`: its swing, the largest distance
-    /// of a sample from its channel's mean over the block, for [`SavedState::note_output`]. Two
-    /// folds, no allocation: once per audio block.
-    pub fn note_output_frames(&self, frames: &[[f32; 2]], at: Instant) {
-        self.note_output(block_swing(frames), at);
+    /// Processing stopped or started over (the host's reset or deactivation, a new engine port):
+    /// no note is held and the transport is not playing until a block says so again. A note-off
+    /// lost on the way, or a transport left playing, would otherwise hold every capture back.
+    pub fn note_stopped(&self) {
+        self.clear_held();
+        self.transport_playing.store(false, Ordering::Relaxed);
     }
 
-    /// The swing of an audio block's output (see [`SavedState::note_output_frames`]), at the
-    /// block's time `at`: a block at or over [`SOUND_FLOOR`] is sound. Atomics only.
+    /// The swing of an audio block's output ([`OutputLevel::swing`]), at the block's time `at`: a
+    /// block at or over [`SOUND_FLOOR`] is sound, and so is one whose swing is not a number.
+    /// Atomics only.
     pub fn note_output(&self, swing: f32, at: Instant) {
-        if swing >= SOUND_FLOOR {
+        if swing >= SOUND_FLOOR || swing.is_nan() {
             self.last_sound.store(ns_since_epoch(at).saturating_add(1), Ordering::Relaxed);
         }
     }
@@ -508,10 +575,11 @@ impl SavedState {
         if recent(&self.last_failed, FAILED_RETRY) {
             return Some("failed");
         }
-        if self.transport_playing.load(Ordering::Relaxed) {
+        let processing = self.processing(now);
+        if processing && self.transport_playing.load(Ordering::Relaxed) {
             return Some("transport");
         }
-        if self.held_notes() > 0 {
+        if processing && self.held_notes() > 0 {
             return Some("held notes");
         }
         if Self::within(&self.last_note_on, now, NOTE_QUIET) {
@@ -526,12 +594,17 @@ impl SavedState {
         None
     }
 
-    /// Whether the synth plays at `now`: the host's transport plays, a note is held, a note-on came
-    /// within [`NOTE_QUIET`], or the output sounded within [`SOUND_QUIET`]. No capture runs then.
+    /// Whether the host processes at `now`: an audio block came within [`PROCESS_GONE`].
+    fn processing(&self, now: Instant) -> bool {
+        Self::within(&self.last_block, now, PROCESS_GONE)
+    }
+
+    /// Whether the synth plays at `now`: while the host processes, its transport plays or a note
+    /// is held; or a note-on came within [`NOTE_QUIET`], or the output sounded within
+    /// [`SOUND_QUIET`]. No capture runs then.
     #[must_use]
     pub fn is_playing(&self, now: Instant) -> bool {
-        self.transport_playing.load(Ordering::Relaxed)
-            || self.held_notes() > 0
+        self.processing(now) && (self.transport_playing.load(Ordering::Relaxed) || self.held_notes() > 0)
             || Self::within(&self.last_note_on, now, NOTE_QUIET)
             || Self::within(&self.last_sound, now, SOUND_QUIET)
     }
@@ -547,6 +620,15 @@ impl SavedState {
     /// Take the change log before a refresh starts: the refresh covers these changes. A change made
     /// during the refresh is logged again, so the next refresh saves it.
     pub(crate) fn begin_refresh(&self) -> u8 {
+        self.refresh_epoch.store(self.load_epoch.load(Ordering::Acquire), Ordering::Relaxed);
+        self.changes.swap(0, Ordering::Relaxed)
+    }
+
+    /// A host load replaces the machine: the changes logged before it are the old machine's, so
+    /// the log is emptied, and a refresh running now puts back none of what it took. Returns the
+    /// changes that were logged.
+    pub(crate) fn clear_changes_for_load(&self) -> u8 {
+        self.load_epoch.fetch_add(1, Ordering::AcqRel);
         self.changes.swap(0, Ordering::Relaxed)
     }
 
@@ -556,6 +638,10 @@ impl SavedState {
     /// (a flow runs) for [`BUSY_RETRY`].
     fn refresh_ended(&self, outcome: Refresh, taken: u8, now: Instant) {
         match outcome {
+            // Begun before the last change had settled (a flush: the editor closed, the plugin
+            // was deactivated), the capture may predate the change's effect on the machine: the
+            // changes stay logged, and the refresher takes them again once they have settled.
+            Refresh::Taken(_) if Self::within(&self.last_change, now, SETTLE) => self.keep_changes(taken),
             Refresh::Taken(_) => {}
             Refresh::Failed => {
                 *Self::lock(&self.last_failed) = Some(now);
@@ -569,9 +655,12 @@ impl SavedState {
         }
     }
 
-    /// Put `taken` back into the change log: the refresh saved none of them.
+    /// Put `taken` back into the change log: the refresh saved none of them. Not after a host
+    /// load since the refresh began: those changes were the replaced machine's.
     fn keep_changes(&self, taken: u8) {
-        self.changes.fetch_or(taken, Ordering::Relaxed);
+        if self.load_epoch.load(Ordering::Acquire) == self.refresh_epoch.load(Ordering::Relaxed) {
+            self.changes.fetch_or(taken, Ordering::Relaxed);
+        }
     }
 
     /// Hold the refresh turn, as a refresh in progress does (tests only).
@@ -752,6 +841,8 @@ impl Hub {
         if !self.flush_allowed() {
             return;
         }
+        #[cfg(test)]
+        self.saved.flushes.fetch_add(1, Ordering::Relaxed);
         let weak = Arc::downgrade(self);
         let _ = self.helpers.spawn("vxt-flush", move || {
             let _utility = vxt_engine::qos::set_utility();
@@ -983,6 +1074,45 @@ mod tests {
         hub.stop();
     }
 
+    /// A host load of no machine state loads the factory state: an engine that runs anything else
+    /// (a project's delta, changes not captured yet, a captured change) starts again from a fresh
+    /// boot, and a save afterwards holds no delta. An untouched fresh boot is kept, so a load
+    /// made twice, or the first one after the activation, restarts nothing.
+    #[test]
+    fn a_load_of_no_machine_state_runs_the_factory_state() {
+        let empty = || String::new();
+        let hub = Arc::new(Hub::new());
+        hub.set_package(std::path::Path::new(MISSING));
+        hub.saved.begin_refresh();
+        let fresh = hub.generation();
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert_eq!(hub.generation(), fresh, "an untouched fresh boot is the factory state");
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert_eq!(hub.generation(), fresh, "set twice: still nothing");
+
+        // Changed, not captured yet: started again.
+        hub.saved.note_change(Change::Patch);
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        let after_change = hub.generation();
+        assert!(after_change > fresh, "a changed machine starts again");
+        assert!(!hub.saved.is_dirty(), "the old machine's changes are gone");
+
+        // A captured change: started again, and the save holds no delta.
+        hub.saved.store(&[1, 2, 3]);
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert!(hub.generation() > after_change, "a captured change starts again");
+        assert!(hub.saved.text().is_empty(), "a save afterwards holds the factory state");
+
+        // A project's delta: started again from a fresh boot, with nothing pending.
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&[7u8; 32]));
+        let from_delta = hub.generation();
+        MachineState::new(Arc::clone(&hub)).set(empty());
+        assert!(hub.generation() > from_delta, "the project's machine starts again");
+        assert!(hub.saved.take_pending().is_none(), "no delta waits for the next start");
+        assert!(hub.saved.text().is_empty());
+        hub.stop();
+    }
+
     #[test]
     fn base64_round_trips_every_length() {
         for len in 0..40usize {
@@ -1102,24 +1232,37 @@ mod tests {
         assert!(saved.refresh_due(t2 + SETTLE));
     }
 
-    /// While the transport plays, a note is held, a note-on is recent or the output sounds, no
-    /// capture is due, however long ago the change was.
+    /// The swing is measured from the output's running DC level: a flat offset, like the one a
+    /// silent engine puts out, is no sound, and a quiet tone over it is. The same output gives the
+    /// same answer in blocks of any size, one frame too. A sample that is not a number sounds.
     #[test]
     fn an_idle_dc_offset_is_no_sound() {
+        let rate = 48_000.0;
+        // A silent engine's offset, about -70 dBFS, after a second of it.
+        let offset = vec![[3e-4f32, 2e-4]; 48_000];
+        let tone: Vec<[f32; 2]> = (0..4800u16).map(|i| [3e-4 + 1e-3 * (f32::from(i) * 0.1).sin(), 2e-4]).collect();
+        for block in [1, 64, 512, 4096] {
+            let mut level = OutputLevel::new(rate);
+            let swing = offset.chunks(block).map(|b| level.swing(b)).fold(0.0f32, f32::max);
+            assert!(swing < SOUND_FLOOR, "a flat offset is no sound ({block}-frame blocks): {swing}");
+            let swing = tone.chunks(block).map(|b| level.swing(b)).fold(0.0f32, f32::max);
+            assert!(swing >= SOUND_FLOOR, "a tone over the offset sounds ({block}-frame blocks): {swing}");
+        }
+        let mut level = OutputLevel::new(rate);
+        assert!(level.swing(&[[f32::NAN, 0.0]]).is_infinite(), "NaN sounds");
+        assert!(level.swing(&[[0.0, f32::INFINITY]]).is_infinite(), "infinity sounds");
+        assert!(level.swing(&[[3e-4, 2e-4]; 64]) < SOUND_FLOOR, "the level is not spoilt by them");
+
         let saved = SavedState::default();
         saved.note_change(Change::Patch);
         let settled = Instant::now() + SETTLE;
-        // A silent engine's offset, about -70 dBFS, flat over the block.
-        saved.note_output_frames(&[[3e-4, 2e-4]; 512], settled);
-        assert!(saved.refresh_due(settled + Duration::from_millis(100)), "a flat offset is no sound");
-        // A quiet tone on top of the same offset still sounds.
-        let tone: Vec<[f32; 2]> = (0..512u16).map(|i| [3e-4 + 1e-3 * (f32::from(i) * 0.1).sin(), 2e-4]).collect();
-        let later = settled + Duration::from_millis(200);
-        saved.note_output_frames(&tone, later);
-        assert!(!saved.refresh_due(later + Duration::from_millis(100)), "a tone over the offset sounds");
-        assert!(saved.refresh_due(later + SOUND_QUIET), "due once the tone has died away");
+        saved.note_output(f32::NAN, settled);
+        assert!(!saved.refresh_due(settled + Duration::from_millis(100)), "a NaN swing is sound");
+        assert!(saved.refresh_due(settled + SOUND_QUIET));
     }
 
+    /// While the transport plays, a note is held, a note-on is recent or the output sounds, no
+    /// capture is due, however long ago the change was.
     #[test]
     fn never_due_while_playing_however_long() {
         let saved = SavedState::default();
@@ -1127,16 +1270,19 @@ mod tests {
         let t0 = Instant::now();
         let later = t0 + Duration::from_hours(1);
 
-        saved.note_transport(true);
+        saved.note_block(true, later);
         assert!(!saved.refresh_due(later), "the transport plays");
-        saved.note_transport(false);
+        saved.note_block(false, later);
         assert!(saved.refresh_due(later), "due once it stops");
 
         saved.note_midi(&[0x91, 60, 100]);
         assert!(!saved.refresh_due(later), "a note is held");
+        saved.note_midi(&[0x82, 60, 0]);
+        assert_eq!(saved.held_notes(), 1, "a note-off on another channel leaves the note held");
         saved.note_midi(&[0x81, 60, 0]);
         let off = Instant::now();
         assert!(!saved.refresh_due(off + Duration::from_secs(1)), "a note-on within NOTE_QUIET");
+        saved.note_block(false, off + NOTE_QUIET + SETTLE);
         assert!(saved.refresh_due(off + NOTE_QUIET + SETTLE), "due once the notes have paused");
 
         saved.note_output(0.01, later);
@@ -1154,6 +1300,79 @@ mod tests {
         assert_eq!(saved.held_notes(), 1, "note on with velocity zero is a note off");
         saved.clear_held();
         assert_eq!(saved.held_notes(), 0, "panic forgets every held note");
+    }
+
+    /// A note-off that never came (lost to a bypass or a deactivation mid-note) or a transport left
+    /// playing (the host stopped calling `process`) holds no capture back for good: once no block
+    /// has come for [`PROCESS_GONE`] they count for nothing, and a stop clears them.
+    #[test]
+    fn a_stuck_note_or_transport_stops_counting_when_blocks_stop() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now() + NOTE_QUIET + SETTLE;
+        saved.note_midi(&[0x90, 60, 100]);
+        saved.note_block(true, t0);
+        assert!(!saved.refresh_due(t0 + Duration::from_millis(100)), "playing while blocks come");
+        assert!(saved.refresh_due(t0 + PROCESS_GONE), "no block for PROCESS_GONE: nothing plays");
+        assert_eq!(saved.held_notes(), 1, "the note is still marked held");
+
+        saved.note_block(true, t0 + Duration::from_secs(1));
+        assert!(!saved.refresh_due(t0 + Duration::from_secs(1)), "blocks again: it plays again");
+        saved.note_stopped();
+        assert_eq!(saved.held_notes(), 0, "a stop forgets the held notes");
+        assert!(saved.refresh_due(t0 + Duration::from_secs(1)), "and the transport");
+    }
+
+    /// A host load empties the change log, and a refresh running across the load puts back none of
+    /// what it took: those changes were the replaced machine's.
+    #[test]
+    fn a_host_load_empties_the_change_log() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        let taken = saved.begin_refresh();
+        saved.note_change(Change::Patch);
+        assert_eq!(saved.clear_changes_for_load(), Change::Patch.bit());
+        saved.refresh_ended(Refresh::Busy, taken, Instant::now() + SETTLE);
+        assert_eq!(saved.changes(), 0, "the replaced machine's changes are gone");
+
+        // Without a load between, a busy refresh puts its changes back.
+        saved.note_change(Change::Edit);
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::NotReady, taken, Instant::now() + SETTLE);
+        assert_eq!(saved.changes(), Change::Edit.bit());
+    }
+
+    /// A flush begun before the last change settled (the editor closed right after an edit) may
+    /// predate the edit's effect: the change stays logged, and the refresher captures it again.
+    #[test]
+    fn a_capture_before_the_change_settled_keeps_it_logged() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        let now = Instant::now();
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, now);
+        assert_eq!(saved.changes(), Change::Edit.bit(), "taken before it settled: still logged");
+        assert!(saved.refresh_due(now + SETTLE), "captured again once settled");
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, now + SETTLE);
+        assert_eq!(saved.changes(), 0, "a settled capture covers it");
+    }
+
+    /// The editor's close flushes a change only while the synth is not playing; a deactivation
+    /// parks the plugin first, and a parked plugin plays nothing, so its flush runs.
+    #[test]
+    fn a_flush_waits_for_playing_to_stop_unless_parked() {
+        let hub = Arc::new(Hub::new());
+        assert!(!hub.flush_allowed(), "nothing changed");
+        hub.saved.note_change(Change::Edit);
+        hub.saved.note_midi(&[0x90, 60, 100]);
+        hub.saved.note_block(true, Instant::now() + Duration::from_secs(1));
+        assert!(!hub.flush_allowed(), "the editor closes while the synth plays: refused");
+        hub.park_for(Duration::from_mins(1));
+        assert!(hub.flush_allowed(), "parked: allowed");
+        hub.saved.stop();
+        assert!(!hub.flush_allowed(), "stopping: refused");
+        hub.stop();
     }
 
     /// While a flow runs the engine answers busy: the last good delta stays the saved one, the

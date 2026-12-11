@@ -223,6 +223,10 @@ pub struct Hub {
     buffer: crate::buffer::Setting,
     /// Set by the editor's PANIC key; the audio thread sends all-notes-off and clears it.
     all_notes_off: AtomicBool,
+    /// The value last sent on each analog panel channel, plus one; zero for none yet. The editor
+    /// sends every channel again to each new engine and when it opens: a value already sent is no
+    /// change to save (see [`Hub::panel_input`]).
+    analog_sent: [AtomicU32; ANALOG_CHANNELS],
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
     /// bookkeeping. See `state`.
     pub(crate) saved: SavedState,
@@ -259,6 +263,9 @@ pub struct Hub {
     point: Mutex<Option<(&'static str, TestStep)>>,
 }
 
+/// The panel's analog channels (see `vxt_engine::PanelInput::Analog`).
+const ANALOG_CHANNELS: usize = 32;
+
 /// [`Hub::reset_replaces`] before any reset: no engine has this generation.
 const NO_RESET: u64 = u64::MAX;
 
@@ -285,6 +292,7 @@ impl Hub {
             latency_ms: AtomicU32::new(0),
             buffer: crate::buffer::Setting::new(),
             all_notes_off: AtomicBool::new(false),
+            analog_sent: std::array::from_fn(|_| AtomicU32::new(0)),
             saved: {
                 // Start the saved state's clock here, not on the audio thread's first MIDI message.
                 crate::state::epoch();
@@ -346,6 +354,8 @@ impl Hub {
         if let Some(package) = pkg {
             // Do not apply a saved delta from a different card OS onto the newly chosen card.
             self.set_package_and_card(&package, card, Start::Card);
+            // Another machine: captured once its engine is ready.
+            self.saved.note_change(Change::Other);
         }
     }
 
@@ -360,6 +370,29 @@ impl Hub {
     pub fn set_package(&self, package: &Path) {
         let card = self.lock_slot().card;
         self.set_package_and_card(package, card, Start::Package);
+        // Another machine: captured once its engine is ready.
+        self.saved.note_change(Change::Other);
+    }
+
+    /// The host loaded no machine state: the factory state, on the card restored just before it
+    /// (`card` sorts before `machine-state`: the host restores fields in key order, see
+    /// [`Hub::prefer_card`]). Nothing waits for the next start and nothing is saved. An engine
+    /// that runs that package and card from a fresh boot, `untouched` since (no change was logged
+    /// before the load, none captured), already runs the factory state and is kept: a host sets
+    /// the state twice when a project opens, and the first load of a session finds the engine the
+    /// activation just booted. Any other engine starts again from a fresh boot, so the preset
+    /// takes effect; with no engine yet, the next start boots fresh.
+    pub(crate) fn load_factory_state(&self, untouched: bool) {
+        let fresh = untouched && self.saved.runs_fresh_boot();
+        self.saved.set_factory();
+        let Some(package) = self.package() else { return };
+        let card = self.card();
+        if fresh || !self.has_engine() {
+            self.ensure_package_and_card(&package, card);
+        } else {
+            self.unpark();
+            self.set_package_and_card(&package, card, Start::Host);
+        }
     }
 
     /// Restart the engine on `package` and the current card for the state the host gave.
@@ -771,7 +804,7 @@ impl Hub {
     }
 
     /// Queue `audio` for the audio thread. Any port still waiting there is dropped here.
-    fn offer_audio(&self, audio: AudioPort) {
+    pub(crate) fn offer_audio(&self, audio: AudioPort) {
         let superseded = self.lock_handoff().incoming.replace(audio);
         drop(superseded);
     }
@@ -880,7 +913,19 @@ impl Hub {
 
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
-        self.saved.note_change(Change::Edit);
+        // An analog value already sent changes nothing: the editor sends them all again when it
+        // opens and to each new engine. The first value of a channel is the editor's own
+        // position, sent as it opens, so it is no change either.
+        let changed = match input {
+            PanelInput::Analog { ch, value } => self.analog_sent.get(usize::from(ch)).is_some_and(|sent| {
+                let before = sent.swap(u32::from(value) + 1, Ordering::Relaxed);
+                before != 0 && before != u32::from(value) + 1
+            }),
+            _ => true,
+        };
+        if changed {
+            self.saved.note_change(Change::Edit);
+        }
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_panel_input(input))
     }
 
@@ -1202,6 +1247,40 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Choosing another card or package is a change to save, once the new engine is ready.
+    #[test]
+    fn a_card_or_package_choice_is_logged() {
+        let hub = Hub::new();
+        hub.set_package(Path::new(MISSING));
+        assert_eq!(hub.saved.changes(), Change::Other.bit(), "a package");
+        hub.saved.begin_refresh();
+        hub.set_card(CardMode::Vc1);
+        assert_eq!(hub.saved.changes(), Change::Other.bit(), "a card");
+        hub.saved.begin_refresh();
+        hub.set_card(CardMode::Vc1);
+        assert_eq!(hub.saved.changes(), 0, "the card it runs: nothing changes");
+        hub.stop();
+    }
+
+    /// The editor sends every analog channel again when it opens and to each new engine: a value
+    /// already sent, or the first one of a channel (the editor's own position), is no change; a
+    /// moved slider is.
+    #[test]
+    fn an_analog_value_sent_again_is_no_change() {
+        let hub = Hub::new();
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
+        assert_eq!(hub.saved.changes(), 0, "the editor opens");
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
+        assert_eq!(hub.saved.changes(), 0, "sent again to a new engine");
+        hub.panel_input(PanelInput::Analog { ch: 3, value: 600 });
+        assert_eq!(hub.saved.changes(), Change::Edit.bit(), "the slider moved");
+        hub.saved.begin_refresh();
+        hub.panel_input(PanelInput::Tap { switch: vxt_engine::Switch::Enter });
+        assert_eq!(hub.saved.changes(), Change::Edit.bit(), "a key is an edit");
+        hub.panel_input(PanelInput::Analog { ch: 200, value: 1 });
+        hub.stop();
     }
 
     /// Dropping the plugin frees its hub, and stops the engine the hub holds: no thread or emulator

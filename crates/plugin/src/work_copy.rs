@@ -44,7 +44,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nih_plug::params::persist::PersistentField;
 use vxt_engine::disk::{AudioFile, DiskReply, DiskRequest, DiskResult, ProjectFile};
@@ -59,6 +59,11 @@ use crate::state::{decode_base64, encode_base64};
 /// Files larger than this are refused before they are read, and never kept: the synth's sample
 /// memory holds about 24 MB, so no sample file this large can fit, even at 24 bits.
 pub(crate) const MAX_SAMPLE_FILE: u64 = 128 << 20;
+
+/// How long after a host load's `machine-state` set its missing copy is noted
+/// ([`Hub::want_missing_copy`]): the `work-copy` set that may bring the copy comes in the same
+/// call, microseconds later, and the refresher ticks every half second.
+pub(crate) const LOAD_FIELDS: Duration = Duration::from_millis(250);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -395,10 +400,10 @@ pub struct WorkCopyState {
     /// Set by a `machine-state` set that is the running engine's state again: the `work-copy`
     /// set that follows it changes nothing (see `MachineState::set`).
     same_load: AtomicBool,
-    /// Set by a host load that brought a machine state, cleared by the `work-copy` set that brings
-    /// its copy: a project saved without a copy (by an older version, or before anything changed)
-    /// gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
-    copy_missing: AtomicBool,
+    /// When a host load that brought a machine state was set; cleared by the `work-copy` set that
+    /// brings its copy. A project saved without a copy (by an older version, or before anything
+    /// changed) gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
+    copy_missing: Mutex<Option<Instant>>,
     #[cfg(test)]
     record_encodes: AtomicU64,
     #[cfg(test)]
@@ -428,7 +433,7 @@ impl WorkCopyState {
 
     /// Whether the host load being set brought a machine state but (so far) no copy.
     pub(crate) fn note_copy_missing(&self, missing: bool) {
-        self.copy_missing.store(missing, Ordering::Release);
+        *lock(&self.copy_missing) = missing.then(Instant::now);
     }
 
     pub(crate) fn pinned(&self) -> bool {
@@ -933,7 +938,7 @@ impl Hub {
     /// The refresher's work on the copy, each tick (at `now`): the rebuild (send it once due, take
     /// its answer), then the read-back. Never on a host callback.
     pub(crate) fn tend_work_copy(&self, now: Instant) {
-        self.want_missing_copy();
+        self.want_missing_copy(now);
         if !self.take_rebuild_answer()
             && let Some(copy) = self.rebuild_due()
         {
@@ -943,11 +948,23 @@ impl Hub {
     }
 
     /// A host load brought a machine state and no copy (none, an empty one): once the load's
-    /// engine runs, log a change, so the next capture writes the copy of the machine's work. Not
-    /// before: the fields of one load are set together, and the copy's field comes after the
-    /// state's. Nothing else would capture: the user may change nothing.
-    pub(crate) fn want_missing_copy(&self) {
-        if !self.host_load_starting() && self.work.copy_missing.swap(false, Ordering::AcqRel) {
+    /// engine runs and the load is [`LOAD_FIELDS`] old at `now`, log a change, so the next capture
+    /// writes the copy of the machine's work. Not before: the copy's field is set after the
+    /// state's, in the same call, and until then the copy is only not set yet. Nothing else would
+    /// capture: the user may change nothing.
+    pub(crate) fn want_missing_copy(&self, now: Instant) {
+        if self.host_load_starting() {
+            return;
+        }
+        let due = {
+            let mut missing = lock(&self.work.copy_missing);
+            let due = missing.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS);
+            if due {
+                *missing = None;
+            }
+            due
+        };
+        if due {
             self.saved.note_change(crate::state::Change::Other);
         }
     }
@@ -1816,23 +1833,24 @@ mod tests {
         hub.stop();
     }
 
-    /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
-    /// a later restart in the same session rebuilds nothing.
     /// A project saved without a work copy gets one at the first quiet moment after its engine
     /// started, even when the user changes nothing; a project with a copy is not captured for it.
+    /// Nothing is logged between the `machine-state` set and the `work-copy` set of one load.
     #[test]
     fn a_load_without_a_copy_logs_a_change_once_its_engine_runs() {
+        let settled = || Instant::now() + LOAD_FIELDS;
         let hub = loaded(None);
         // As while the load's start is still to come.
         hub.note_host_load();
-        hub.saved.begin_refresh();
-        hub.want_missing_copy();
+        hub.want_missing_copy(settled());
         assert!(!hub.saved.is_dirty(), "the load's engine has not started");
         hub.force_started(hub.generation());
-        hub.want_missing_copy();
+        hub.want_missing_copy(Instant::now());
+        assert!(!hub.saved.is_dirty(), "the copy's field may still come");
+        hub.want_missing_copy(settled());
         assert!(hub.saved.is_dirty(), "no copy: the next capture writes one");
         hub.saved.begin_refresh();
-        hub.want_missing_copy();
+        hub.want_missing_copy(settled());
         assert!(!hub.saved.is_dirty(), "once");
         hub.stop();
 
@@ -1840,19 +1858,19 @@ mod tests {
         let hub = loaded(None);
         WorkCopyField::new(Arc::clone(&hub)).set(String::new());
         hub.force_started(hub.generation());
-        hub.saved.begin_refresh();
-        hub.want_missing_copy();
+        hub.want_missing_copy(settled());
         assert!(hub.saved.is_dirty(), "an empty copy");
         hub.stop();
 
         let hub = loaded(Some(&copy()));
         hub.force_started(hub.generation());
-        hub.saved.begin_refresh();
-        hub.want_missing_copy();
+        hub.want_missing_copy(settled());
         assert!(!hub.saved.is_dirty(), "the project brought its copy");
         hub.stop();
     }
 
+    /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
+    /// a later restart in the same session rebuilds nothing.
     #[test]
     fn a_fresh_start_after_a_host_load_rebuilds_once() {
         let hub = loaded(Some(&copy()));
@@ -2343,15 +2361,17 @@ mod tests {
 
         hub.saved.note_midi(&[0x90, 60, 100]);
         let late = Instant::now() + Duration::from_hours(1);
+        // Blocks keep coming: the host processes.
+        hub.saved.note_block(false, late);
         assert!(!hub.read_back_gate(true, late), "a note is held, however long");
         hub.saved.note_midi(&[0x80, 60, 0]);
         let off = Instant::now();
         assert!(!hub.read_back_gate(true, off + Duration::from_secs(1)), "a note-on a second ago");
         assert!(hub.read_back_gate(true, off + NOTE_QUIET));
 
-        hub.saved.note_transport(true);
+        hub.saved.note_block(true, late);
         assert!(!hub.read_back_gate(true, late), "the transport plays");
-        hub.saved.note_transport(false);
+        hub.saved.note_block(false, late);
         let sounded = Instant::now();
         hub.saved.note_output(0.2, sounded);
         assert!(!hub.read_back_gate(true, sounded + Duration::from_millis(100)), "the output sounds");
