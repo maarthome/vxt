@@ -681,6 +681,23 @@ mod tests {
         hub.stop();
     }
 
+    /// A file put in the store marks the state dirty, so the refresher saves it even when the
+    /// refresh after the flow ran before SOUNDS kept the file; reading or a refused file does not.
+    #[test]
+    fn a_store_change_marks_the_state_dirty() {
+        let hub = Arc::new(Hub::new());
+        assert!(!hub.saved.is_dirty());
+        hub.with_sample_store(|s| s.generation());
+        assert!(!hub.saved.is_dirty(), "reading changes nothing");
+        hub.with_sample_store(|s| s.insert(225, "Big", "big.wav", vec![0; usize::try_from(MAX_SAMPLE_FILE).expect("fits") + 1]));
+        assert!(!hub.saved.is_dirty(), "a refused file changes nothing");
+        hub.with_sample_store(|s| keep_imported(s, &[wave("a.wav", 225, "a")], &SentFiles::default()));
+        assert!(!hub.saved.is_dirty(), "a reply with no file sent changes nothing");
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![1; 4]));
+        assert!(hub.saved.is_dirty(), "a kept file is a change to save");
+        hub.stop();
+    }
+
     /// A project saved before the field existed has no `work-copy`, so its `set` never comes: the
     /// `machine-state` field, which sorts before it, drops the copy the instance had.
     #[test]

@@ -18,6 +18,27 @@ fn wave(number: u16, name: &str) -> ImportedWave {
 
 /// The SAVE PRESET… and LOAD PRESET… menus live inside SETUP: closing SETUP, by its key or by its
 /// window, closes them, so opening it again shows neither.
+/// A preset load's reply keeps the folder's audio files in the work copy's store, by the numbers
+/// the OS gave them; a sample the patch does not play (not imported) is not kept.
+#[test]
+fn a_loaded_presets_samples_go_into_the_sample_store() {
+    let mut s = state();
+    let files = vec![
+        ProjectFile { path: "Pad.prj/Patch/001 Pad.p00".into(), bytes: vec![0; 4] },
+        ProjectFile { path: "Pad.prj/Wave/226 Pad.wav".into(), bytes: vec![7; 4] },
+        ProjectFile { path: "Pad.prj/Wave/227 Unused.wav".into(), bytes: vec![8; 4] },
+    ];
+    let sent = SentFiles::from_folder(&files);
+    let waves = vec![ImportedWave { file: "226 Pad.wav".into(), staged: 301, number: 301, name: "Pad".into(), from: Some(226) }];
+    flow_result(&mut s, Job::LoadPreset { sent }, Ok(FlowReply::PresetLoaded { slot: 4, waves, remapped: 1 }));
+    let kept: Vec<_> = s.hub.with_sample_store(|store| {
+        store.files().map(|f| (f.number, f.os_name.clone(), f.file_name.clone(), f.bytes.clone())).collect()
+    });
+    assert_eq!(kept, [(301, "Pad".to_owned(), "226 Pad.wav".to_owned(), vec![7; 4])]);
+    assert!(s.hub.saved.is_dirty(), "the work copy is saved again");
+    assert_eq!(s.sounds.note.as_ref().map(|n| n.error), Some(false));
+}
+
 #[test]
 fn closing_setup_closes_the_sounds_menus() {
     let button = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(80.0, 20.0));

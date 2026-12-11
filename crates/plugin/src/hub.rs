@@ -518,9 +518,19 @@ impl Hub {
         self.work.clear();
     }
 
-    /// Run `f` on the sample store (SOUNDS fills it from import replies).
+    /// Run `f` on the sample store (SOUNDS fills it from import replies). A change marks the state
+    /// dirty, so the refresher saves the files even when the refresh after the flow came first.
+    /// (The refresher's own prune needs no mark: the copy it encodes already has it.)
     pub(crate) fn with_sample_store<R>(&self, f: impl FnOnce(&mut SampleStore) -> R) -> R {
-        self.work.with_store(f)
+        let (result, changed) = self.work.with_store(|store| {
+            let before = store.generation();
+            let result = f(store);
+            (result, store.generation() != before)
+        });
+        if changed {
+            self.saved.note_change();
+        }
+        result
     }
 
     /// After a capture by an engine running `card`: keep the patch part as the work copy (see
