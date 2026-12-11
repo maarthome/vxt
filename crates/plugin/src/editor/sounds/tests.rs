@@ -1108,20 +1108,23 @@ fn sounds_against_the_os() {
 
 /// The host's side of the audio for a test against the real OS: takes the audio in real time, as
 /// a host does (so the engine gets ahead, and a state capture can pause it without a drop-out),
-/// and keeps the loudest sample since the last [`Puller::peak`].
+/// and keeps the loudest sample since the last [`Puller::peak`] and the frames it was short of
+/// since the last [`Puller::drop_outs`].
 struct Puller {
     stop: Arc<std::sync::atomic::AtomicBool>,
     peak: Arc<std::sync::atomic::AtomicU32>,
+    short: Arc<std::sync::atomic::AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Puller {
     fn start(hub: &Arc<crate::hub::Hub>) -> Self {
-        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
         let stop = Arc::new(AtomicBool::new(false));
         let peak = Arc::new(AtomicU32::new(0));
+        let short = Arc::new(AtomicU64::new(0));
         let thread = {
-            let (hub, stop, peak) = (Arc::clone(hub), Arc::clone(&stop), Arc::clone(&peak));
+            let (hub, stop, peak, short) = (Arc::clone(hub), Arc::clone(&stop), Arc::clone(&peak), Arc::clone(&short));
             std::thread::spawn(move || {
                 let mut port = None;
                 let mut block = [[0.0f32; 2]; 512];
@@ -1136,6 +1139,7 @@ impl Puller {
                         && port.is_ready()
                     {
                         let n = port.pop_frames(&mut block[..due]);
+                        short.fetch_add((due - n) as u64, Ordering::Relaxed);
                         let loudest = block[..n].iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
                         peak.fetch_max(loudest.to_bits(), Ordering::Relaxed);
                     }
@@ -1143,7 +1147,27 @@ impl Puller {
                 }
             })
         };
-        Self { stop, peak, thread: Some(thread) }
+        Self { stop, peak, short, thread: Some(thread) }
+    }
+
+    /// The frames the host was short of since the last call: a drop-out.
+    fn drop_outs(&self) -> u64 {
+        self.short.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Run `capture` (one or more state captures) and assert it caused no drop-out: the hard rule
+    /// that saving the state never touches playback, end to end against the real OS.
+    fn without_drop_outs<R>(&self, what: &str, capture: impl FnOnce() -> R) -> R {
+        // Let a drop-out from before (a load, a restart) pass first.
+        std::thread::sleep(Duration::from_millis(200));
+        let before = self.drop_outs();
+        let result = capture();
+        // A pause ends before the capture returns; give the host side a block or two to notice.
+        std::thread::sleep(Duration::from_millis(100));
+        let short = self.drop_outs();
+        eprintln!("{what}: {short} frames short (before it: {before})");
+        assert_eq!(short, 0, "{what}: a capture caused a drop-out");
+        result
     }
 
     /// The loudest sample since the last call.
@@ -1233,7 +1257,7 @@ fn work_survives_a_rejected_state() {
     eprintln!("load into 017: {note:?}");
     assert!(!note.error && note.text.contains("017"), "{note:?}");
     std::thread::sleep(Duration::from_secs(2));
-    s.hub.run_refresh(Instant::now());
+    puller.without_drop_outs("the refresh after the load", || s.hub.run_refresh(Instant::now()));
     let written = saved_copy(&s);
     assert_eq!(written.current_patch, 16, "017 is selected");
     let slot = written.slots.iter().find(|(n, _)| *n == 16).map(|(_, body)| *body).expect("slot 017 is in the copy");
@@ -1247,7 +1271,7 @@ fn work_survives_a_rejected_state() {
     assert!(s.hub.panel_input(vxt_engine::PanelInput::Knob { knob: 0, value: 127 }));
     std::thread::sleep(Duration::from_secs(2));
     assert!(s.hub.saved.is_dirty(), "a panel edit marks the state dirty");
-    s.hub.run_refresh(Instant::now());
+    puller.without_drop_outs("the refresh after the edit", || s.hub.run_refresh(Instant::now()));
     let work = saved_copy(&s);
     eprintln!("edited: {}, edit buffer differs from slot 017: {}", work.edited, work.edit_buffer != slot);
     assert!(work.edited && work.edit_buffer != slot, "the knob edit is in the copy's edit buffer");
@@ -1302,7 +1326,9 @@ fn work_survives_a_rejected_state() {
     // The machine as the OS has it now.
     std::thread::sleep(Duration::from_secs(2));
     let (requester, _) = s.hub.ready_requester().expect("ready");
-    let (_, _, part) = requester.request_work(Duration::from_secs(5)).expect("a capture");
+    let (_, _, part) = puller
+        .without_drop_outs("a capture after the rebuild", || requester.request_work(Duration::from_secs(5)))
+        .expect("a capture");
     let part = part.expect("the V-Synth OS");
     assert_eq!(part.current_patch, 16, "017 is selected");
     assert_eq!(part.slots.iter().find(|(n, _)| *n == 16).map(|(_, b)| *b), Some(slot), "slot 017 is back");
@@ -1318,7 +1344,7 @@ fn work_survives_a_rejected_state() {
 
     // The next refresh writes the copy from the machine: every sample's file is in it, under the
     // number and name the OS gave it.
-    s.hub.run_refresh(Instant::now());
+    puller.without_drop_outs("the refresh after the rebuild", || s.hub.run_refresh(Instant::now()));
     let after = saved_copy(&s);
     assert!(!after.pinned, "the copy follows the machine again");
     eprintln!("copy after the rebuild: {:?}", after.samples.iter().map(|f| (f.number, &f.os_name, &f.file_name)).collect::<Vec<_>>());

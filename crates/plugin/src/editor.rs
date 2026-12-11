@@ -1530,7 +1530,8 @@ mod tests {
         let (text, note) = latency_readout(23.5, Some(&raised));
         assert_eq!(text, "33.5 ms");
         let note = note.expect("explained");
-        assert!(note.contains("23.5 ms reported") && note.contains("10.0 ms"), "{note}");        assert!(note.contains("drop-outs") && !note.contains("saved"), "{note}");
+        assert!(note.contains("23.5 ms reported") && note.contains("10.0 ms"), "{note}");
+        assert!(note.contains("drop-outs") && !note.contains("saved"), "{note}");
         // Queued ahead for a capture's pause: said so, not blamed on drop-outs.
         let saving = Stats { fill_setting: 1024, fill_live: 1465, fill_boost: 441, ..Stats::default() };
         let (text, note) = latency_readout(23.5, Some(&saving));

@@ -172,7 +172,8 @@ pub(crate) fn run(
             preroll: config.options.preroll_frames,
             max_target: config.options.max_fill_frames.max(config.options.target_fill_frames),
         };
-        let state_queue = StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone() };
+        let state_queue =
+            StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone(), spare: &shared.state_buffer };
         let queues = Queues {
             frames,
             in_frames: &mut *inputs.in_frames,
@@ -585,10 +586,13 @@ impl FillControl {
     /// What a capture expected to pause the machine for `pause` needs queued beyond the target: the
     /// pause in frames, one host callback's `pull` and `CAPTURE_SLACK`, less the target, so the
     /// host still has a callback's worth when the pause ends. At most `PREBUFFER` and the ring;
-    /// zero at a large setting.
+    /// zero at a large setting. Saturates: any pause and pull give an answer.
     fn capture_boost(&self, pause: Duration, pull: usize) -> usize {
+        // `as` saturates a float too large for the type.
         let pause = (pause.as_secs_f64() * crate::ENGINE_RATE).ceil() as usize;
-        (pause + pull + CAPTURE_SLACK)
+        pause
+            .saturating_add(pull)
+            .saturating_add(CAPTURE_SLACK)
             .saturating_sub(self.target)
             .min(crate::state::PREBUFFER)
             .min(self.max - self.target)
@@ -1042,15 +1046,15 @@ fn play(
         // A capture waits until the ring holds what its pause needs, and gives way at `floor`.
         let pull = shared.host_pull.load(Ordering::Relaxed);
         let floor = pull + CAPTURE_FLOOR;
-        let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
+        let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), floor);
         state::serve(
             m,
             &state,
             card_slot,
             flows.is_busy() || peek.is_some(),
             &mut captures,
-            ahead,
-            &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
+            &mut |pause| ring.capacity - frames.slots() >= fill.capture_goal(pause, pull),
+            &mut || look.give_way(midi, &pending, shared, ring.capacity - frames.slots()),
         );
         // The patches' Program Change has gone out once the outbox is empty.
         patches_pending &= !card.outbox.is_empty();
@@ -1105,15 +1109,15 @@ fn play(
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
-                let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
+                let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), floor);
                 state::serve(
                     m,
                     &state,
                     card_slot,
                     flows.is_busy() || peek.is_some(),
                     &mut captures,
-                    ahead,
-                    &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
+                    &mut |pause| ring.capacity - frames.slots() >= fill.capture_goal(pause, pull),
+                    &mut || look.give_way(midi, &pending, shared, ring.capacity - frames.slots()),
                 );
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
@@ -1145,15 +1149,15 @@ fn play(
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
-            let ahead = ring.capacity - frames.slots() >= fill.capture_goal(captures.expected_pause(), pull);
+            let mut look = CaptureLook::new(m.cycles, captures.expected_pause(), floor);
             state::serve(
                 m,
                 &state,
                 card_slot,
                 flows.is_busy() || peek.is_some(),
                 &mut captures,
-                ahead,
-                &mut || give_way(midi, &pending, shared, ring.capacity - frames.slots(), floor),
+                &mut |pause| ring.capacity - frames.slots() >= fill.capture_goal(pause, pull),
+                &mut || look.give_way(midi, &pending, shared, ring.capacity - frames.slots()),
             );
             card.pump(m, shared);
             let mut produced = 0u64;
@@ -1551,22 +1555,60 @@ fn music_waiting(midi: &mut rtrb::Consumer<TimedMidi>) -> bool {
     first.iter().chain(second).any(is_music)
 }
 
+/// What the captures of one `state::serve` call look at to know whether to give way.
+struct CaptureLook {
+    /// The audio queued falling below this ends a capture: the host would run dry before the pause
+    /// ends.
+    floor: usize,
+    /// The machine cycle the capture's pause would let the machine reach: a message taken into
+    /// `pending` for a later cycle would not have played during the pause anyway.
+    due_by: u64,
+    /// The audio queued at the first look: less later means the host is pulling.
+    first: Option<usize>,
+}
+
+impl CaptureLook {
+    /// For captures at machine cycle `now`, expected to pause the machine for `pause`.
+    fn new(now: u64, pause: Duration, floor: usize) -> Self {
+        let pause = u64::try_from(pause.as_nanos().saturating_mul(u128::from(CPU_HZ)) / 1_000_000_000).unwrap_or(u64::MAX);
+        Self { floor, due_by: now.saturating_add(pause), first: None }
+    }
+
+    /// Whether the capture must give way now, with `queued` frames of audio queued (see
+    /// [`give_way`]). Messages in `pending` count once the host is seen pulling audio (less is
+    /// queued than at the first look) and only those due within the pause: with the host stopped
+    /// the machine would not have run them meanwhile, so one left there (a host that stopped right
+    /// after a MIDI block) does not keep every capture, and the save at a deactivation, from
+    /// being taken. The first pull comes within a host block of the start, so a note there gives
+    /// way at most that late.
+    fn give_way(
+        &mut self,
+        midi: &mut rtrb::Consumer<TimedMidi>,
+        pending: &VecDeque<Scheduled>,
+        shared: &Shared,
+        queued: usize,
+    ) -> Option<state::GiveWay> {
+        let pulled = queued < *self.first.get_or_insert(queued);
+        give_way(midi, pending, shared, queued, self.floor, pulled.then_some(self.due_by))
+    }
+}
+
 /// Whether a capture must give way now (see `state::serve`): the audio `queued` has fallen below
 /// `floor` (the host would run dry before the pause ends), or a message for the synth waits: from
-/// the host, queued or already taken into `pending` but not yet played, or from the panel.
+/// the host, queued, or (with `due_by`) taken into `pending` for a cycle up to `due_by` but not yet
+/// played, or from the panel.
 fn give_way(
     midi: &mut rtrb::Consumer<TimedMidi>,
     pending: &VecDeque<Scheduled>,
     shared: &Shared,
     queued: usize,
     floor: usize,
+    due_by: Option<u64>,
 ) -> Option<state::GiveWay> {
+    let due = |by: u64| pending.iter().take_while(|s| s.cycle <= by).any(|s| is_music(&s.msg));
     if queued < floor {
         Some(state::GiveWay::Behind)
-    } else if music_waiting(midi)
-        || pending.iter().any(|s| is_music(&s.msg))
-        || shared.panel_in.load(Ordering::Acquire) > 0
-    {
+    } else if music_waiting(midi) || due_by.is_some_and(due) || shared.panel_in.load(Ordering::Acquire) > 0 {
         Some(state::GiveWay::Music)
     } else {
         None
@@ -2135,6 +2177,8 @@ mod tests {
         assert_eq!(normal.capture_goal(ms(25), 768), 4096);
         let (small, _) = fill(1024, 2048);
         assert_eq!(small.capture_boost(FIRST_PAUSE, 768), 1024, "within the ring");
+        assert_eq!(lowest.capture_boost(Duration::MAX, usize::MAX), PREBUFFER, "saturates");
+        assert_eq!(lowest.capture_boost(crate::state::MAX_PAUSE, 768), PREBUFFER);
     }
 
     /// A capture gives way when the audio queued falls below the floor, and to a message for the
@@ -2147,18 +2191,48 @@ mod tests {
         let (mut tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
         let msg = |bytes: [u8; 3]| TimedMidi { frame: 0, len: 3, bytes };
         let mut pending = VecDeque::new();
-        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), None);
-        assert_eq!(give_way(&mut rx, &pending, &shared, 899, 900), Some(GiveWay::Behind));
+        let by = Some(100);
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, by), None);
+        assert_eq!(give_way(&mut rx, &pending, &shared, 899, 900, by), Some(GiveWay::Behind));
         pending.push_back(Scheduled { cycle: 0, msg: msg([0xF8, 0, 0]) });
-        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), None, "a clock tick taken");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, by), None, "a clock tick taken");
         pending.push_back(Scheduled { cycle: 9, msg: msg([0x90, 60, 100]) });
-        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a note taken");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, by), Some(GiveWay::Music), "a note taken");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, Some(8)), None, "a note due after the pause");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, None), None, "taken, the host not pulling");
         pending.clear();
         tx.push(msg([0x90, 60, 100])).unwrap();
-        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a note queued");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, None), Some(GiveWay::Music), "a note queued");
         let _ = rx.pop();
         shared.panel_in.store(1, Ordering::SeqCst);
-        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900), Some(GiveWay::Music), "a panel input");
+        assert_eq!(give_way(&mut rx, &pending, &shared, 1000, 900, None), Some(GiveWay::Music), "a panel input");
+    }
+
+    /// A note taken into `pending` that the host's stop left there (past the machine's position,
+    /// no audio pulled) does not make every capture give way; once the host pulls, one due within
+    /// the pause does, and one due after it does not.
+    #[test]
+    fn a_note_left_pending_holds_a_capture_back_only_while_the_host_pulls() {
+        use crate::state::GiveWay;
+        let shared = Shared::new(0, 4096);
+        let (_tx, mut rx) = rtrb::RingBuffer::<TimedMidi>::new(8);
+        let note = TimedMidi { frame: 0, len: 3, bytes: [0x90, 60, 100] };
+        let at = 1_000_000;
+        // 25 ms at the CPU clock.
+        let pause = Duration::from_millis(25);
+        let within = VecDeque::from([Scheduled { cycle: at + CPU_HZ / 100, msg: note }]);
+        let after = VecDeque::from([Scheduled { cycle: at + CPU_HZ / 20, msg: note }]);
+        let mut look = CaptureLook::new(at, pause, 900);
+        for _ in 0..100 {
+            assert_eq!(look.give_way(&mut rx, &within, &shared, 3000), None, "the host stopped");
+        }
+        assert_eq!(look.give_way(&mut rx, &within, &shared, 2900), Some(GiveWay::Music), "pulled: due in the pause");
+        let mut look = CaptureLook::new(at, pause, 900);
+        assert_eq!(look.give_way(&mut rx, &after, &shared, 3000), None);
+        assert_eq!(look.give_way(&mut rx, &after, &shared, 2900), None, "pulled: due after the pause");
+        assert_eq!(look.give_way(&mut rx, &after, &shared, 899), Some(GiveWay::Behind));
+        let mut far = CaptureLook::new(u64::MAX - 5, Duration::MAX, 900);
+        assert_eq!(far.give_way(&mut rx, &after, &shared, 3000), None, "no overflow");
     }
 
     /// Notes sent while the pre-buffer goes back keep their spacing: off by at most the chunk the

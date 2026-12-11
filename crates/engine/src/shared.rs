@@ -31,8 +31,9 @@ pub(crate) struct HdBuffer {
     pub patch_rgba: Vec<u8>,
 }
 
-/// `Shared::host_pull` until the plugin says: a 512-frame block and the converter's 256-frame pull.
-pub(crate) const DEFAULT_HOST_PULL: usize = 768;
+/// `Shared::host_pull` until the plugin says: the plugin's floor for a 512-frame block (the block,
+/// the converter's 256-frame pull and a 64-frame chunk margin).
+pub(crate) const DEFAULT_HOST_PULL: usize = 832;
 
 /// Counters and published state. Everything here is lock-free except the status and framebuffer,
 /// which the audio side never touches.

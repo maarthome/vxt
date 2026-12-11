@@ -133,6 +133,11 @@ pub struct VxtEmulator {
     /// The largest block the host has sent to this instance (clamped to the current maximum block);
     /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
+    /// The most one callback can take from the engine's ring (`floor_frames` of the host's
+    /// maximum block, from `initialize`): a state capture keeps that much queued. The host's upper
+    /// bound, not the blocks seen so far, so a host that sends a larger block while a capture
+    /// pauses the machine still finds it queued. It changes no latency.
+    host_pull: usize,
     /// Mutes the output with click-free ramps while the editor writes a random patch or anything
     /// loads (see `mute` and `Hub::mute_wanted`).
     mute: OutputMute,
@@ -257,6 +262,7 @@ impl Default for VxtEmulator {
             sample_rate: ENGINE_RATE,
             reported_fill: 0,
             largest_block: 0,
+            host_pull: buffer::floor_frames(buffer::FIRST_BLOCK_GUESS, ENGINE_RATE),
             mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }

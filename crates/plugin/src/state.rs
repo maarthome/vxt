@@ -135,6 +135,8 @@ impl PersistentField<'_, String> for MachineState {
         // again meanwhile (see `Hub::settle_empty_repeat`). A new load drops one waiting.
         let mut turn = self.hub.work.load_turn();
         *turn = None;
+        // Whatever the load starts, it is worth a capture without the wait an engine behind set.
+        self.hub.saved.forget_behind();
         let decoded = decode_base64(&text);
         // The state the running engine was started from, set again (some hosts set it twice when
         // a project opens; an undo, an A/B compare): the engine keeps running as it is, so its
@@ -372,9 +374,13 @@ pub struct SavedState {
     last_failed: Mutex<Option<Instant>>,
     /// When a capture last gave way (see [`YIELD_RETRY`]).
     last_yield: Mutex<Option<Instant>>,
-    /// When the engine last could not get ahead for a capture, and how many times in a row (see
-    /// [`BEHIND_RETRY`]); cleared by a capture taken.
-    behind: Mutex<Option<(Instant, usize)>>,
+    /// When the engine last could not get ahead for a capture, how many times in a row (see
+    /// [`BEHIND_RETRY`]) and at which `behind_resets`; cleared by a capture taken.
+    behind: Mutex<Option<(Instant, usize, u64)>>,
+    /// Counts what makes an engine behind worth asking again at once (see
+    /// [`SavedState::forget_behind`]): a wait or count from before is void. An atomic, so the
+    /// audio thread can count a new floor.
+    behind_resets: AtomicU64,
     /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`).
     yield_logged: Mutex<Option<Instant>>,
     /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
@@ -580,6 +586,14 @@ impl SavedState {
     /// A new engine starts: no change has been made to it yet.
     pub(crate) fn engine_started(&self) {
         self.engine_changed.store(false, Ordering::Relaxed);
+        self.forget_behind();
+    }
+
+    /// What made the engine behind may have changed (a new engine, a BUFFER choice or floor, a
+    /// host load): the next capture is asked for without the wait [`BEHIND_RETRY`] set, and
+    /// counts from the first wait again. Lock-free: the audio thread calls it for a new floor.
+    pub(crate) fn forget_behind(&self) {
+        self.behind_resets.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Whether a change was made since the running engine started, captured or not.
@@ -721,9 +735,10 @@ impl SavedState {
 
     /// Whether the wait after the engine was last behind ([`BEHIND_RETRY`]) still runs at `now`.
     fn behind_holds(&self, now: Instant) -> bool {
-        Self::lock(&self.behind).is_some_and(|(at, times)| {
+        let resets = self.behind_resets.load(Ordering::Relaxed);
+        Self::lock(&self.behind).is_some_and(|(at, times, since)| {
             let wait = BEHIND_RETRY[times.clamp(1, BEHIND_RETRY.len()) - 1];
-            now.saturating_duration_since(at) < wait
+            since == resets && now.saturating_duration_since(at) < wait
         })
     }
 
@@ -813,8 +828,10 @@ impl SavedState {
                 self.keep_changes(taken);
             }
             Refresh::Behind => {
+                let resets = self.behind_resets.load(Ordering::Relaxed);
                 let mut behind = Self::lock(&self.behind);
-                *behind = Some((now, behind.map_or(1, |(_, times)| times + 1)));
+                let times = behind.filter(|&(_, _, since)| since == resets).map_or(1, |(_, times, _)| times + 1);
+                *behind = Some((now, times, resets));
                 drop(behind);
                 self.keep_changes(taken);
             }
@@ -1713,6 +1730,35 @@ mod tests {
         let taken = saved.begin_refresh();
         saved.refresh_ended(Refresh::Behind, taken, now);
         assert!(saved.refresh_due(now + BEHIND_RETRY[0]), "a capture taken started the run over");
+    }
+
+    /// A new engine, a BUFFER choice or floor and a host load each void the wait an engine behind
+    /// set, and the run of waits starts over from the first.
+    #[test]
+    fn what_may_get_the_engine_ahead_asks_again_at_once() {
+        type Reset<'a> = (&'a str, &'a dyn Fn(&Arc<Hub>));
+        let hub = Arc::new(Hub::new());
+        let behind = |hub: &Hub, now: Instant| {
+            let taken = hub.saved.begin_refresh();
+            hub.saved.refresh_ended(Refresh::Behind, taken, now);
+        };
+        let resets: [Reset<'_>; 4] = [
+            ("a new engine", &|hub| hub.saved.engine_started()),
+            ("a BUFFER choice", &|hub| hub.set_buffer(crate::buffer::Buffer::Lowest)),
+            ("a new floor", &|hub| hub.set_fill_floor(2000)),
+            ("a host load", &|hub| MachineState::new(Arc::clone(hub)).set(String::new())),
+        ];
+        for (what, reset) in resets {
+            let now = Instant::now();
+            behind(&hub, now);
+            behind(&hub, now);
+            assert!(hub.saved.behind_holds(now + BEHIND_RETRY[0]), "{what}: the second wait is longer");
+            reset(&hub);
+            assert!(!hub.saved.behind_holds(now), "{what}: no wait");
+            behind(&hub, now);
+            assert!(hub.saved.behind_holds(now + BEHIND_RETRY[0] / 2), "{what}: behind again waits");
+            assert!(!hub.saved.behind_holds(now + BEHIND_RETRY[0]), "{what}: the first wait again");
+        }
     }
 
     /// A capture that gave way is logged once a minute at most.

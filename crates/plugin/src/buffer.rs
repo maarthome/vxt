@@ -242,7 +242,10 @@ impl VxtEmulator {
     /// already seen (clamped to the new `max_block`): the latency change that raised the floor makes a
     /// CLAP host restart the plugin, and starting again from the guess would report the low latency,
     /// then the high one on the next big block, and restart again, in a loop (issue #4).
+    ///
+    /// The host's pull for a capture (`host_pull`) is set from `max_block` itself.
     pub(crate) fn start_floor(&mut self, max_block: usize) {
+        self.host_pull = floor_frames(max_block, self.sample_rate);
         self.largest_block = self.largest_block.min(max_block);
         let block = if self.largest_block == 0 {
             max_block.min(FIRST_BLOCK_GUESS)
@@ -266,8 +269,8 @@ impl VxtEmulator {
     pub(crate) fn apply_buffer(&mut self, block: usize, context: &mut impl ProcessContext<Self>) {
         self.note_block(block);
         let want = self.hub.fill_frames();
-        // The most one callback takes from the engine's ring: a state capture keeps that queued.
-        let pull = floor_frames(self.largest_block.max(FIRST_BLOCK_GUESS), self.sample_rate);
+        // The most one callback can take from the engine's ring: a state capture keeps that queued.
+        let pull = self.host_pull;
         if let Some(port) = self.audio.as_ref() {
             if port.fill_setting() != want {
                 port.set_target_fill(want);
@@ -376,6 +379,20 @@ mod tests {
         plugin.start_floor(256);
         assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames());
         assert_eq!(plugin.largest_block, 256);
+    }
+
+    /// A capture keeps queued what the host's largest block could take, from the start and before
+    /// any such block arrives, while the latency still follows the blocks the host sends.
+    #[test]
+    fn a_capture_covers_the_hosts_largest_block_from_the_start() {
+        let mut plugin = VxtEmulator::default();
+        assert_eq!(plugin.host_pull, floor_frames(FIRST_BLOCK_GUESS, ENGINE_RATE), "before initialize");
+        plugin.sample_rate = 48_000.0;
+        plugin.start_floor(4096);
+        assert_eq!(plugin.host_pull, floor_frames(4096, 48_000.0));
+        assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames(), "no latency from it");
+        plugin.start_floor(256);
+        assert_eq!(plugin.host_pull, floor_frames(256, 48_000.0), "a restart with a smaller maximum");
     }
 
     /// A new instance starts from `max_block.min(FIRST_BLOCK_GUESS)`, as before the fix.

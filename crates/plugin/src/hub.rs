@@ -1157,6 +1157,8 @@ impl Hub {
     /// The BUFFER choice (see `buffer`). Applied to the engine by the next audio block.
     pub fn set_buffer(&self, buffer: crate::buffer::Buffer) {
         self.buffer.set_buffer(buffer);
+        // Another fill may get the engine far enough ahead for a capture.
+        self.saved.forget_behind();
     }
 
     pub fn buffer(&self) -> crate::buffer::Buffer {
@@ -1166,6 +1168,8 @@ impl Hub {
     /// Record the host's block size as a floor under the BUFFER choice (see `buffer::floor_frames`).
     pub fn set_fill_floor(&self, frames: usize) {
         self.buffer.set_floor(frames);
+        // As for `set_buffer`; lock-free, for the audio thread.
+        self.saved.forget_behind();
     }
 
     /// Engine frames the engine should keep queued: the choice, not below the floor.
