@@ -770,7 +770,11 @@ impl Hub {
         let mut rebuild = lock(&self.work.rebuild);
         // The phase waits for an engine a newer one replaced: its report never comes. The newer
         // engine, once ready, ends the wait without a rebuild (only the load's own start may
-        // rebuild), so refreshes are kept again; a delta it restored wins, as at a decision.
+        // rebuild), so refreshes are kept again; a delta it restored wins, as at a decision. One
+        // that did not restore leaves the copy pinned, and pinned in the saved text too, as a
+        // decision to rebuild does: the refreshes kept from now on read a machine without the
+        // work, and a later restore of their delta must not unpin the copy and let it be
+        // overwritten. (Since `work_started` ignores a replaced engine's start, only a safety net.)
         if let Phase::Started(g) = rebuild.phase
             && generation > g
             && let Some(report) = &report
@@ -778,6 +782,11 @@ impl Hub {
             rebuild.phase = Phase::Idle;
             if matches!(report, RestoreReport::Restored) {
                 self.unpin_restored();
+            } else if self.work.pinned() {
+                drop(rebuild);
+                if let Some((copy, epoch)) = self.work.offered_at() {
+                    self.work.persist_pin(&copy, epoch);
+                }
             }
             return None;
         }
@@ -1697,6 +1706,7 @@ mod tests {
         assert_eq!(hub.rebuild_due_from(ready(fresh())), None, "no rebuild");
         assert!(!hub.rebuild_pending(), "the newer engine ends the wait");
         assert!(hub.work_copy_pinned(), "it did not restore: the copy is kept");
+        assert!(saved(&hub).pinned, "pinned in the saved text too");
         *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
         hub.saved.note_change();
         hub.run_refresh(std::time::Instant::now());
