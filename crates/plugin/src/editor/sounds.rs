@@ -27,6 +27,7 @@ use super::{
 };
 use crate::hub::Snapshot;
 use crate::native_ui::{kit, theme};
+use crate::work_copy::{MAX_SAMPLE_FILE, SentFiles, keep_imported, keep_project};
 
 /// The sizes NEW CARD… offers, and their captions. The second is the default.
 const CARD_SIZES: [(u64, &str); 5] =
@@ -38,9 +39,6 @@ const INFO_EVERY: Duration = Duration::from_secs(10);
 const INFO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a lone `.p00` load waits for the engine.
 const PATCH_TIMEOUT: Duration = Duration::from_secs(15);
-/// Files larger than this are refused before they are read: the synth's sample memory holds about
-/// 24 MB, so no sample file this large can fit, even at 24 bits.
-const MAX_AUDIO_FILE: u64 = 128 << 20;
 /// Bytes of 16-bit mono audio a second at 44.1 kHz, as the OS counts its sample memory.
 const MONO_BYTES_PER_SECOND: f64 = 88_200.0;
 /// A project folder's subfolders, as the OS writes them.
@@ -95,19 +93,21 @@ enum CardJob {
 /// An operation waiting for the engine.
 #[derive(Debug)]
 enum Job {
-    /// Import Files of this many files.
-    Import { files: usize },
+    /// Import Files of this many files; `sent` keeps them for the work copy.
+    Import { files: usize, sent: SentFiles },
     /// Save Project after an import.
     SaveToDisk,
     /// A patch exported, to be written to the new folder `dir`.
     SavePreset { dir: PathBuf },
     /// A patch's `.p00` bytes read, to be written to the file `path`.
     SavePatchFile { path: PathBuf },
-    LoadPreset,
+    /// A preset folder's samples and patch; `sent` keeps its audio files for the work copy.
+    LoadPreset { sent: SentFiles },
     /// A `.p00` with no samples, through the `.p00` loader, into this slot (1-based).
     LoadPatch { slot: u16, since: Instant },
     SaveProject { dir: PathBuf },
-    LoadProject { name: String },
+    /// A project folder; `sent` keeps its audio files for the work copy.
+    LoadProject { name: String, sent: SentFiles },
     /// Card operations: the results still to come, and the first error among them.
     Card { job: CardJob, results_left: u8, first_error: Option<String> },
     /// File work on a helper thread (reading samples or a folder, writing an export).
@@ -142,7 +142,7 @@ impl Job {
     fn place(&self) -> Place {
         match self {
             Self::Import { .. } | Self::SaveToDisk => Place::Samples,
-            Self::SavePreset { .. } | Self::SavePatchFile { .. } | Self::LoadPreset | Self::LoadPatch { .. } => Place::Preset,
+            Self::SavePreset { .. } | Self::SavePatchFile { .. } | Self::LoadPreset { .. } | Self::LoadPatch { .. } => Place::Preset,
             Self::SaveProject { .. } | Self::LoadProject { .. } => Place::Project,
             Self::Card { .. } => Place::Card,
             Self::Io { io, .. } => match io {
@@ -158,11 +158,11 @@ impl Job {
     fn progress(&self) -> String {
         const LOCKED: &str = "the synth's panel is locked until it finishes";
         match self {
-            Self::Import { files } => format!("Importing {}\u{2026} {LOCKED}", plural(*files, "file", "files")),
+            Self::Import { files, .. } => format!("Importing {}\u{2026} {LOCKED}", plural(*files, "file", "files")),
             Self::SaveToDisk => format!("Saving the project on the synth\u{2026} {LOCKED}"),
             Self::SavePreset { .. } => format!("Saving the preset\u{2026} {LOCKED}"),
             Self::SavePatchFile { .. } => "Saving the preset\u{2026}".to_owned(),
-            Self::LoadPreset => format!("Loading the preset\u{2026} {LOCKED}"),
+            Self::LoadPreset { .. } => format!("Loading the preset\u{2026} {LOCKED}"),
             Self::LoadPatch { .. } => "Loading the patch\u{2026}".to_owned(),
             Self::SaveProject { .. } => format!("Saving the project\u{2026} {LOCKED}"),
             Self::LoadProject { .. } => format!("Loading the project\u{2026} {LOCKED}"),
@@ -484,11 +484,16 @@ fn start_io(state: &mut State, io: Io, work: impl FnOnce() -> IoDone + Send + 's
 fn io_done(state: &mut State, io: Io, done: IoDone) {
     let result = match (io, done) {
         (Io::ReadSamples { files }, IoDone::Samples(read)) => {
-            read.map(|audio| start_flow(state, Job::Import { files }, FlowRequest::ImportSamples(audio))).map_err(|e| (Place::Samples, e))
+            read.map(|audio| {
+                let sent = SentFiles::new(audio.clone());
+                start_flow(state, Job::Import { files, sent }, FlowRequest::ImportSamples(audio));
+            })
+            .map_err(|e| (Place::Samples, e))
         }
         (Io::ReadPreset { slot, body }, IoDone::Preset(read)) => match read {
             Ok(Some(files)) => {
-                start_flow(state, Job::LoadPreset, FlowRequest::LoadPreset { files, slot: slot.saturating_sub(1) });
+                let sent = SentFiles::from_folder(&files);
+                start_flow(state, Job::LoadPreset { sent }, FlowRequest::LoadPreset { files, slot: slot.saturating_sub(1) });
                 Ok(())
             }
             Ok(None) => load_patch_alone(state, slot, body).map_err(|e| (Place::Preset, e)),
@@ -499,7 +504,8 @@ fn io_done(state: &mut State, io: Io, done: IoDone) {
                 Err((Place::Project, format!("{name} has no Patch/*.p00, Wave/*.wav or *.s00 files. Nothing was loaded.")))
             }
             Ok(files) => {
-                start_flow(state, Job::LoadProject { name }, FlowRequest::LoadProject { files, discard_unsaved: true });
+                let sent = SentFiles::from_folder(&files);
+                start_flow(state, Job::LoadProject { name, sent }, FlowRequest::LoadProject { files, discard_unsaved: true });
                 Ok(())
             }
             Err(e) => Err((Place::Project, e)),
@@ -522,7 +528,7 @@ fn io_done(state: &mut State, io: Io, done: IoDone) {
 fn read_audio(path: &Path) -> Result<AudioFile, String> {
     let name = file_name(path);
     let size = std::fs::metadata(path).map_err(|e| format!("{name}: {e}"))?.len();
-    if size > MAX_AUDIO_FILE {
+    if size > MAX_SAMPLE_FILE {
         return Err(format!("{name} is too large for the synth's sample memory ({}).", megabytes(size)));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
@@ -804,14 +810,16 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
         }
     };
     let (text, error) = match (job, reply) {
-        (Job::Import { .. }, FlowReply::Imported(waves)) => {
+        (Job::Import { sent, .. }, FlowReply::Imported(waves)) => {
+            state.hub.with_sample_store(|store| keep_imported(store, &waves, &sent));
             state.sounds.offer_save = !waves.is_empty();
             (imported_note(&waves, current.as_ref()), false)
         }
         (Job::SaveToDisk, FlowReply::Saved { written }) => {
             (format!("Saved the samples on {}.{}", disk_name(current.as_ref()), written_note(written)), false)
         }
-        (Job::LoadPreset, FlowReply::PresetLoaded { slot, waves, .. }) => {
+        (Job::LoadPreset { sent }, FlowReply::PresetLoaded { slot, waves, .. }) => {
+            state.hub.with_sample_store(|store| keep_imported(store, &waves, &sent));
             (preset_note(slot, &waves), false)
         }
         (Job::SavePreset { dir } | Job::SaveProject { dir }, FlowReply::Exported { export, saved_first, written }) => {
@@ -829,7 +837,8 @@ fn flow_result(state: &mut State, job: Job, result: FlowResult) {
                 Err(e) => (e, true),
             }
         }
-        (Job::LoadProject { name }, FlowReply::ProjectLoaded(load)) => {
+        (Job::LoadProject { name, sent }, FlowReply::ProjectLoaded(load)) => {
+            state.hub.with_sample_store(|store| keep_project(store, &load.loaded_waves, &sent));
             project_note(&name, &load)
         }
         (_, reply) => (format!("Unexpected answer from the synth: {reply:?}"), true),

@@ -1244,6 +1244,7 @@ pub(crate) mod tests {
             pc_card: crate::state::PcCardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::panels::xt::XT_SIZE.0, crate::panels::xt::XT_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
+            work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
         };
         let mut state = crate::editor::State::new(std::sync::Arc::clone(&hub), std::sync::Arc::new(params));
         state.knobs = [0, 18, 36, 54, 73, 91, 109, 127];

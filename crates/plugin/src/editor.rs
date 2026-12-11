@@ -1501,6 +1501,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
     }
@@ -1632,6 +1633,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
         });
         let inner = ReportsState(Arc::clone(&params.editor_state));
         Monitor::new(Box::new(inner), hub, params)
@@ -1737,6 +1739,7 @@ mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+            work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
         };
         let s = State::new(hub, Arc::new(params));
         assert_eq!(s.backlight, Backlight::Green);

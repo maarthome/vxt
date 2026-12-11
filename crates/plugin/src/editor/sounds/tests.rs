@@ -64,10 +64,10 @@ fn the_card_sizes_are_offered_in_order_with_256_mb_by_default() {
 #[test]
 fn import_progress_and_result_texts() {
     assert_eq!(
-        Job::Import { files: 3 }.progress(),
+        Job::Import { files: 3, sent: SentFiles::default() }.progress(),
         "Importing 3 files\u{2026} the synth's panel is locked until it finishes"
     );
-    assert_eq!(Job::Import { files: 1 }.progress(), "Importing 1 file\u{2026} the synth's panel is locked until it finishes");
+    assert_eq!(Job::Import { files: 1, sent: SentFiles::default() }.progress(), "Importing 1 file\u{2026} the synth's panel is locked until it finishes");
     let waves = [wave(225, "Kick"), wave(226, "Snare")];
     assert_eq!(
         imported_note(&waves, None),
@@ -407,7 +407,7 @@ fn render_sounds_preview() {
         s.sounds.info = Some(info.clone());
         s.sounds.info_at = Some(Instant::now());
         if busy {
-            s.sounds.running = Some(Running { job: Job::Import { files: 3 }, generation: s.hub.generation() });
+            s.sounds.running = Some(Running { job: Job::Import { files: 3, sent: SentFiles::default() }, generation: s.hub.generation() });
             s.sounds.confirm = Some(Confirm::LoadProject(PathBuf::from("/x/Song.prj")));
         } else {
             s.sounds.note =

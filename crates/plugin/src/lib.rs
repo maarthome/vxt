@@ -32,6 +32,7 @@ pub mod threads;
 #[cfg(not(feature = "profiling"))]
 mod threads;
 mod update;
+mod work_copy;
 pub mod window_scale;
 
 use std::num::NonZeroU32;
@@ -192,6 +193,10 @@ pub struct VxtParams {
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
     #[persist = "machine-state"]
     pub machine_state: state::MachineState,
+    /// The user's patches and imported sample files, independent of the emulator version (base64;
+    /// empty for none). See `work_copy`.
+    #[persist = "work-copy"]
+    pub work_copy: work_copy::WorkCopyField,
 }
 
 /// Cap logging at warnings for the whole process. The JIT's code generator (Cranelift) logs
@@ -231,6 +236,7 @@ impl Default for VxtEmulator {
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
+                work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
             }),
             hub,
             audio: None,

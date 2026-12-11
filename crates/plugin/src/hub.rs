@@ -33,6 +33,7 @@ use vxt_engine::{
 use crate::config;
 use crate::helpers::Helpers;
 use crate::state::SavedState;
+use crate::work_copy::{SampleStore, WorkCopyState};
 
 /// How long a deactivated plugin keeps its engine before the engine is stopped. A host that
 /// activates the instance again within this time gets the running engine back, without a boot.
@@ -127,6 +128,8 @@ pub struct Hub {
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
     /// bookkeeping. See `state`.
     pub(crate) saved: SavedState,
+    /// The work copy: the sample store, the saved text, the pin. See `work_copy`.
+    pub(crate) work: WorkCopyState,
     /// Set while the host has deactivated the plugin and the engine is kept only for the grace
     /// period. Cleared by any engine change or activation.
     parked: AtomicBool,
@@ -173,6 +176,7 @@ impl Hub {
                 crate::state::epoch();
                 SavedState::default()
             },
+            work: WorkCopyState::default(),
             parked: AtomicBool::new(false),
             park_generation: AtomicU64::new(0),
             mute_epoch: Instant::now(),
@@ -463,9 +467,72 @@ impl Hub {
         let card = self.card();
         // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
         self.saved.store(&[]);
+        // The user's work goes with it: the factory state has none.
+        self.clear_work_copy();
         self.saved.note_change();
         self.set_package_and_card(&package, card, true);
         true
+    }
+
+    /// The work copy's saved text (empty for none). Never waits for the engine: the host's save
+    /// calls this.
+    #[must_use]
+    pub fn work_copy_text(&self) -> Arc<String> {
+        self.work.text()
+    }
+
+    /// The host loaded a work copy: its samples become the sample store, and it is kept for the
+    /// rebuild ([`Hub::offered_work_copy`]). The copy is unpinned.
+    pub fn offer_work_copy(&self, copy: vxt_engine::WorkCopy) {
+        self.work.offer(copy);
+    }
+
+    /// The copy the host loaded, if it could be read.
+    #[allow(dead_code, reason = "read by the rebuild after a fresh start")]
+    #[must_use]
+    pub fn offered_work_copy(&self) -> Option<vxt_engine::WorkCopy> {
+        self.work.offered()
+    }
+
+    /// Why the work copy the host loaded could not be read, for the editor's note.
+    #[allow(dead_code, reason = "shown by the rebuild's note")]
+    #[must_use]
+    pub fn work_copy_error(&self) -> Option<String> {
+        self.work.error()
+    }
+
+    /// Whether the refresher leaves the saved work copy as it is.
+    #[must_use]
+    pub fn work_copy_pinned(&self) -> bool {
+        self.work.pinned()
+    }
+
+    /// Keep the saved work copy as it is through refreshes (`true`), or let them replace it again.
+    #[allow(dead_code, reason = "set by the rebuild when it did not restore everything")]
+    pub fn pin_work_copy(&self, pinned: bool) {
+        self.work.pin(pinned);
+    }
+
+    /// Forget the work copy and the sample files: an empty copy, unpinned.
+    pub fn clear_work_copy(&self) {
+        self.work.clear();
+    }
+
+    /// Run `f` on the sample store (SOUNDS fills it from import replies).
+    pub(crate) fn with_sample_store<R>(&self, f: impl FnOnce(&mut SampleStore) -> R) -> R {
+        self.work.with_store(f)
+    }
+
+    /// After a capture by an engine running `card`: keep the patch part as the work copy (see
+    /// `WorkCopyState::refreshed`). Runs on the refresher, never on a host callback.
+    pub(crate) fn keep_work_copy(&self, part: Option<&vxt_engine::PatchPart>, card: CardMode, epoch: u64) -> bool {
+        self.work.refreshed(part, card == CardMode::VSynth, epoch)
+    }
+
+    /// The card the running engine was started with; `None` with no engine.
+    pub(crate) fn engine_card(&self) -> Option<CardMode> {
+        let slot = self.lock_slot();
+        slot.engine.as_ref().map(|_| slot.engine_card)
     }
 
     /// Whether an engine handle is held (started or starting).
@@ -1048,6 +1115,7 @@ pub(crate) mod tests {
             pc_card: crate::state::PcCardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
+            work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(hub)),
         }
     }
 

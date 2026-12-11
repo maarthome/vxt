@@ -1,0 +1,733 @@
+//! The work copy in the plugin state (`work-copy`): the user's patches and the sample files they
+//! imported, kept apart from the machine delta so they survive what drops the delta (a new
+//! emulator version, another boot snapshot, damage). See `vxt_engine::work_copy` for the record.
+//!
+//! - The **sample store** keeps the original bytes of every audio file SOUNDS imported (samples,
+//!   a preset's samples, a project's samples), by the wave number the OS gave it and the OS's name
+//!   for it. At each refresh it is pruned to the samples the OS still lists with the same number
+//!   and name, so a deleted sample drops out and a number reused by another sample loses its file.
+//! - The **refresher** (`state`), at the same capture as the machine delta, reads the patch part
+//!   (`vxt_engine::PatchPart`), prunes the store, and encodes the record as base64 text. The
+//!   samples section is encoded again only when the store changed (its generation); its base64
+//!   is kept too, so a refresh encodes only the patch part, a few KB.
+//! - Host save never waits: the `work-copy` field returns the cached text.
+//! - The text is left alone while a card OS runs (no patch part), while the copy is pinned, and by
+//!   a refresh that read the machine before a reset or a load (see [`WorkCopyState::epoch`]).
+//! - A copy the host loads is kept as the saved text, as given, until a refresh replaces it; it
+//!   seeds the store. Text that does not decode is kept as it is and the error recorded; one of a
+//!   later layout version is pinned too, as this build cannot read it and must not write over it.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use nih_plug::params::persist::PersistentField;
+use vxt_engine::disk::{AudioFile, ProjectFile};
+use vxt_engine::flow::ImportedWave;
+use vxt_engine::synth_state::UserSample;
+use vxt_engine::work_copy::encode_samples;
+use vxt_engine::{PatchPart, SampleFile, WorkCopy, WorkCopyError};
+
+use crate::hub::Hub;
+use crate::state::{decode_base64, encode_base64};
+
+/// Files larger than this are refused before they are read, and never kept: the synth's sample
+/// memory holds about 24 MB, so no sample file this large can fit, even at 24 bits.
+pub(crate) const MAX_SAMPLE_FILE: u64 = 128 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The original files of the user samples SOUNDS imported, by wave number.
+#[derive(Default)]
+pub struct SampleStore {
+    /// In wave number order, one per number.
+    files: Vec<SampleFile>,
+    /// Bumped by every change; never goes back, so a cached encoding of an earlier store is never
+    /// taken for this one.
+    generation: u64,
+}
+
+impl SampleStore {
+    /// Keep `bytes` as the file of sample `number`, replacing any file kept for it. An empty
+    /// `os_name` stands for a name not known yet: the next [`prune`](Self::prune) takes the OS's.
+    /// Returns `false`, keeping nothing, for a file over [`MAX_SAMPLE_FILE`].
+    pub fn insert(&mut self, number: u16, os_name: &str, file_name: &str, bytes: Vec<u8>) -> bool {
+        if bytes.len() as u64 > MAX_SAMPLE_FILE {
+            return false;
+        }
+        let file =
+            SampleFile { number, os_name: os_name.to_owned(), file_name: file_name.to_owned(), edited: false, bytes };
+        match self.files.binary_search_by_key(&number, |f| f.number) {
+            Ok(at) => self.files[at] = file,
+            Err(at) => self.files.insert(at, file),
+        }
+        self.generation += 1;
+        true
+    }
+
+    /// Keep only the files of samples the OS still lists with the same number and name (a file
+    /// with no name yet takes the listed one), each with the OS's edited mark.
+    pub fn prune(&mut self, samples: &[UserSample]) {
+        let mut changed = false;
+        self.files.retain_mut(|f| {
+            let Some(s) = samples.iter().find(|s| s.number == f.number) else {
+                changed = true;
+                return false;
+            };
+            if f.os_name.is_empty() {
+                f.os_name.clone_from(&s.name);
+                changed = true;
+            } else if f.os_name != s.name {
+                changed = true;
+                return false;
+            }
+            if f.edited != s.edited {
+                f.edited = s.edited;
+                changed = true;
+            }
+            true
+        });
+        if changed {
+            self.generation += 1;
+        }
+    }
+
+    /// The samples the OS lists that have no file kept.
+    #[allow(dead_code, reason = "SOUNDS marks the samples the saved copy lacks")]
+    #[must_use]
+    pub fn missing(&self, samples: &[UserSample]) -> Vec<u16> {
+        samples
+            .iter()
+            .filter(|s| !self.files.iter().any(|f| f.number == s.number && (f.os_name.is_empty() || f.os_name == s.name)))
+            .map(|s| s.number)
+            .collect()
+    }
+
+    /// Changes with every change to the files kept.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The files kept, in wave number order.
+    #[allow(dead_code, reason = "the rebuild imports them; the refresher encodes the list itself")]
+    pub fn files(&self) -> impl Iterator<Item = &SampleFile> {
+        self.files.iter()
+    }
+
+    /// Make `files` the files kept (the samples of a copy the host loaded).
+    fn replace(&mut self, mut files: Vec<SampleFile>) {
+        files.sort_by_key(|f| f.number);
+        files.dedup_by_key(|f| f.number);
+        self.files = files;
+        self.generation += 1;
+    }
+}
+
+/// The files a flow request sent, by name, kept with the job until its reply says which sample
+/// each became. Not `Debug`-printed byte by byte.
+#[derive(Default)]
+pub struct SentFiles(Vec<AudioFile>);
+
+impl std::fmt::Debug for SentFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SentFiles({} files)", self.0.len())
+    }
+}
+
+impl SentFiles {
+    /// The audio files of an import, as sent. Files over [`MAX_SAMPLE_FILE`] are left out.
+    #[must_use]
+    pub fn new(files: Vec<AudioFile>) -> Self {
+        Self(files.into_iter().filter(|f| f.bytes.len() as u64 <= MAX_SAMPLE_FILE).collect())
+    }
+
+    /// The audio files in the `Wave` folder of a preset or project folder (the ones the flows
+    /// import), named by the last part of their path, as the flows report and number them.
+    #[must_use]
+    pub fn from_folder(files: &[ProjectFile]) -> Self {
+        Self(
+            files
+                .iter()
+                .filter_map(|f| {
+                    let (dir, name) = f.path.rsplit_once('/')?;
+                    let in_wave = dir.rsplit('/').next().is_some_and(|d| d.eq_ignore_ascii_case("wave"));
+                    let audio = name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ["wav", "aif", "aiff"].iter().any(|x| ext.eq_ignore_ascii_case(x)));
+                    (in_wave && audio && f.bytes.len() as u64 <= MAX_SAMPLE_FILE)
+                        .then(|| AudioFile { name: name.to_owned(), bytes: f.bytes.clone() })
+                })
+                .collect(),
+        )
+    }
+
+    /// The first file named `name`; a second file of the same name is noted and passed over.
+    fn named(&self, name: &str) -> Option<&AudioFile> {
+        let mut matching = self.0.iter().filter(|f| f.name == name);
+        let first = matching.next();
+        if matching.next().is_some() {
+            log::warn!("VXT Emulator: two imported files are named {name}; the first is kept in the work copy");
+        }
+        first
+    }
+}
+
+/// Keep the file of each sample an import or a preset load imported (paired by file name).
+pub fn keep_imported(store: &mut SampleStore, waves: &[ImportedWave], sent: &SentFiles) {
+    for w in waves {
+        if let Some(file) = sent.named(&w.file) {
+            store.insert(w.number, &w.name, &file.name, file.bytes.clone());
+        }
+    }
+}
+
+/// Keep the file of each sample a project load put in sample RAM (`loaded`, by the numbers the
+/// folder's file names give, which a project load keeps). The OS's names are taken at the next
+/// prune.
+pub fn keep_project(store: &mut SampleStore, loaded: &[u16], sent: &SentFiles) {
+    for &number in loaded {
+        let mut matching = sent.0.iter().filter(|f| wave_number(&f.name) == Some(number));
+        if let Some(file) = matching.next() {
+            if matching.next().is_some() {
+                log::warn!("VXT Emulator: two project files are numbered {number:03}; the first is kept in the work copy");
+            }
+            store.insert(number, "", &file.name, file.bytes.clone());
+        }
+    }
+}
+
+/// The wave number a project folder's file name starts with (`226 Pad.wav`), as the OS reads it.
+fn wave_number(name: &str) -> Option<u16> {
+    let digits = name.get(..3)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n >= 1)
+}
+
+/// The samples section of the last store encoded, and the base64 of its tail.
+#[derive(Default)]
+struct SectionCache {
+    /// The store generation `section` was encoded from.
+    generation: Option<u64>,
+    section: Vec<u8>,
+    /// The base64 of `section` from a byte offset (0 to 2) on, for that offset.
+    tail: Option<(usize, String)>,
+}
+
+impl SectionCache {
+    /// The base64 text of `head` followed by the section. Base64 works in three-byte groups, so
+    /// the text is the head's whole groups, one group across the join, and the section's tail
+    /// from where that group ends: only the tail is long, and it is reused while the head's
+    /// length modulo three stays the same.
+    fn join(&mut self, head: &[u8]) -> String {
+        let whole = head.len() - head.len() % 3;
+        let skip = ((3 - head.len() % 3) % 3).min(self.section.len());
+        if self.tail.as_ref().is_none_or(|(at, _)| *at != skip) {
+            self.tail = Some((skip, encode_base64(&self.section[skip..])));
+        }
+        let tail = self.tail.as_ref().map_or("", |(_, t)| t.as_str());
+        let mut across = head[whole..].to_vec();
+        across.extend_from_slice(&self.section[..skip]);
+        let (head, across) = (encode_base64(&head[..whole]), encode_base64(&across));
+        let mut out = String::with_capacity(head.len() + across.len() + tail.len());
+        out.push_str(&head);
+        out.push_str(&across);
+        out.push_str(tail);
+        out
+    }
+}
+
+/// The work copy's state, held by the hub: the store, the saved text, the pin, and the copy the
+/// host loaded.
+#[derive(Default)]
+pub struct WorkCopyState {
+    store: Mutex<SampleStore>,
+    /// The text the field saves; shared, so a save takes it without copying.
+    text: Mutex<Arc<String>>,
+    pinned: AtomicBool,
+    /// Bumped by every clear and load: a refresh that began before keeps nothing.
+    epoch: AtomicU64,
+    /// The copy the host loaded, for the rebuild.
+    offered: Mutex<Option<WorkCopy>>,
+    /// Why the text the host loaded could not be read.
+    error: Mutex<Option<String>>,
+    section: Mutex<SectionCache>,
+    #[cfg(test)]
+    record_encodes: AtomicU64,
+    #[cfg(test)]
+    section_encodes: AtomicU64,
+}
+
+impl WorkCopyState {
+    /// The saved text (empty for no copy). Only clones a pointer.
+    #[must_use]
+    pub fn text(&self) -> Arc<String> {
+        Arc::clone(&lock(&self.text))
+    }
+
+    /// Read before a refresh asks for the machine; given back to [`refreshed`](Self::refreshed).
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pinned(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pin(&self, pinned: bool) {
+        self.pinned.store(pinned, Ordering::Release);
+    }
+
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut SampleStore) -> R) -> R {
+        f(&mut lock(&self.store))
+    }
+
+    pub(crate) fn offered(&self) -> Option<WorkCopy> {
+        lock(&self.offered).clone()
+    }
+
+    pub(crate) fn error(&self) -> Option<String> {
+        lock(&self.error).clone()
+    }
+
+    /// No copy and no files: what Reset to factory and an empty field leave.
+    pub(crate) fn clear(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        lock(&self.store).replace(Vec::new());
+        *lock(&self.text) = Arc::new(String::new());
+        *lock(&self.offered) = None;
+        *lock(&self.error) = None;
+        self.pin(false);
+    }
+
+    /// The host loaded `copy`: its samples become the store, and it is kept for the rebuild.
+    pub(crate) fn offer(&self, copy: WorkCopy) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        lock(&self.store).replace(copy.samples.clone());
+        *lock(&self.offered) = Some(copy);
+        *lock(&self.error) = None;
+        self.pin(false);
+    }
+
+    /// Text the host loaded, saved again as given.
+    fn keep_text(&self, text: String) {
+        *lock(&self.text) = Arc::new(text);
+    }
+
+    /// The host's text could not be read: kept as it is, with why. A later version is pinned.
+    fn keep_unreadable(&self, text: String, error: &str, pin: bool) {
+        self.clear();
+        self.keep_text(text);
+        *lock(&self.error) = Some(error.to_owned());
+        self.pin(pin);
+    }
+
+    /// After a capture: with the V-Synth OS's patch part, prune the store to its samples and make
+    /// the record the saved text, unless the copy is pinned or was cleared or loaded since
+    /// `epoch`. Runs on the refresher, never on a host callback. Returns whether the text changed.
+    pub(crate) fn refreshed(&self, part: Option<&PatchPart>, vsynth: bool, epoch: u64) -> bool {
+        let Some(part) = part.filter(|_| vsynth) else { return false };
+        if self.pinned() || self.epoch() != epoch {
+            return false;
+        }
+        let head = WorkCopy {
+            current_patch: part.current_patch,
+            edit_buffer: part.edit_buffer,
+            edited: part.edited,
+            project_saved: part.project_saved,
+            slots: part.slots.clone(),
+            samples: Vec::new(),
+        }
+        .encode_patch_part();
+        let mut section = lock(&self.section);
+        {
+            let mut store = lock(&self.store);
+            store.prune(&part.samples);
+            if section.generation != Some(store.generation()) {
+                section.section = encode_samples(&store.files);
+                section.generation = Some(store.generation());
+                section.tail = None;
+                #[cfg(test)]
+                self.section_encodes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let text = Arc::new(section.join(&head));
+        drop(section);
+        #[cfg(test)]
+        self.record_encodes.fetch_add(1, Ordering::Relaxed);
+        let mut saved = lock(&self.text);
+        // Checked again under the text's lock: a clear or load between keeps its text.
+        if self.pinned() || self.epoch() != epoch {
+            return false;
+        }
+        *saved = text;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_encodes(&self) -> u64 {
+        self.record_encodes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn section_encodes(&self) -> u64 {
+        self.section_encodes.load(Ordering::Relaxed)
+    }
+}
+
+/// The persisted `work-copy` field: base64 text of the work copy (empty for none). See the
+/// module docs.
+pub struct WorkCopyField {
+    hub: Arc<Hub>,
+}
+
+impl WorkCopyField {
+    #[must_use]
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self { hub }
+    }
+}
+
+impl PersistentField<'_, String> for WorkCopyField {
+    fn set(&self, text: String) {
+        if text.trim().is_empty() {
+            self.hub.clear_work_copy();
+            return;
+        }
+        let decoded = decode_base64(&text)
+            .map_err(|e| (format!("the saved work copy is not valid base64: {e}"), false))
+            .and_then(|bytes| {
+                WorkCopy::decode(&bytes).map_err(|e| (e.to_string(), matches!(e, WorkCopyError::UnknownVersion(_))))
+            });
+        match decoded {
+            Ok(copy) => {
+                self.hub.offer_work_copy(copy);
+                self.hub.work.keep_text(text);
+            }
+            Err((error, later)) => {
+                log::warn!("VXT Emulator: {error}; it is kept as it is");
+                self.hub.work.keep_unreadable(text, &error, later);
+            }
+        }
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&String) -> R,
+    {
+        // Never waits: the text was encoded by the refresher.
+        let text = self.hub.work_copy_text();
+        f(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use nih_plug::params::persist::PersistentField;
+    use vxt_engine::p00::BODY_LEN;
+    use vxt_engine::synth_state::UserSample;
+    use vxt_engine::{CardMode, PatchPart, WorkCopy};
+
+    use crate::hub::Hub;
+    use crate::state::{decode_base64, encode_base64};
+
+    fn listed(number: u16, name: &str) -> UserSample {
+        UserSample { number, name: name.into(), edited: false, bytes: 0 }
+    }
+
+    fn part(current_patch: u16, samples: Vec<UserSample>) -> PatchPart {
+        PatchPart {
+            current_patch,
+            edit_buffer: [3; BODY_LEN],
+            edited: true,
+            project_saved: false,
+            slots: vec![(7, [9; BODY_LEN])],
+            samples,
+        }
+    }
+
+    fn numbers(store: &SampleStore) -> Vec<u16> {
+        store.files().map(|f| f.number).collect()
+    }
+
+    fn saved(hub: &Hub) -> WorkCopy {
+        WorkCopy::decode(&decode_base64(&hub.work_copy_text()).expect("base64")).expect("a work copy")
+    }
+
+    #[test]
+    fn prune_drops_deleted_and_renumbered_samples() {
+        let mut store = SampleStore::default();
+        store.insert(225, "Pad", "pad.wav", vec![1; 10]);
+        store.insert(226, "Kick", "kick.wav", vec![2; 10]);
+        store.prune(&[listed(225, "Pad"), listed(226, "Snare")]);
+        assert_eq!(numbers(&store), [225]);
+        store.prune(&[]);
+        assert_eq!(numbers(&store), [] as [u16; 0], "a deleted sample drops out");
+    }
+
+    #[test]
+    fn a_reused_number_replaces_the_file() {
+        let mut store = SampleStore::default();
+        store.insert(225, "Pad", "pad.wav", vec![1; 10]);
+        store.insert(225, "Pad", "pad 2.wav", vec![2; 20]);
+        let files: Vec<_> = store.files().collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes, vec![2; 20]);
+        assert_eq!(files[0].file_name, "pad 2.wav");
+    }
+
+    #[test]
+    fn files_over_the_limit_are_not_stored() {
+        let mut store = SampleStore::default();
+        let before = store.generation();
+        // Zeroed pages: the allocator maps them without touching them.
+        assert!(!store.insert(225, "Big", "big.wav", vec![0; usize::try_from(MAX_SAMPLE_FILE).expect("fits") + 1]));
+        assert_eq!(store.files().count(), 0);
+        assert_eq!(store.generation(), before, "nothing changed");
+        assert!(store.insert(225, "Small", "small.wav", vec![0; 16]));
+    }
+
+    /// A project load's samples are kept before the OS's name is known: the next prune names them
+    /// from the OS's list, and lists what has no file.
+    #[test]
+    fn an_unnamed_file_takes_the_os_name_at_the_next_prune() {
+        let mut store = SampleStore::default();
+        store.insert(300, "", "300 Bell.wav", vec![1; 4]);
+        assert_eq!(store.missing(&[listed(300, "Bell"), listed(301, "Rec")]), [301]);
+        store.prune(&[listed(300, "Bell"), listed(301, "Rec")]);
+        assert_eq!(store.files().next().map(|f| f.os_name.as_str()), Some("Bell"));
+        store.prune(&[listed(300, "Other")]);
+        assert_eq!(store.files().count(), 0, "named now, so another sample at its number replaces it");
+    }
+
+    #[test]
+    fn the_samples_follow_the_os_edited_mark() {
+        let mut store = SampleStore::default();
+        store.insert(225, "Pad", "pad.wav", vec![1; 4]);
+        let before = store.generation();
+        store.prune(&[UserSample { edited: true, ..listed(225, "Pad") }]);
+        assert!(store.files().next().expect("kept").edited);
+        assert!(store.generation() > before, "a change of the mark is a change");
+        let marked = store.generation();
+        store.prune(&[UserSample { edited: true, ..listed(225, "Pad") }]);
+        assert_eq!(store.generation(), marked, "the same list changes nothing");
+    }
+
+    #[test]
+    fn the_field_returns_cached_text_without_encoding() {
+        let hub = Arc::new(Hub::new());
+        let field = WorkCopyField::new(Arc::clone(&hub));
+        assert_eq!(field.map(String::clone), "", "no copy before the first refresh");
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![5; 33]));
+        hub.keep_work_copy(Some(&part(4, vec![listed(225, "Pad")])), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(hub.work.record_encodes(), 1);
+        let first = field.map(String::clone);
+        let second = field.map(String::clone);
+        assert_eq!(hub.work.record_encodes(), 1, "map serves the cached text");
+        assert_eq!(first, second);
+        let copy = saved(&hub);
+        assert_eq!(copy.current_patch, 4);
+        assert_eq!(copy.slots, vec![(7, [9; BODY_LEN])]);
+        assert_eq!(copy.samples.len(), 1);
+        assert_eq!(copy.samples[0].bytes, vec![5; 33]);
+        hub.stop();
+    }
+
+    #[test]
+    fn the_samples_section_is_encoded_only_when_the_store_changes() {
+        let hub = Arc::new(Hub::new());
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![5; 33]));
+        let listing = vec![listed(225, "Pad"), listed(226, "Kick")];
+        // Patch parts of every length modulo three, so the text is joined at each offset.
+        for (i, slots) in [0usize, 1, 2, 3, 0].into_iter().enumerate() {
+            let mut p = part(u16::try_from(i).expect("small"), listing.clone());
+            p.slots = (0..slots).map(|s| (u16::try_from(s).expect("small"), [1; BODY_LEN])).collect();
+            hub.keep_work_copy(Some(&p), CardMode::VSynth, hub.work.epoch());
+            assert_eq!(hub.work.section_encodes(), 1, "refresh {i}: the store did not change");
+            let copy = saved(&hub);
+            assert_eq!(copy.slots.len(), slots);
+            assert_eq!(*hub.work_copy_text(), encode_base64(&copy.encode()), "the joined text is the record's");
+        }
+        hub.with_sample_store(|s| s.insert(226, "Kick", "kick.wav", vec![6; 7]));
+        hub.keep_work_copy(Some(&part(1, listing)), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(hub.work.section_encodes(), 2, "an import changes the store");
+        assert_eq!(saved(&hub).samples.len(), 2);
+        hub.stop();
+    }
+
+    #[test]
+    fn a_pinned_copy_is_not_overwritten_by_a_refresh() {
+        let hub = Arc::new(Hub::new());
+        hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch());
+        let kept = hub.work_copy_text();
+        hub.pin_work_copy(true);
+        assert!(hub.work_copy_pinned());
+        hub.keep_work_copy(Some(&part(2, Vec::new())), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(hub.work_copy_text(), kept);
+        hub.pin_work_copy(false);
+        hub.keep_work_copy(Some(&part(3, Vec::new())), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(saved(&hub).current_patch, 3);
+        hub.stop();
+    }
+
+    #[test]
+    fn a_card_os_refresh_leaves_the_copy() {
+        let hub = Arc::new(Hub::new());
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![5; 33]));
+        hub.keep_work_copy(Some(&part(1, vec![listed(225, "Pad")])), CardMode::VSynth, hub.work.epoch());
+        let kept = hub.work_copy_text();
+        let generation = hub.with_sample_store(|s| s.generation());
+        // The engine reads no patch part on a card OS.
+        hub.keep_work_copy(None, CardMode::VSynth, hub.work.epoch());
+        hub.keep_work_copy(None, CardMode::Vc1, hub.work.epoch());
+        // A part, but the engine runs a card.
+        hub.keep_work_copy(Some(&part(2, Vec::new())), CardMode::Vc2, hub.work.epoch());
+        assert_eq!(hub.work_copy_text(), kept);
+        assert_eq!(hub.with_sample_store(|s| s.generation()), generation, "the store is not pruned either");
+        hub.stop();
+    }
+
+    #[test]
+    fn reset_clears_the_copy_and_the_store() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![5; 33]));
+        hub.keep_work_copy(Some(&part(1, vec![listed(225, "Pad")])), CardMode::VSynth, hub.work.epoch());
+        hub.pin_work_copy(true);
+        assert!(!hub.work_copy_text().is_empty());
+        assert!(hub.reset_to_factory());
+        assert_eq!(*hub.work_copy_text(), "");
+        assert!(!hub.work_copy_pinned());
+        assert_eq!(hub.with_sample_store(|s| s.files().count()), 0);
+        hub.stop();
+    }
+
+    /// A refresh that read the machine before a reset (or a load) does not put its copy back.
+    #[test]
+    fn a_refresh_begun_before_a_clear_is_dropped() {
+        let hub = Arc::new(Hub::new());
+        let epoch = hub.work.epoch();
+        hub.clear_work_copy();
+        hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, epoch);
+        assert_eq!(*hub.work_copy_text(), "");
+        hub.stop();
+    }
+
+    /// The host's copy is the saved text, as given, until a refresh replaces it; its samples seed
+    /// the store, so a refresh after a restored delta keeps their files.
+    #[test]
+    fn a_copy_from_the_host_is_kept_and_seeds_the_store() {
+        let hub = Arc::new(Hub::new());
+        let field = WorkCopyField::new(Arc::clone(&hub));
+        hub.with_sample_store(|s| s.insert(400, "Old", "old.wav", vec![1; 3]));
+        let copy = WorkCopy {
+            current_patch: 9,
+            edit_buffer: [1; BODY_LEN],
+            edited: false,
+            project_saved: true,
+            slots: Vec::new(),
+            samples: vec![vxt_engine::SampleFile {
+                number: 225,
+                os_name: "Pad".into(),
+                file_name: "pad.wav".into(),
+                edited: false,
+                bytes: vec![8; 12],
+            }],
+        };
+        let text = encode_base64(&copy.encode());
+        field.set(text.clone());
+        assert_eq!(field.map(String::clone), text);
+        assert_eq!(hub.with_sample_store(|s| numbers(s)), [225], "the store is the copy's");
+        assert_eq!(hub.offered_work_copy().as_ref(), Some(&copy));
+        assert_eq!(hub.work_copy_error(), None);
+        hub.keep_work_copy(Some(&part(9, vec![listed(225, "Pad")])), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(saved(&hub).samples, copy.samples, "the refresh keeps the file");
+
+        field.set(String::new());
+        assert_eq!(field.map(String::clone), "");
+        assert_eq!(hub.with_sample_store(|s| s.files().count()), 0);
+        assert_eq!(hub.offered_work_copy(), None);
+        hub.stop();
+    }
+
+    /// Text that does not decode is kept as it is and the error is recorded; a copy of a later
+    /// version is also pinned, so this build never writes over what it cannot read.
+    #[test]
+    fn an_unreadable_copy_is_kept_as_text() {
+        let hub = Arc::new(Hub::new());
+        let field = WorkCopyField::new(Arc::clone(&hub));
+        field.set("not base64!".into());
+        assert_eq!(field.map(String::clone), "not base64!");
+        assert!(hub.work_copy_error().is_some());
+        assert!(!hub.work_copy_pinned(), "damaged: the next refresh may replace it");
+        hub.keep_work_copy(Some(&part(1, Vec::new())), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(saved(&hub).current_patch, 1);
+
+        let mut later = WorkCopy::decode(&decode_base64(&hub.work_copy_text()).expect("base64")).expect("copy").encode();
+        later[4..6].copy_from_slice(&(vxt_engine::WORK_COPY_VERSION + 1).to_le_bytes());
+        let text = encode_base64(&later);
+        field.set(text.clone());
+        assert!(hub.work_copy_error().is_some());
+        assert!(hub.work_copy_pinned(), "a later version is kept whatever this build reads");
+        hub.keep_work_copy(Some(&part(2, Vec::new())), CardMode::VSynth, hub.work.epoch());
+        assert_eq!(field.map(String::clone), text);
+        hub.stop();
+    }
+
+    /// A project saved before the field existed has no `work-copy`, so its `set` never comes: the
+    /// `machine-state` field, which sorts before it, drops the copy the instance had.
+    #[test]
+    fn a_loaded_state_without_a_copy_drops_the_old_one() {
+        let hub = Arc::new(Hub::new());
+        hub.with_sample_store(|s| s.insert(225, "Pad", "pad.wav", vec![5; 33]));
+        hub.keep_work_copy(Some(&part(1, vec![listed(225, "Pad")])), CardMode::VSynth, hub.work.epoch());
+        crate::state::MachineState::new(Arc::clone(&hub)).set(String::new());
+        assert_eq!(*hub.work_copy_text(), "");
+        assert_eq!(hub.with_sample_store(|s| s.files().count()), 0);
+        hub.stop();
+    }
+
+    fn audio(name: &str, byte: u8) -> AudioFile {
+        AudioFile { name: name.into(), bytes: vec![byte; 4] }
+    }
+
+    fn wave(file: &str, number: u16, name: &str) -> ImportedWave {
+        ImportedWave { file: file.into(), staged: number, number, name: name.into(), from: None }
+    }
+
+    #[test]
+    fn imported_waves_are_paired_with_the_files_sent_by_name() {
+        let mut store = SampleStore::default();
+        let sent = SentFiles::new(vec![audio("a.wav", 1), audio("b.wav", 2), audio("b.wav", 3)]);
+        keep_imported(&mut store, &[wave("b.wav", 226, "b"), wave("a.wav", 225, "a"), wave("c.wav", 227, "c")], &sent);
+        let files: Vec<_> = store.files().map(|f| (f.number, f.os_name.as_str(), f.file_name.as_str(), f.bytes[0])).collect();
+        assert_eq!(files, [(225, "a", "a.wav", 1), (226, "b", "b.wav", 2)], "an ambiguous name keeps the first file");
+    }
+
+    #[test]
+    fn a_folders_samples_are_named_by_their_last_path_part() {
+        let files = vec![
+            ProjectFile { path: "Song/Patch/001 Lead.p00".into(), bytes: vec![0; 4] },
+            ProjectFile { path: "Song/Wave/226 Pad.wav".into(), bytes: vec![7; 4] },
+            ProjectFile { path: "Song/Wave/227 Hit.AIF".into(), bytes: vec![8; 4] },
+            ProjectFile { path: "Song/226 Pad.wav".into(), bytes: vec![9; 4] },
+            ProjectFile { path: "Song/Other/228 Pad.wav".into(), bytes: vec![9; 4] },
+        ];
+        let sent = SentFiles::from_folder(&files);
+        let mut store = SampleStore::default();
+        keep_imported(&mut store, &[wave("226 Pad.wav", 300, "Pad")], &sent);
+        assert_eq!(store.files().map(|f| (f.number, f.bytes[0])).collect::<Vec<_>>(), [(300, 7)]);
+
+        let mut store = SampleStore::default();
+        keep_project(&mut store, &[226, 227], &sent);
+        let kept: Vec<_> = store.files().map(|f| (f.number, f.os_name.as_str(), f.file_name.as_str(), f.bytes[0])).collect();
+        assert_eq!(kept, [(226, "", "226 Pad.wav", 7), (227, "", "227 Hit.AIF", 8)], "named at the next prune");
+    }
+}

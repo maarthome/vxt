@@ -75,13 +75,21 @@ impl fmt::Display for WorkCopyError {
 impl std::error::Error for WorkCopyError {}
 
 impl WorkCopy {
-    /// The record as bytes.
+    /// The record as bytes: [`encode_patch_part`](Self::encode_patch_part) followed by
+    /// [`encode_samples`] of the samples.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            16 + BODY_LEN * (1 + self.slots.len())
-                + self.samples.iter().map(|s| 24 + s.os_name.len() + s.file_name.len() + s.bytes.len()).sum::<usize>(),
-        );
+        let mut out = self.encode_patch_part();
+        out.extend_from_slice(&encode_samples(&self.samples));
+        out
+    }
+
+    /// The record up to its samples section, which `self.samples` is left out of. Followed by any
+    /// [`encode_samples`] output, the bytes are a whole record: the samples, by far the largest
+    /// part and rarely changed, can be encoded once and joined to each new patch part.
+    #[must_use]
+    pub fn encode_patch_part(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + BODY_LEN * (1 + self.slots.len()) + 2 * self.slots.len());
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&WORK_COPY_VERSION.to_le_bytes());
         out.extend_from_slice(&self.current_patch.to_le_bytes());
@@ -92,15 +100,6 @@ impl WorkCopy {
         for (slot, body) in &self.slots {
             out.extend_from_slice(&slot.to_le_bytes());
             out.extend_from_slice(body);
-        }
-        // The samples section: a count, then the entries. Self-contained so it can be encoded apart.
-        put_len(&mut out, self.samples.len());
-        for s in &self.samples {
-            out.extend_from_slice(&s.number.to_le_bytes());
-            out.push(u8::from(s.edited));
-            put_bytes(&mut out, s.os_name.as_bytes());
-            put_bytes(&mut out, s.file_name.as_bytes());
-            put_bytes(&mut out, &s.bytes);
         }
         out
     }
@@ -154,6 +153,23 @@ impl WorkCopy {
         }
         Ok(Self { current_patch, edit_buffer, edited, project_saved, slots, samples })
     }
+}
+
+/// The samples section of a record: a count, then the entries. Self-contained, so it can be encoded
+/// apart and joined to a [`WorkCopy::encode_patch_part`].
+#[must_use]
+pub fn encode_samples(samples: &[SampleFile]) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(4 + samples.iter().map(|s| 15 + s.os_name.len() + s.file_name.len() + s.bytes.len()).sum::<usize>());
+    put_len(&mut out, samples.len());
+    for s in samples {
+        out.extend_from_slice(&s.number.to_le_bytes());
+        out.push(u8::from(s.edited));
+        put_bytes(&mut out, s.os_name.as_bytes());
+        put_bytes(&mut out, s.file_name.as_bytes());
+        put_bytes(&mut out, &s.bytes);
+    }
+    out
 }
 
 /// Append a length as the u32 the layout uses.
@@ -245,6 +261,17 @@ mod tests {
     fn a_copy_round_trips() {
         let c = sample();
         assert_eq!(WorkCopy::decode(&c.encode()), Ok(c));
+    }
+
+    /// The patch part and a samples section encoded apart, and joined, are the record.
+    #[test]
+    fn a_split_encoding_decodes_as_the_whole() {
+        let c = sample();
+        let mut split = WorkCopy { samples: Vec::new(), ..c.clone() }.encode_patch_part();
+        split.extend_from_slice(&encode_samples(&c.samples));
+        assert_eq!(split, c.encode());
+        assert_eq!(WorkCopy::decode(&split), WorkCopy::decode(&c.encode()));
+        assert_eq!(WorkCopy::decode(&split), Ok(c));
     }
 
     #[test]

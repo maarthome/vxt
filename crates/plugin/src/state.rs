@@ -85,6 +85,10 @@ impl MachineState {
 
 impl PersistentField<'_, String> for MachineState {
     fn set(&self, text: String) {
+        // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
+        // one, so the project's copy, if it has one, is set next; a project saved before that
+        // field existed has none, and must not keep this instance's.
+        self.hub.clear_work_copy();
         match decode_base64(&text) {
             Ok(delta) if delta.is_empty() => {
                 // No delta, but the card was restored just before (`card` sorts before this field:
@@ -439,15 +443,22 @@ impl Hub {
         self.saved.text()
     }
 
-    /// Ask the running engine for a fresh delta within `timeout` and keep it as the newest. Blocks
-    /// for up to `timeout`, so only the refresher and the flush helper call it, never a host callback.
+    /// Ask the running engine for a fresh delta within `timeout` and keep it as the newest, with the
+    /// work copy read from the same capture (see `work_copy`). Blocks for up to `timeout`, so only
+    /// the refresher and the flush helper call it, never a host callback.
     pub(crate) fn take_delta(&self, timeout: Duration) -> Refresh {
         let Some(requester) = self.ready_requester() else {
             return Refresh::NotReady;
         };
-        match requester.request_timed(timeout) {
-            Ok((delta, timing)) => {
+        // Read before the capture: a reset or a load after it keeps its work copy.
+        let epoch = self.work.epoch();
+        match requester.request_work(timeout) {
+            Ok((delta, timing, part)) => {
                 self.saved.store(&delta);
+                // The work copy of the same moment; left as it is on a card OS.
+                if let Some(card) = self.engine_card() {
+                    self.keep_work_copy(part.as_ref(), card, epoch);
+                }
                 Refresh::Taken(timing)
             }
             // Not a failure: the last delta is the one to keep while a flow runs.
