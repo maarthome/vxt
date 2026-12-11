@@ -967,3 +967,37 @@ fn xt_vc2_card_reads_its_patch_names() {
 fn xt_vc1_card_reads_its_patch_names_without_audio() {
     card_reads_its_patch_names(vxt_engine::CardMode::Vc1, "vc1-names-idle", false);
 }
+
+/// A host that pulls audio faster than the machine makes it (a slow computer, many instances, a
+/// test that drains the port flat out) gets underruns, but its panel and MIDI messages are still
+/// taken, and so the disk and flows still advance: the worker serves its queues between bursts of
+/// production however far behind it is. Before, it served them only once the ring reached its
+/// fill again, so a starved engine took none for as long as the underruns lasted.
+#[test]
+fn a_starved_engine_still_takes_panel_messages() {
+    let Some((engine, mut audio)) = start_xt("starved") else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Drain the port as fast as it gives frames: no machine keeps up.
+        scope.spawn(|| {
+            let mut block = vec![[0.0f32; 2]; 4096];
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = audio.pop_frames(&mut block);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        // Channel 1 volume: harmless, and counted in `sysex_queued` until it is on the wire.
+        assert!(engine.send_midi_raw(vec![0xB0, 0x07, 100]));
+        let sent = Instant::now();
+        while engine.sysex_queued() > 0 && sent.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let waited = sent.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(engine.sysex_queued(), 0, "the message was never taken while the engine was starved");
+        assert!(waited < Duration::from_secs(1), "the message waited {waited:?}");
+    });
+}

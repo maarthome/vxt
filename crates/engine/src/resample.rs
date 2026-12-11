@@ -46,30 +46,28 @@ fn converter(from: f64, to: f64) -> Result<Box<dyn Resampler<f32> + Send>, Strin
     Ok(Box::new(sinc))
 }
 
-/// How far `HostResampler::stamp_lead` puts the stamps ahead of what the host hears once the
-/// converter runs steadily, in host frames: the most engine frames the converter holds between
-/// blocks of `block` frames (its queued output and the input it keeps). It depends on how the
-/// converter splits its calls, so it is found by running one of the same kind on two seconds of
-/// silence. Allocates; runs once, outside the audio thread.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    reason = "frame counts of two seconds"
-)]
-fn steady_lead(host_rate: f64, block: usize) -> Result<usize, String> {
+/// The most engine frames the converter can hold between two host blocks of any size (its queued
+/// output and the input it keeps), which is how far `HostResampler::stamp_lead` puts the stamps
+/// ahead of what the host hears. Blocks of one frame are the worst case: each converter call then
+/// starts with nothing queued, so all its output but one frame is still held at the next block.
+/// The call pattern repeats, so a second of it covers every phase. It depends on how the converter
+/// splits its calls, so it is found by running one of the same kind on silence. Allocates; runs
+/// once, outside the audio thread.
+#[allow(clippy::cast_precision_loss, reason = "frame counts of a second")]
+fn worst_hold(host_rate: f64) -> Result<f64, String> {
     let mut conv = converter(ENGINE_RATE, host_rate)?;
     let (max_in, max_out) = (conv.input_frames_max(), conv.output_frames_max());
     let input = vec![0.0f32; 2 * max_in];
     let mut output = vec![0.0f32; 2 * max_out];
-    let block = block.max(1);
     let (mut consumed, mut queued, mut rendered) = (0usize, 0usize, 0usize);
-    let mut ahead = 0.0f64;
-    for _ in 0..(2.0 * host_rate / block as f64).ceil() as usize {
-        ahead = ahead.max(consumed as f64 - rendered as f64 * ENGINE_RATE / host_rate);
-        // As `render`: whole calls until a block is queued (a few calls at most).
+    let mut hold = 0.0f64;
+    let frames = host_rate.ceil();
+    let mut n = 0.0;
+    while n < frames {
+        hold = hold.max(consumed as f64 - rendered as f64 * ENGINE_RATE / host_rate);
+        // As `render` with a block of one frame: whole calls until a frame is queued.
         for _ in 0..64 {
-            if queued >= block {
+            if queued > 0 {
                 break;
             }
             let need = conv.input_frames_next();
@@ -78,14 +76,15 @@ fn steady_lead(host_rate: f64, block: usize) -> Result<usize, String> {
             else {
                 break;
             };
-            let Ok((_, frames)) = conv.process_into_buffer(&i, &mut o, None) else { break };
+            let Ok((_, out)) = conv.process_into_buffer(&i, &mut o, None) else { break };
             consumed += need;
-            queued += frames;
+            queued += out;
         }
-        queued = queued.saturating_sub(block);
-        rendered += block;
+        queued = queued.saturating_sub(1);
+        rendered += 1;
+        n += 1.0;
     }
-    Ok((ahead * host_rate / ENGINE_RATE).ceil() as usize)
+    Ok(hold)
 }
 
 /// Converts engine frames to the host sample rate.
@@ -115,6 +114,8 @@ pub struct HostResampler {
     last_base: f64,
     /// How far the stamps run ahead of what the host hears, in host frames (see `lead_frames`).
     lead: usize,
+    /// `lead` in engine frames: the least `d_max` that `stamp_lead` uses.
+    lead_engine: f64,
 }
 
 impl HostResampler {
@@ -124,7 +125,14 @@ impl HostResampler {
     /// # Errors
     /// Fails if `rubato` rejects the rate pair.
     pub fn new(host_rate: f64, max_block: usize) -> Result<Self, String> {
-        let lead = steady_lead(host_rate, max_block)?;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a converter holds a few hundred frames"
+        )]
+        let lead = (worst_hold(host_rate)? * host_rate / ENGINE_RATE).ceil() as usize;
+        #[allow(clippy::cast_precision_loss, reason = "a few hundred frames")]
+        let lead_engine = lead as f64 * ENGINE_RATE / host_rate;
         let inner = converter(ENGINE_RATE, host_rate)?;
         let max_in = inner.input_frames_max();
         let max_out = inner.output_frames_max();
@@ -141,6 +149,7 @@ impl HostResampler {
             last_heard: 0.0,
             last_base: 0.0,
             lead,
+            lead_engine,
         })
     }
 
@@ -173,7 +182,10 @@ impl HostResampler {
     /// `consumed()` does not count). Let `d = consumed - heard`. It is bounded, but it sawtooths.
     /// The stamp base is `heard + d_max`, where `d_max` is a running maximum of `d`: it never falls
     /// behind `consumed`, and it moves with `heard`. `d_max` also decays by one engine frame per
-    /// second of heard audio, as a safety net, so a lead left by a transient shrinks slowly.
+    /// second of heard audio, as a safety net, so a lead left by a transient shrinks slowly. It is
+    /// never below the most the converter can hold (`lead_frames`, found for blocks of any size),
+    /// so with whatever blocks the host sends the stamps run exactly `lead_frames` ahead of what
+    /// the host hears, which is what the plugin reports.
     /// The base is `round(heard + d_max)`, held at its last value if that would go back (`heard`
     /// steps back by whole converter calls during an underrun). The lead is `base - consumed`,
     /// clamped at 0. After a port switch (see `new_port`) the state starts again.
@@ -186,7 +198,7 @@ impl HostResampler {
         let d = consumed as f64 - heard;
         let progressed = (heard - self.last_heard).max(0.0);
         self.last_heard = heard;
-        self.d_max = (self.d_max - progressed / ENGINE_RATE).max(d);
+        self.d_max = (self.d_max - progressed / ENGINE_RATE).max(d).max(self.lead_engine);
         #[allow(clippy::cast_precision_loss, reason = "frame counts stay far below 2^53")]
         // `heard` steps back by whole converter calls during an underrun, so the base is held.
         let base = (heard + self.d_max).round().max(self.last_base);
@@ -203,8 +215,9 @@ impl HostResampler {
     }
 
     /// Host frames that notes are heard later by, beyond the fill and [`delay_frames`]: the stamp
-    /// base runs ahead of what the host hears by the most engine frames the converter holds (see
-    /// `stamp_lead`), so that no stamp falls behind the machine. Part of the latency to report.
+    /// base runs ahead of what the host hears by the most engine frames the converter can hold, for
+    /// blocks of any size (see `stamp_lead`), so that no stamp falls behind the machine. Part of the
+    /// latency to report.
     ///
     /// [`delay_frames`]: Self::delay_frames
     #[must_use]
@@ -445,28 +458,51 @@ mod tests {
         consumed[warm..].iter().zip(&lead[warm..]).map(|(&c, &l)| (c + l) as i64).collect()
     }
 
-    /// The stamp base runs ahead of what the host hears by the lead the converter was built with.
+    /// The stamp base runs ahead of what the host hears by exactly the lead the plugin reports,
+    /// whatever blocks the host sends: built for one block size, run with others and with blocks
+    /// that change every call.
     #[test]
     #[allow(clippy::cast_precision_loss, reason = "frame counts in a test")]
-    fn the_lead_frames_are_how_far_the_stamps_run_ahead_of_the_host() {
-        for (rate, block) in [(48_000.0, 128), (48_000.0, 512), (96_000.0, 256), (47_999.5, 128), (88_200.0, 1024)] {
+    fn the_stamps_run_the_reported_lead_ahead_with_any_blocks() {
+        let varying = [512usize, 333, 179, 1, 64, 960, 7, 256];
+        let cases: [(f64, usize, &[usize]); 9] = [
+            (48_000.0, 512, &[128]),
+            (48_000.0, 128, &[512]),
+            (48_000.0, 960, &varying),
+            (88_200.0, 512, &[128]),
+            (88_200.0, 512, &[1]),
+            (96_000.0, 4096, &[64]),
+            (96_000.0, 1024, &varying),
+            (47_999.5, 512, &varying),
+            (44_100.5, 128, &[1, 2, 3]),
+        ];
+        for (rate, built, blocks) in cases {
             let (mut port, mut tx) = AudioPort::detached(1 << 20);
             for _ in 0..(1 << 20) - 1 {
                 let _ = tx.push([0.0, 0.0]);
             }
-            let mut r = HostResampler::new(rate, block).expect("host rate");
-            let mut out = vec![[0.0f32; 2]; block];
-            let mut ahead = 0.0f64;
-            // Ten seconds, well within the frames queued: the port is never short.
-            for _ in 0..(10.0 * rate / block as f64) as usize {
+            let mut r = HostResampler::new(rate, built).expect("host rate");
+            let mut out = vec![[0.0f32; 2]; 960];
+            let want = r.lead_frames() as f64 * ENGINE_RATE / rate;
+            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+            let mut host = 0usize;
+            let mut i = 0usize;
+            // Five seconds, well within the frames queued: the port is never short.
+            while (host as f64) < 5.0 * rate {
+                let block = blocks[i % blocks.len()];
                 let c = port.consumed();
                 let lead = r.stamp_lead(c);
-                ahead = ahead.max((c + lead) as f64 - r.heard());
-                r.render(&mut port, &mut out);
+                let ahead = (c + lead) as f64 - r.heard();
+                lo = lo.min(ahead);
+                hi = hi.max(ahead);
+                r.render(&mut port, &mut out[..block]);
+                host += block;
+                i += 1;
             }
-            let reported = r.lead_frames() as f64 * ENGINE_RATE / rate;
-            assert!(ahead <= reported + 1.0, "{rate} Hz, {block}: stamps {ahead:.1} ahead, reported {reported:.1}");
-            assert!(ahead >= reported - 3.0, "{rate} Hz, {block}: stamps {ahead:.1} ahead, reported {reported:.1}");
+            assert!(
+                lo >= want - 1.0 && hi <= want + 1.0,
+                "{rate} Hz built for {built}, blocks {blocks:?}: stamps {lo:.1}..{hi:.1} ahead, reported {want:.1}"
+            );
         }
     }
 

@@ -41,6 +41,11 @@ const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
 const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
+/// The longest the worker produces audio without a pass of its main loop, which takes the panel's
+/// and the host's messages and moves the disk and the flows on. A host that pulls faster than the
+/// machine runs keeps the ring short of its fill, so without this limit nothing was served for as
+/// long as the underruns lasted, and a disk operation ran out of time waiting.
+const SERVE_EVERY: Duration = Duration::from_millis(5);
 /// Framebuffer publishing interval (~60 Hz for snappy HD & LCD responsiveness).
 const FB_INTERVAL: Duration = Duration::from_millis(16);
 /// How often the native DSP's counters are published.
@@ -454,26 +459,35 @@ struct Ring {
     max_target: usize,
 }
 
-/// The fill grows in steps of this many frames after an underrun, at most `FILL_GROW_MAX` at once:
-/// a stall longer than that is not a margin a fill could ride out. It shrinks by multiples of
-/// `FILL_SHRINK_STEP`.
+/// An underrun grows the fill by what the audio side lacked, rounded up to a multiple of this.
 const FILL_GROW_STEP: usize = 512;
+/// The most one increase adds: a stall longer than this is not one a margin could ride out.
 const FILL_GROW_MAX: usize = 1024;
-const FILL_SHRINK_STEP: usize = 256;
-/// The least time between two increases.
+/// The least time between two increases; what is lacked in between is added up.
 const FILL_GROW_INTERVAL: Duration = Duration::from_millis(250);
-/// After an isolated underrun the margin starts to shrink once there has been none for this long,
-/// then halves every `FILL_RETURN_EVERY` (by `FILL_SHRINK_STEP` at least). The host is told the setting's latency, so the
-/// margin is audio (and notes) played later than the host compensates for: it is kept no longer
-/// than it takes to see that the underruns have stopped.
+/// The fill shrinks by this many frames at a time. A lower target moves the MIDI stamps back at
+/// once while the machine is still ahead by the old fill, so a message stamped then is applied up
+/// to one step late: 64 frames is 1.5 ms, which keeps notes in time.
+const FILL_SHRINK_STEP: usize = 64;
+/// After an isolated underrun the margin starts to shrink once there has been none for this long.
+/// The host is told the setting's latency, so the margin is audio (and notes) played later than
+/// the host compensates for: it is kept no longer than it takes to see the underruns have stopped.
 const FILL_RETURN_AFTER: Duration = Duration::from_secs(2);
-const FILL_RETURN_EVERY: Duration = Duration::from_millis(250);
-/// While underruns keep coming (`CHRONIC_EPISODES` separate ones within `CHRONIC_WINDOW`), the
-/// margin shrinks back by one step only after this long without an underrun, so a machine that is
-/// too slow for the setting does not glitch again each time the margin returns.
+/// Then it shrinks a step this often: 2,560 frames a second, so a margin of 1,536 frames is gone
+/// in 0.6 s.
+const FILL_RETURN_EVERY: Duration = Duration::from_millis(25);
+/// While underruns keep coming (chronic), the margin starts to shrink only after this long without
+/// one, so a machine that is too slow for the setting does not glitch again each time it returns.
 const FILL_DECAY_AFTER: Duration = Duration::from_secs(15);
+/// Then it shrinks a step this often: 256 frames per 15 s.
+const FILL_DECAY_EVERY: Duration = Duration::from_millis(3750);
+/// Separate underrun episodes within `CHRONIC_WINDOW` that make the underruns chronic.
 const CHRONIC_EPISODES: usize = 3;
+/// See `CHRONIC_EPISODES`.
 const CHRONIC_WINDOW: Duration = Duration::from_secs(30);
+/// An episode this soon after a chronic margin came back is chronic again at once, so a slow
+/// machine does not cycle between a quick return and new glitches.
+const CHRONIC_RELAPSE: Duration = Duration::from_mins(1);
 
 /// The fill the worker keeps queued: the host's setting, plus what it has added to ride out
 /// underruns. Pure bookkeeping, so the steps can be tested without an engine.
@@ -498,6 +512,8 @@ struct FillControl {
     episodes: [Option<Instant>; CHRONIC_EPISODES],
     /// Underruns keep coming: the margin shrinks slowly, and is kept until it is back at the base.
     chronic: bool,
+    /// When a chronic margin last came back to the base (see `CHRONIC_RELAPSE`).
+    left_chronic: Option<Instant>,
 }
 
 impl FillControl {
@@ -513,6 +529,7 @@ impl FillControl {
             last_shrink: now,
             episodes: [None; CHRONIC_EPISODES],
             chronic: false,
+            left_chronic: None,
         }
     }
 
@@ -533,9 +550,9 @@ impl FillControl {
     /// quickly after an isolated underrun, slowly while they keep coming.
     ///
     /// `counts` is false for underruns that are not for want of margin: before the audio side has
-    /// started, and while the JIT still has blocks to compile (the first notes after a start, or a
-    /// sound that runs new code, stall the machine for a moment whatever the fill). Those neither
-    /// grow the fill nor count as an episode; they only hold off the shrinking.
+    /// started, and while the JIT is compiling (the first notes after a start, or a sound that
+    /// runs new code, stall the machine for a moment whatever the fill). Those neither grow the
+    /// fill nor count as an episode; they only hold off the shrinking.
     fn step(&mut self, lacked: usize, counts: bool, now: Instant) {
         if counts {
             self.shortfall += lacked;
@@ -551,6 +568,8 @@ impl FillControl {
                 self.shortfall = 0;
                 self.last_grow = now;
                 self.quiet_since = now;
+                // No margin (the ring is full at the base): nothing for chronic to keep.
+                self.chronic &= self.target > self.base;
             }
             return;
         }
@@ -558,27 +577,58 @@ impl FillControl {
             return;
         }
         let (after, every) =
-            if self.chronic { (FILL_DECAY_AFTER, FILL_DECAY_AFTER) } else { (FILL_RETURN_AFTER, FILL_RETURN_EVERY) };
+            if self.chronic { (FILL_DECAY_AFTER, FILL_DECAY_EVERY) } else { (FILL_RETURN_AFTER, FILL_RETURN_EVERY) };
         if now.duration_since(self.quiet_since) >= after && now.duration_since(self.last_shrink) >= every {
             self.last_shrink = now;
-            let excess = self.target - self.base;
-            let by = if self.chronic { FILL_SHRINK_STEP } else { (excess / 2 / FILL_SHRINK_STEP * FILL_SHRINK_STEP).max(FILL_SHRINK_STEP) };
-            self.target = self.target.saturating_sub(by).max(self.base);
-            self.chronic &= self.target > self.base;
+            self.target = self.target.saturating_sub(FILL_SHRINK_STEP).max(self.base);
+            if self.chronic && self.target == self.base {
+                self.chronic = false;
+                self.left_chronic = Some(now);
+            }
         }
     }
 
     /// An increase at `now`: the start of a new episode unless the last one grew a moment ago.
-    /// Enough episodes close together make the underruns chronic.
+    /// Enough episodes close together make the underruns chronic, and so does one soon after a
+    /// chronic margin came back.
     fn note_episode(&mut self, now: Instant) {
         if self.episodes[0].is_some() && now.duration_since(self.last_grow) < FILL_RETURN_AFTER {
             return;
         }
         self.episodes.rotate_right(1);
         self.episodes[0] = Some(now);
-        if self.episodes[CHRONIC_EPISODES - 1].is_some_and(|first| now.duration_since(first) < CHRONIC_WINDOW) {
+        let close = self.episodes[CHRONIC_EPISODES - 1].is_some_and(|first| now.duration_since(first) < CHRONIC_WINDOW);
+        let relapse = self.left_chronic.is_some_and(|left| now.duration_since(left) < CHRONIC_RELAPSE);
+        if close || relapse {
             self.chronic = true;
         }
+    }
+}
+
+/// Whether the JIT is warming up: it has blocks queued for its compile threads, and has installed
+/// one lately. Underruns then are the machine running interpreted code, not a lack of margin. A
+/// compile thread that stopped (blocks queued, none installed for `COMPILE_STALL`) does not count,
+/// so it cannot keep underruns from growing the fill.
+struct CompileWatch {
+    pending: usize,
+    progress: Instant,
+}
+
+/// See `CompileWatch`.
+const COMPILE_STALL: Duration = Duration::from_secs(2);
+
+impl CompileWatch {
+    fn new(now: Instant) -> Self {
+        Self { pending: 0, progress: now }
+    }
+
+    /// The JIT's queue holds `pending` blocks at `now`.
+    fn warming(&mut self, pending: usize, now: Instant) -> bool {
+        if pending == 0 || pending < self.pending {
+            self.progress = now;
+        }
+        self.pending = pending;
+        pending > 0 && now.duration_since(self.progress) < COMPILE_STALL
     }
 }
 
@@ -745,6 +795,7 @@ fn play(
     // The fill the worker keeps. It grows after each underrun (the host is then short of frames
     // and a longer margin absorbs the next slow chunk) and shrinks back when the audio is quiet.
     let mut fill = FillControl::new(ring.target, ring.max_target, Instant::now());
+    let mut compiles = CompileWatch::new(Instant::now());
     let mut seen_underruns = shared.underrun_frames.load(Ordering::Relaxed);
     // External input kept queued in the machine: one chunk's frames plus a margin. Host input beyond
     // that is the stale backlog (the host sends a frame for every host frame, but underrun gaps use
@@ -897,8 +948,9 @@ fn play(
         let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
         seen_underruns = underruns;
         // While the JIT compiles, the machine runs interpreted and a stall is not for want of margin.
-        let compiling = m.jit.as_ref().is_some_and(|jit| jit.pending_count() > 0);
-        fill.step(lacked, prerolled && !compiling, Instant::now());
+        let now = Instant::now();
+        let warming = compiles.warming(m.jit.as_ref().map_or(0, |jit| jit.pending_count()), now);
+        fill.step(lacked, prerolled && !warming, now);
         shared.fill_live.store(fill.target, Ordering::Relaxed);
         let target = fill.target;
         let goal = if prerolled { target } else { ring.preroll.max(target) };
@@ -938,6 +990,7 @@ fn play(
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
+        let burst = Instant::now();
         while ring.capacity - frames.slots() < goal && !stop.load(Ordering::Relaxed) {
             full_since = None;
             feed_ext_audio(m, in_frames, ext_keep);
@@ -993,6 +1046,9 @@ fn play(
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+            if burst.elapsed() >= SERVE_EVERY {
+                break;
+            }
         }
         publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
     }
@@ -1537,9 +1593,67 @@ mod tests {
             now += FILL_GROW_INTERVAL;
         }
         assert_eq!(f.target, 1024 + 8 * FILL_GROW_MAX);
-        let seen = quiet(&mut f, now, now + Duration::from_secs(10), Duration::from_millis(10));
+        // The worker looks every half millisecond or so.
+        let seen = quiet(&mut f, now, now + Duration::from_secs(10), Duration::from_millis(1));
         let back = seen.iter().find(|(_, t)| *t == 1024).map(|(d, _)| *d).expect("back at the setting");
-        assert!(back <= Duration::from_secs(4), "back at the setting after {back:?}");
+        // 2 s of quiet, then 8,192 frames at 2,560 a second.
+        assert!(back <= Duration::from_millis(5300), "back at the setting after {back:?}");
+    }
+
+    #[test]
+    fn compiling_counts_as_warming_up_only_while_blocks_get_installed() {
+        let t0 = Instant::now();
+        let mut w = CompileWatch::new(t0);
+        assert!(!w.warming(0, t0), "nothing queued");
+        assert!(w.warming(40, t0 + Duration::from_millis(1)), "a burst of blocks queued");
+        // Installs keep it warming for as long as they go on.
+        for (i, pending) in (1..=39).rev().enumerate() {
+            assert!(w.warming(pending, t0 + Duration::from_millis(100 * (i as u64 + 2))));
+        }
+        // A compile thread that stopped: blocks stay queued, none is installed.
+        let stuck = t0 + Duration::from_secs(5);
+        assert!(w.warming(1, stuck));
+        assert!(!w.warming(1, stuck + COMPILE_STALL * 2), "a stuck queue does not hold off growth");
+        assert!(!w.warming(3, stuck + COMPILE_STALL * 3), "more queued is not progress");
+        assert!(w.warming(2, stuck + COMPILE_STALL * 3 + Duration::from_millis(1)), "an install is");
+    }
+
+    #[test]
+    fn a_glitch_soon_after_a_chronic_margin_came_back_is_chronic_again() {
+        let (mut f, t0) = fill(1024, 22_050);
+        let mut now = t0 + Duration::from_secs(10);
+        for _ in 0..CHRONIC_EPISODES {
+            f.step(100, true, now);
+            now += Duration::from_secs(3);
+        }
+        assert!(f.chronic);
+        // 1,536 frames at 256 per 15 s, after 15 s of quiet: 105 s.
+        let _ = quiet(&mut f, now, now + Duration::from_mins(2), Duration::from_millis(100));
+        now += Duration::from_mins(2);
+        assert_eq!(f.target, 1024);
+        assert!(!f.chronic, "back at the setting");
+        f.step(100, true, now + Duration::from_secs(5));
+        assert!(f.chronic, "one glitch soon after is chronic at once");
+        let (mut g, u0) = fill(1024, 22_050);
+        let mut later = u0 + Duration::from_secs(10);
+        for _ in 0..CHRONIC_EPISODES {
+            g.step(100, true, later);
+            later += Duration::from_secs(3);
+        }
+        let _ = quiet(&mut g, later, later + Duration::from_mins(2), Duration::from_millis(100));
+        assert_eq!(g.target, 1024);
+        g.step(100, true, later + Duration::from_mins(2) + CHRONIC_RELAPSE);
+        assert!(!g.chronic, "much later it is isolated again");
+    }
+
+    #[test]
+    fn with_no_room_to_grow_nothing_is_chronic() {
+        let (mut f, t0) = fill(3000, 3000);
+        for k in 0..CHRONIC_EPISODES as u32 {
+            f.step(100, true, t0 + Duration::from_secs(3 * (k as u64 + 1)));
+        }
+        assert_eq!(f.target, 3000);
+        assert!(!f.chronic, "a ring already full at the setting keeps no margin");
     }
 
     /// Steps `f` every `tick` from `from` until `until`, with no underrun; the targets seen.
@@ -1596,7 +1710,8 @@ mod tests {
         assert!(seen.iter().all(|(_, t)| *t == 2048), "the margin is kept while the machine struggles");
         let later = now + FILL_DECAY_AFTER * 2 + Duration::from_millis(20);
         let _ = quiet(&mut f, held_until, later, Duration::from_millis(10));
-        assert_eq!(f.target, 2048 - 2 * FILL_SHRINK_STEP, "a step per {FILL_DECAY_AFTER:?}");
+        // From 15 s on, a step every 3.75 s: at 15, 18.75, 22.5, 26.25 and 30 s.
+        assert_eq!(f.target, 2048 - 5 * FILL_SHRINK_STEP, "256 frames per {FILL_DECAY_AFTER:?}");
         // Back at the setting, the struggle is over.
         let _ = quiet(&mut f, later, later + FILL_DECAY_AFTER * 3, Duration::from_millis(100));
         assert_eq!(f.target, 1024);
@@ -1614,6 +1729,65 @@ mod tests {
         let _ = quiet(&mut f, b, b + Duration::from_secs(4), Duration::from_millis(10));
         assert_eq!(f.target, 1024);
         assert!(!f.chronic);
+    }
+
+    /// Notes `EVERY` frames apart, stamped as the plugin stamps them (`consumed + target_fill +
+    /// offset`, never before the last stamp) and applied as the worker applies them (at the stamp,
+    /// or where the machine is if it is already past), over blocks of `BLOCK` host frames while `f`
+    /// runs from `now`. Returns the most two neighbours moved against each other, in frames, once
+    /// the fill is back at `base` (or after `notes` notes when it never moved).
+    #[allow(clippy::cast_precision_loss, reason = "a block is 128 frames")]
+    fn note_spacing(mut f: FillControl, mut now: Instant, base: usize, notes: usize) -> u64 {
+        const BLOCK: u64 = 128;
+        const EVERY: u64 = 441;
+        let chunk = Options::default().chunk_cycles * SAMPLE_RATE / CPU_HZ;
+        let block = Duration::from_secs_f64(BLOCK as f64 / 44_100.0);
+        let (mut consumed, mut machine) = (0u64, f.target as u64);
+        let (mut last_at, mut next_note, mut host) = (0u64, 0u64, 0u64);
+        let mut pending: VecDeque<u64> = VecDeque::new();
+        let mut applied = Vec::new();
+        while f.target > base || applied.len() < notes {
+            assert!(host < 44_100 * 30, "the fill came back");
+            // The plugin: notes due in this block, stamped from the block start.
+            while next_note < host + BLOCK {
+                let at = (consumed + f.target as u64 + (next_note.max(host) - host)).max(last_at);
+                pending.push_back(at);
+                last_at = at;
+                next_note += EVERY;
+            }
+            consumed += BLOCK;
+            host += BLOCK;
+            now += block;
+            f.step(0, true, now);
+            // The worker: whole chunks until the ring holds the target; MIDI read before each.
+            while machine - consumed < f.target as u64 {
+                while pending.front().is_some_and(|&at| at < machine + chunk) {
+                    let at = pending.pop_front().unwrap();
+                    applied.push(at.max(machine));
+                }
+                machine += chunk;
+            }
+        }
+        applied.windows(2).map(|w| (w[1] as i64 - w[0] as i64 - EVERY as i64).unsigned_abs()).max().unwrap()
+    }
+
+    /// A lower target moves the stamps back at once while the machine is still ahead by the old
+    /// fill, so the fill shrinks in small steps: notes keep their spacing within a step (1.5 ms)
+    /// beyond the chunk the machine already rounds to when the fill does not move.
+    #[test]
+    fn notes_keep_their_spacing_while_the_fill_shrinks() {
+        let (f, t0) = fill(1024, 22_050);
+        let steady = note_spacing(f, t0 + Duration::from_secs(10), 1024, 200);
+        let (mut f, t0) = fill(1024, 22_050);
+        let now = t0 + Duration::from_secs(10);
+        f.step(1500, true, now);
+        f.step(1500, true, now + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 1024 + 2 * FILL_GROW_MAX);
+        let shrinking = note_spacing(f, now + FILL_GROW_INTERVAL, 1024, 0);
+        assert!(
+            shrinking <= steady + FILL_SHRINK_STEP as u64,
+            "notes moved by up to {shrinking} frames against each other while shrinking, {steady} at a steady fill"
+        );
     }
 
     /// The worker's rule (produce whole chunks while the ring holds less than the target, else
