@@ -51,8 +51,11 @@ fn converter(from: f64, to: f64) -> Result<Box<dyn Resampler<f32> + Send>, Strin
 /// ahead of what the host hears. Blocks of one frame are the worst case: each converter call then
 /// starts with nothing queued, so all its output but one frame is still held at the next block.
 /// The call pattern repeats, so a second of it covers every phase. It depends on how the converter
-/// splits its calls, so it is found by running one of the same kind on silence. Allocates; runs
-/// once, outside the audio thread.
+/// splits its calls, so it is found by running one of the same kind on silence. For a fractional
+/// rate (the sinc converter) the pattern need not repeat within the second, so the value is close
+/// but not exact: rounding it up to whole host frames in `HostResampler::new` absorbs that, and
+/// `stamp_lead` keeps following the hold it sees (`d_max`) should a block ever hold more. Allocates;
+/// runs once, outside the audio thread.
 #[allow(clippy::cast_precision_loss, reason = "frame counts of a second")]
 fn worst_hold(host_rate: f64) -> Result<f64, String> {
     let mut conv = converter(ENGINE_RATE, host_rate)?;

@@ -200,8 +200,9 @@ impl PersistentField<'_, String> for BufferField {
 
 /// Latency the plugin reports for a fill of `fill` engine frames: the fill at the host rate plus,
 /// when the host rate is not 44.1 kHz, the converter's delay and the lead of the MIDI stamps over
-/// what the host hears (one converter call, see `HostResampler::lead_frames`). Notes are heard
-/// this long after the host sends them.
+/// what the host hears: the most the converter can hold between two host blocks, for any pattern
+/// of block sizes (see `HostResampler::lead_frames`). Notes are heard this long after the host
+/// sends them.
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
