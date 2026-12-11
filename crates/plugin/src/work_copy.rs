@@ -687,8 +687,11 @@ impl Hub {
     }
 
     /// The engine of `generation` was started, for `why`. A start for the host while the load's
-    /// decision is still to come is the load's start; any other start ends the chance of a
-    /// rebuild. A start a newer one has replaced records nothing (two starts finishing out of
+    /// decision is still to come is the load's start. So is one while a rebuild runs: its engine
+    /// went before the rebuild's answer came (released after a long deactivation, or replaced), so
+    /// the rebuild did not finish, and the new engine decides again from the loaded copy. A
+    /// finished rebuild has left the phase idle, so it is not run again. Any other start ends the
+    /// chance of a rebuild. A start a newer one has replaced records nothing (two starts finishing out of
     /// order): the phase follows the newest engine. Checked under the phase's lock, and a start
     /// records only after its generation is bumped, so the newer start's record always comes
     /// after this check.
@@ -698,7 +701,7 @@ impl Hub {
             return;
         }
         rebuild.phase = match (&rebuild.phase, why) {
-            (Phase::Loaded | Phase::Started(_), Start::Host) => Phase::Started(generation),
+            (Phase::Loaded | Phase::Started(_) | Phase::Running { .. }, Start::Host) => Phase::Started(generation),
             _ => Phase::Idle,
         };
     }
@@ -712,10 +715,15 @@ impl Hub {
         self.work.offer(copy, due);
     }
 
-    /// Whether the rebuild of a copy the host gave is still to be decided: a host load's start
-    /// has not reported yet (or not begun), and the copy is kept from the refresher for it.
+    /// Whether the rebuild of a copy the host gave is still to be decided or to finish: a host
+    /// load's start has not reported yet (or not begun), or the rebuild runs and has not answered,
+    /// and the copy is kept from the refresher for it. Meanwhile no capture is kept (see
+    /// `Hub::keep_capture`): the host's delta stays the saved one and the next start's, so a start
+    /// after the engine went mid-rebuild, or a reopen, is fresh again and rebuilds. It ends with
+    /// the decision, the rebuild's answer ([`Hub::finish_rebuild`]), a rebuild that could not be
+    /// sent, and any start but the host's (a card, a package, a reset).
     pub(crate) fn rebuild_pending(&self) -> bool {
-        matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_)) && self.work.pinned()
+        matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_) | Phase::Running { .. }) && self.work.pinned()
     }
 
     /// Whether a host load is being set and the engine start it brings has not begun: the engine
@@ -1436,6 +1444,11 @@ mod tests {
     const REASON: &str = "snapshot format version 9, this build is version 8";
 
     #[allow(clippy::unnecessary_wraps, reason = "as `rebuild_due_with` takes the engine's report")]
+    /// `copy` as a decision to rebuild leaves it: pinned in the saved text, and so as offered.
+    fn pinned(copy: WorkCopy) -> WorkCopy {
+        WorkCopy { pinned: true, ..copy }
+    }
+
     fn fresh() -> Option<RestoreReport> {
         Some(RestoreReport::Fresh(REASON.into()))
     }
@@ -1678,6 +1691,72 @@ mod tests {
         hub.stop();
     }
 
+    /// A rebuild cut off by a long deactivation: the engine is released while the rebuild runs,
+    /// before its answer. The start on reactivation is the host's, so it decides again, and the
+    /// fresh engine rebuilds the loaded copy. A rebuild that finished is not run again, and a
+    /// card switch, a package change or a reset during a rebuild rebuild nothing.
+    #[test]
+    fn a_host_restart_during_a_rebuild_decides_again() {
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "decided, and running");
+        hub.drop_engine();
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert!(hub.rebuild_pending(), "not finished: decided again");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(pinned(copy())), "the new engine rebuilds the copy");
+        hub.finish_rebuild(rebuilt(0));
+        hub.drop_engine();
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "a finished rebuild is not run again");
+        hub.stop();
+
+        let deliberate: [fn(&Hub); 3] = [
+            |hub| hub.set_card(CardMode::Vc1),
+            |hub| hub.set_package(Path::new(crate::hub::tests::MISSING)),
+            |hub| assert!(hub.reset_to_factory()),
+        ];
+        for (i, start) in deliberate.into_iter().enumerate() {
+            let hub = loaded(Some(&copy()));
+            assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()));
+            start(&hub);
+            assert!(!hub.rebuild_pending(), "start {i}: the guard ends");
+            assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "start {i}: nothing is rebuilt");
+            hub.stop();
+        }
+    }
+
+    /// While a rebuild runs, a refresh keeps nothing: the release's refresh after a long
+    /// deactivation leaves the host's delta the saved one and the next start's, so that start is
+    /// fresh again. Once the rebuild has answered, refreshes are kept again.
+    #[test]
+    fn a_release_during_a_rebuild_keeps_the_hosts_delta() {
+        let host = [7u8; 32];
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "decided, and running");
+        *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
+        hub.saved.note_change();
+        hub.park_for(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        while hub.has_engine() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the parked engine was not released");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(hub.saved.is_dirty(), "the release's refresh was asked, and kept nothing");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        *lock(&hub.saved.stand_in) = None;
+        hub.ensure_package(Path::new(crate::hub::tests::MISSING));
+        assert!(hub.saved.applied_is(&host), "the restart starts from the host's delta");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(pinned(copy())), "the rebuild runs again");
+
+        // Its answer ends the guard: the next refresh is kept.
+        hub.finish_rebuild(rebuilt(0));
+        assert!(!hub.rebuild_pending());
+        *lock(&hub.saved.stand_in) = Some(vec![9u8; 32]);
+        hub.saved.note_change();
+        hub.run_refresh(std::time::Instant::now());
+        assert_eq!(*hub.saved_state_text(), encode_base64(&[9u8; 32]), "refreshes are kept again");
+        hub.stop();
+    }
+
     /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
     /// a later restart in the same session rebuilds nothing.
     #[test]
@@ -1763,8 +1842,9 @@ mod tests {
         hub.stop();
     }
 
-    /// A restart between the rebuild's decision and its send: the request decided for the old
-    /// engine is not sent to the new one, the rebuild ends there and the copy stays pinned.
+    /// A restart for the host between the rebuild's decision and its send: the request decided
+    /// for the old engine is not sent to the new one, and the copy stays pinned. The rebuild did
+    /// not finish, so the new engine decides again from the loaded copy.
     #[test]
     fn a_restart_between_decision_and_send_sends_nothing() {
         let hub = loaded(Some(&copy()));
@@ -1774,8 +1854,8 @@ mod tests {
         assert!(!hub.send_rebuild(copy()), "nothing is sent to the new engine");
         assert!(!hub.flow_busy());
         assert!(hub.work_copy_pinned(), "the copy is kept for a later load");
-        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "and the new engine does not rebuild it");
         assert_eq!(hub.rebuild_note(), None);
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(pinned(copy())), "the new engine decides again");
         // The read-back asks only the engine its round was decided for.
         let listing = vec![listed(225, "Pad")];
         assert!(!hub.keep_work_copy(Some(&part(0, listing)), CardMode::VSynth, hub.work.epoch()), "pinned: listed only");

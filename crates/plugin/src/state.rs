@@ -516,8 +516,8 @@ impl Hub {
         generation: u64,
         capture: impl FnOnce() -> Result<(Vec<u8>, StateTiming, Option<vxt_engine::PatchPart>), StateError>,
     ) -> Refresh {
-        // The machine before the rebuild is decided is no state to keep (see `keep_capture`):
-        // asked again, like a busy engine, once the decision is made.
+        // The machine before the rebuild is decided, or before it finished, is no state to keep
+        // (see `keep_capture`): asked again, like a busy engine, once it is.
         if self.rebuild_pending() {
             return Refresh::Busy;
         }
@@ -540,11 +540,11 @@ impl Hub {
 
     /// Keep what a capture read (at the work copy's `epoch`): `delta` as the newest state, and the
     /// work copy of the same moment, left as it is on a card OS. Nothing is kept while the rebuild
-    /// of a copy the host gave is still to be decided ([`Hub::rebuild_pending`]): the machine is
-    /// then a fresh boot without the user's work, and its delta, saved with the copy or made the
-    /// next start's (a release after a long deactivation), would restore at the next start and
-    /// leave the copy unrebuilt. The host's delta stays the saved one, so that start is fresh
-    /// again and the rebuild still due. Nor is a capture requested before a host load, a reset or
+    /// of a copy the host gave is still to be decided or to finish ([`Hub::rebuild_pending`]): the
+    /// machine is then a fresh boot without all of the user's work, and its delta, saved with the
+    /// copy or made the next start's (a release after a long deactivation), would restore at the
+    /// next start and leave the copy unrebuilt. The host's delta stays the saved one, so that
+    /// start is fresh again and the rebuild still due. Nor is a capture requested before a host load, a reset or
     /// a work-copy load (the work copy's epoch moved since `epoch`): it read the machine they
     /// replace. A host load bumps the epoch before it stores its delta, and the check is made
     /// under the lock that store takes ([`SavedState::store_if`]), so a capture either lands
