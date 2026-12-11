@@ -330,6 +330,7 @@ fn request_name(r: &DiskRequest) -> &'static str {
         DiskRequest::RemoveWaves(_) => "RemoveWaves",
         DiskRequest::StageProject(_) => "StageProject",
         DiskRequest::UnstageProject(_) => "UnstageProject",
+        DiskRequest::ReadProjectWave { .. } => "ReadProjectWave",
     }
 }
 

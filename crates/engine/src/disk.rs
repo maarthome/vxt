@@ -147,6 +147,13 @@ pub enum DiskRequest {
     /// replaced or removed ([`DiskReply::ProjectUnstaged`]). For a Load Project that fails before
     /// the OS reads the project.
     UnstageProject(ProjectUndo),
+    /// The WAV of sample `number` in the OS's current project, as the disk holds it (read-only;
+    /// [`DiskReply::ProjectWave`]): the file Save Project wrote for it, for the plugin's copy of a
+    /// sample that never passed through it. The project is the one the OS has current when that
+    /// is on the volume the request is sent to (the request's own project when the OS's RAM does
+    /// not say); `None` when it is on the other disk, when the project has no WAV of that number,
+    /// or when that number is a link to a preset wave.
+    ReadProjectWave { number: u16 },
 }
 
 /// What [`DiskRequest::StageProject`] changed, to undo it: the files it wrote and the files it
@@ -269,6 +276,8 @@ pub enum DiskReply {
     WavesRemoved(Vec<String>),
     ProjectStaged(StagedProject),
     ProjectUnstaged,
+    /// The WAV [`DiskRequest::ReadProjectWave`] read, named as on the disk (`225 Pad.wav`).
+    ProjectWave(Option<AudioFile>),
 }
 
 /// Why a disk operation failed. Nothing was changed.
@@ -658,6 +667,34 @@ pub const SAMPLE_OVERHEAD_BYTES: u64 = 4096;
 /// A project folder's files by kind: patches, samples with their numbers, settings files, and the
 /// paths of the rest.
 type ProjectParts<'a> = (Vec<PatchFile>, Vec<(u16, AudioFile)>, Vec<&'a ProjectFile>, Vec<String>);
+
+/// The WAV of sample `number` in `project`'s `WAVE` folder (see [`DiskRequest::ReadProjectWave`]).
+fn read_project_wave(vol: &Volume<'_>, project: &str, number: u16) -> Result<Option<AudioFile>, DiskError> {
+    // A project not on the disk (or without a `WAVE` folder) holds no samples.
+    if matches!(vol.list(&wave_dir(project)), Err(fat16::Error::NotFound { .. })) {
+        return Ok(None);
+    }
+    let entries = wave_entries(vol, project)?;
+    let of_n: Vec<&WaveEntry> = entries.iter().filter(|e| e.number == number).collect();
+    // A link wins over a WAV with the same number, as in the OS.
+    if of_n.iter().any(|e| e.link) {
+        return Ok(None);
+    }
+    let Some(e) = of_n.first() else { return Ok(None) };
+    let bytes = vol.read(&format!("{}/{}", wave_dir(project), e.file_name))?;
+    Ok(Some(AudioFile { name: e.file_name.clone(), bytes }))
+}
+
+/// The project folder [`DiskRequest::ReadProjectWave`] reads on a volume of `backing` sent to
+/// `project`: the OS's current project when it is on this volume, `project` when the OS's RAM does
+/// not say, `None` when the current project is on the other disk.
+fn wave_project<'a>(project: &'a str, backing: Backing, current: Option<&'a DiskTarget>) -> Option<&'a str> {
+    match current {
+        None => Some(project),
+        Some(t) if t.backing == backing => Some(&t.project),
+        Some(_) => None,
+    }
+}
 
 /// Split a project folder's files into patches, samples (with their numbers), settings files and
 /// the rest.
@@ -1552,6 +1589,17 @@ fn run(project: &str, request: &DiskRequest, copy: VolumeCopy, view: &RamView) -
             | DiskRequest::StageProject(_)
             | DiskRequest::UnstageProject(_)
     );
+    let backing = match copy {
+        VolumeCopy::Nand { .. } => Backing::InternalNand,
+        VolumeCopy::Card { .. } => Backing::Card,
+    };
+    let project = match request {
+        DiskRequest::ReadProjectWave { .. } => match wave_project(project, backing, view.current.as_ref()) {
+            Some(project) => project,
+            None => return Outcome { result: Ok(DiskReply::ProjectWave(None)), change: None, slot: None },
+        },
+        _ => project,
+    };
     if let VolumeCopy::Card { mut image } = copy {
         // Hashes of the blocks before the edit find what it changed without a second copy.
         let before = if writes { block_hashes(&image) } else { Vec::new() };
@@ -1615,6 +1663,7 @@ fn apply(
         DiskRequest::RemoveWaves(names) => remove_waves(vol, project, names).map(DiskReply::WavesRemoved),
         DiskRequest::StageProject(files) => stage_project(vol, project, &view.layout, files).map(DiskReply::ProjectStaged),
         DiskRequest::UnstageProject(undo) => unstage_project(vol, undo).map(|()| DiskReply::ProjectUnstaged),
+        DiskRequest::ReadProjectWave { number } => read_project_wave(vol, project, *number).map(DiskReply::ProjectWave),
     }
 }
 

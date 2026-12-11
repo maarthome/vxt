@@ -533,6 +533,11 @@ impl Hub {
         result
     }
 
+    /// The samples the OS listed at the last refresh (see `WorkCopyState::listed`).
+    pub(crate) fn listed_samples(&self) -> Arc<Vec<vxt_engine::synth_state::UserSample>> {
+        self.work.listed()
+    }
+
     /// After a capture by an engine running `card`: keep the patch part as the work copy (see
     /// `WorkCopyState::refreshed`). Runs on the refresher, never on a host callback.
     pub(crate) fn keep_work_copy(&self, part: Option<&vxt_engine::PatchPart>, card: CardMode, epoch: u64) -> bool {
@@ -807,6 +812,14 @@ impl Hub {
     /// with no engine running.
     pub fn request_disk_info(&self) -> bool {
         self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::Info))
+    }
+
+    /// Ask for the WAV of sample `number` in the OS's current project on the internal disk
+    /// ([`DiskRequest::ReadProjectWave`], read-only). The answer comes from
+    /// [`Hub::take_disk_result`], in order with the other disk requests. `false` with no engine
+    /// running.
+    pub fn request_project_wave(&self, number: u16) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(DiskRequest::ReadProjectWave { number }))
     }
 
     /// The outcome of the oldest finished disk request, once.

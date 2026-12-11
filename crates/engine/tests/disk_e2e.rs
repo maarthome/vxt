@@ -8,6 +8,9 @@
 //!   that play their own samples);
 //! - `VXT_E2E_OUT`: where the report, screenshots and recordings go.
 //!
+//! `a_saved_project_wave_reads_back` instead runs the engine on the user's OS package
+//! (`VSYNTH_XT_ZIP`, and `VSYNTH_XT_CACHE` as the `state` tests) and drives the OS with flows.
+//!
 //! Run with `cargo test --release -p vxt-engine --test disk_e2e -- --ignored --nocapture`.
 //! The OS screens are driven with hand-coded panel input (the coordinates the sample spike
 //! confirmed with screenshots); screenshots of each check are saved for a look.
@@ -625,4 +628,117 @@ fn real_os_disk_operations() {
     rig.sample_screen();
     rig.shot(&out("rates-sample-list.png"));
     std::fs::write(out("report.txt"), &report).unwrap();
+}
+
+/// The OS package and the boot-snapshot cache for the engine-driven test, from `VSYNTH_XT_ZIP`
+/// (and `VSYNTH_XT_CACHE`, as the `state` tests), or `None` with a skip note.
+fn firmware() -> Option<(PathBuf, PathBuf)> {
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return None;
+    };
+    let cache =
+        std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vxt-state-test-cache"), PathBuf::from);
+    Some((zip, cache))
+}
+
+/// Pull the engine's audio at the real-time rate for `wall`, as a host does: emulated time only
+/// passes while the host pulls.
+fn pull(port: &mut vxt_engine::AudioPort, wall: std::time::Duration) {
+    let start = Instant::now();
+    let mut block = [[0.0f32; 2]; 512];
+    let mut pulled = 0u64;
+    while start.elapsed() < wall {
+        let _ = port.pop_frames(&mut block);
+        pulled += block.len() as u64;
+        let due = std::time::Duration::from_secs_f64(pulled as f64 / 44_100.0);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
+/// A sample imported through the OS and saved with Save Project reads back from the internal disk
+/// (`ReadProjectWave`) with the PCM it was imported with; before the save the disk has no file of
+/// it. A read asked while Save Project runs waits for the flow, so it finds the saved file.
+#[test]
+#[ignore = "runs flows on the user's OS package (VSYNTH_XT_ZIP); see `firmware`"]
+fn a_saved_project_wave_reads_back() {
+    use std::time::Duration;
+    use vxt_engine::flow::{FlowReply, FlowRequest};
+    use vxt_engine::{Config, Engine, Status};
+
+    let Some((zip, cache)) = firmware() else { return };
+    let mut engine = Engine::start(Config::new(&zip, &cache)).expect("spawn engine");
+    let status = engine.wait_ready(Duration::from_hours(1));
+    assert!(matches!(status, Status::Ready { .. }), "engine: {status:?}");
+    let mut port = engine.take_audio().expect("audio port");
+    pull(&mut port, Duration::from_secs(2));
+
+    let disk = |port: &mut vxt_engine::AudioPort, request: DiskRequest| -> DiskResult {
+        assert!(engine.run_disk(request));
+        let started = Instant::now();
+        loop {
+            pull(port, Duration::from_millis(100));
+            if let Some(result) = engine.take_disk_result() {
+                return result;
+            }
+            assert!(started.elapsed() < Duration::from_mins(1), "no disk result");
+        }
+    };
+    let flow = |port: &mut vxt_engine::AudioPort| {
+        let started = Instant::now();
+        loop {
+            pull(port, Duration::from_millis(250));
+            if let Some(result) = engine.take_flow_result() {
+                return result;
+            }
+            assert!(started.elapsed() < Duration::from_mins(3), "the flow did not end");
+        }
+    };
+
+    // A generated sine, imported through the OS's Import Files.
+    let sine = tone_wav(440.0, 1.0, 44_100, 1, false);
+    assert!(engine.run_flow(FlowRequest::ImportSamples(vec![AudioFile { name: "ReadBack.wav".into(), bytes: sine.clone() }])));
+    let imported = flow(&mut port);
+    let Ok(FlowReply::Imported(waves)) = imported else { panic!("import: {imported:?}") };
+    let (number, os_name) = (waves[0].number, waves[0].name.clone());
+    println!("imported as {number:03} {os_name:?}");
+    let read = disk(&mut port, DiskRequest::ReadProjectWave { number });
+    assert_eq!(read, Ok(DiskReply::ProjectWave(None)), "an unsaved sample has no file on the disk");
+
+    // Save Project; the read is asked once the flow runs, and waits for it.
+    assert!(engine.run_flow(FlowRequest::SaveProject));
+    pull(&mut port, Duration::from_secs(2));
+    assert!(engine.flow_busy(), "Save Project runs");
+    assert!(engine.run_disk(DiskRequest::ReadProjectWave { number }));
+    let started = Instant::now();
+    let (mut saved, mut read) = (None, None);
+    while read.is_none() {
+        pull(&mut port, Duration::from_millis(100));
+        if saved.is_none() {
+            saved = engine.take_flow_result();
+        }
+        read = engine.take_disk_result();
+        assert!(read.is_none() || saved.is_some(), "the read was answered before Save Project ended");
+        assert!(started.elapsed() < Duration::from_mins(3), "no answer");
+    }
+    let saved = saved.expect("the flow's result");
+    assert!(matches!(saved, Ok(FlowReply::Saved { .. })), "save: {saved:?}");
+    let Some(Ok(DiskReply::ProjectWave(Some(file)))) = read else { panic!("read back: {read:?}") };
+    println!("read back {:?}: {} bytes (imported file {} bytes)", file.name, file.bytes.len(), sine.len());
+    assert_eq!(file.name, format!("{number:03} {os_name}.wav"), "the file Save Project wrote, named after the OS's name");
+    let ours = vxt_engine::wavefile::decode(&sine).expect("the imported sine");
+    let back = vxt_engine::wavefile::decode(&file.bytes).expect("the read-back WAV");
+    assert_eq!((back.rate, back.channels), (ours.rate, ours.channels));
+    assert_eq!(back.samples.len(), ours.samples.len(), "as many frames as imported");
+    assert!(back.samples == ours.samples, "the read-back PCM equals the import's");
+
+    // The OS cleared the sample's edited mark with the save: what the plugin reads back.
+    let (_, _, part) = engine.state_requester().request_work(Duration::from_secs(10)).expect("a work part");
+    let part = part.expect("the V-Synth OS runs");
+    let listed = part.samples.iter().find(|s| s.number == number).expect("the sample is listed");
+    println!("listed after the save: {listed:?}");
+    assert!(!listed.edited, "a saved sample is not marked edited");
+    assert_eq!(listed.name, os_name);
 }

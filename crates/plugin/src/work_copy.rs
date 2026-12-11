@@ -17,6 +17,7 @@
 //!   seeds the store. Text that does not decode is kept as it is and the error recorded; one of a
 //!   later layout version is pinned too, as this build cannot read it and must not write over it.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -94,7 +95,6 @@ impl SampleStore {
     }
 
     /// The samples the OS lists that have no file kept.
-    #[allow(dead_code, reason = "SOUNDS marks the samples the saved copy lacks")]
     #[must_use]
     pub fn missing(&self, samples: &[UserSample]) -> Vec<u16> {
         samples
@@ -123,6 +123,80 @@ impl SampleStore {
         self.files = files;
         self.generation += 1;
     }
+}
+
+/// Samples the OS lists with no file kept (imported before the work copy existed, loaded through
+/// the OS's own DISK screens or a PC card): which to read back from the internal disk, and which
+/// SOUNDS flags as `not in the saved copy`.
+///
+/// Only a sample the OS does not mark edited is read back: Save Project clears the mark when it
+/// writes the sample, so the disk's WAV of that number is the sample. An edited sample's disk copy,
+/// if any, is stale, so it is flagged at once. Each number is asked for at most once per engine
+/// run; one with no usable answer is flagged.
+#[derive(Debug, Default)]
+pub struct ReadBack {
+    /// The engine run (`Hub::generation`) `asked` belongs to.
+    generation: u64,
+    /// Numbers asked for in this run, answered or not.
+    asked: BTreeSet<u16>,
+    /// Numbers asked for whose answer has not come yet.
+    waiting: BTreeSet<u16>,
+}
+
+impl ReadBack {
+    /// Start over for a new engine run: its disk and sample RAM are another machine's.
+    pub fn sync(&mut self, generation: u64) {
+        if generation != self.generation {
+            *self = Self { generation, ..Self::default() };
+        }
+    }
+
+    /// Whether an answer is still to come.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// The next sample to read back: listed, unedited, with no file kept, not asked for yet.
+    #[must_use]
+    pub fn next<'a>(&self, listed: &'a [UserSample], store: &SampleStore) -> Option<&'a UserSample> {
+        let missing = store.missing(listed);
+        listed.iter().find(|s| !s.edited && !self.asked.contains(&s.number) && missing.contains(&s.number))
+    }
+
+    /// `number` was asked for.
+    pub fn asking(&mut self, number: u16) {
+        self.asked.insert(number);
+        self.waiting.insert(number);
+    }
+
+    /// The answer for `sample` (as listed when it was asked for): its WAV on the disk, if any.
+    /// The file is kept when its name is the sample's (`NNN Name.wav`, as Save Project names it);
+    /// otherwise the sample stays without a file and is flagged. Returns whether it was kept.
+    pub fn answered(&mut self, store: &mut SampleStore, sample: &UserSample, file: Option<AudioFile>) -> bool {
+        self.waiting.remove(&sample.number);
+        let Some(file) = file.filter(|f| names_sample(&f.name, sample)) else { return false };
+        store.insert(sample.number, &sample.name, &file.name, file.bytes)
+    }
+
+    /// The listed samples SOUNDS flags: no file kept, and either edited or asked for already with
+    /// no file come of it.
+    #[must_use]
+    pub fn flagged<'a>(&self, listed: &'a [UserSample], store: &SampleStore) -> Vec<&'a UserSample> {
+        let missing = store.missing(listed);
+        listed
+            .iter()
+            .filter(|s| missing.contains(&s.number))
+            .filter(|s| s.edited || (self.asked.contains(&s.number) && !self.waiting.contains(&s.number)))
+            .collect()
+    }
+}
+
+/// Whether a disk file name (`225 Pad.wav`) is the file of `sample`: its number and, after it, the
+/// OS's name for the sample (case and surrounding spaces aside).
+fn names_sample(file_name: &str, sample: &UserSample) -> bool {
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
+    wave_number(stem) == Some(sample.number) && stem[3..].trim().eq_ignore_ascii_case(sample.name.trim())
 }
 
 /// The files a flow request sent, by name, kept with the job until its reply says which sample
@@ -255,6 +329,9 @@ pub struct WorkCopyState {
     /// Why the text the host loaded could not be read.
     error: Mutex<Option<String>>,
     section: Mutex<SectionCache>,
+    /// The samples the OS listed at the last refresh, for SOUNDS (shared, so a frame takes it
+    /// without copying).
+    listed: Mutex<Arc<Vec<UserSample>>>,
     #[cfg(test)]
     record_encodes: AtomicU64,
     #[cfg(test)]
@@ -294,10 +371,17 @@ impl WorkCopyState {
         lock(&self.error).clone()
     }
 
+    /// The samples the OS listed at the last refresh (none before the first, and after a clear or
+    /// a load).
+    pub(crate) fn listed(&self) -> Arc<Vec<UserSample>> {
+        Arc::clone(&lock(&self.listed))
+    }
+
     /// No copy and no files: what Reset to factory and an empty field leave.
     pub(crate) fn clear(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(Vec::new());
+        *lock(&self.listed) = Arc::default();
         *lock(&self.text) = Arc::new(String::new());
         *lock(&self.offered) = None;
         *lock(&self.error) = None;
@@ -308,6 +392,7 @@ impl WorkCopyState {
     pub(crate) fn offer(&self, copy: WorkCopy) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         lock(&self.store).replace(copy.samples.clone());
+        *lock(&self.listed) = Arc::default();
         *lock(&self.offered) = Some(copy);
         *lock(&self.error) = None;
         self.pin(false);
@@ -331,7 +416,16 @@ impl WorkCopyState {
     /// `epoch`. Runs on the refresher, never on a host callback. Returns whether the text changed.
     pub(crate) fn refreshed(&self, part: Option<&PatchPart>, vsynth: bool, epoch: u64) -> bool {
         let Some(part) = part.filter(|_| vsynth) else { return false };
-        if self.pinned() || self.epoch() != epoch {
+        {
+            // What the OS lists, for SOUNDS, even while the copy is pinned. The epoch is checked
+            // under the list's lock: a clear or load bumps it before it empties the list.
+            let mut listed = lock(&self.listed);
+            if self.epoch() != epoch {
+                return false;
+            }
+            *listed = Arc::new(part.samples.clone());
+        }
+        if self.pinned() {
             return false;
         }
         let head = WorkCopy {
@@ -459,6 +553,48 @@ mod tests {
 
     fn saved(hub: &Hub) -> WorkCopy {
         WorkCopy::decode(&decode_base64(&hub.work_copy_text()).expect("base64")).expect("a work copy")
+    }
+
+    /// Each unedited sample without a file is asked for once per engine run; an answer whose file
+    /// name is not the sample's is not kept, and the sample is flagged; a new run asks again. The
+    /// OS's list is kept for SOUNDS at each refresh, also while the copy is pinned, and goes with a
+    /// clear.
+    #[test]
+    fn read_back_asks_once_per_run_and_keeps_only_the_samples_own_file() {
+        let mut store = SampleStore::default();
+        store.insert(225, "Kept", "kept.wav", vec![1]);
+        let listed = [listed(225, "Kept"), UserSample { edited: true, ..listed(226, "Take") }, listed(227, "Pad")];
+        let mut rb = ReadBack::default();
+        rb.sync(1);
+        assert_eq!(rb.next(&listed, &store).map(|s| s.number), Some(227), "only the unedited sample without a file");
+        assert_eq!(rb.flagged(&listed, &store).iter().map(|s| s.number).collect::<Vec<_>>(), [226]);
+        rb.asking(227);
+        assert!(rb.is_waiting());
+        assert_eq!(rb.next(&listed, &store), None);
+        let other = AudioFile { name: "227 Other.wav".into(), bytes: vec![2] };
+        assert!(!rb.answered(&mut store, &listed[2], Some(other)), "another sample's file is not kept");
+        assert!(!rb.is_waiting());
+        assert_eq!(numbers(&store), [225]);
+        assert_eq!(rb.flagged(&listed, &store).iter().map(|s| s.number).collect::<Vec<_>>(), [226, 227]);
+        assert_eq!(rb.next(&listed, &store), None, "asked once in this run");
+        rb.sync(1);
+        assert_eq!(rb.next(&listed, &store), None, "the same run");
+        rb.sync(2);
+        assert_eq!(rb.next(&listed, &store).map(|s| s.number), Some(227), "a new engine run asks again");
+        rb.asking(227);
+        let own = AudioFile { name: "227 PAD .wav".into(), bytes: vec![3] };
+        assert!(rb.answered(&mut store, &listed[2], Some(own)), "its own file, case and spaces aside");
+        assert_eq!(rb.flagged(&listed, &store).iter().map(|s| s.number).collect::<Vec<_>>(), [226]);
+
+        let hub = Hub::new();
+        hub.pin_work_copy(true);
+        assert!(!hub.keep_work_copy(Some(&part(0, listed.to_vec())), CardMode::VSynth, hub.work.epoch()));
+        assert_eq!(*hub.listed_samples(), listed, "listed while pinned");
+        let stale = hub.work.epoch();
+        hub.clear_work_copy();
+        assert!(hub.listed_samples().is_empty());
+        hub.keep_work_copy(Some(&part(0, listed.to_vec())), CardMode::VSynth, stale);
+        assert!(hub.listed_samples().is_empty(), "a capture from before the clear lists nothing");
     }
 
     #[test]

@@ -560,3 +560,47 @@ fn an_import_stopped_after_execute_says_what_is_already_in_sample_memory() {
     let unknown = DiskError::PartlyImported { error: Box::new(stopped), in_memory: Vec::new() };
     assert!(unknown.to_string().ends_with("some of the samples may already be in its memory, not saved"), "{unknown}");
 }
+
+/// `ReadProjectWave` gives the WAV of that number in the OS's current project on the volume it is
+/// sent to, as it is on the disk; nothing for a number with no WAV, a preset link, a project on
+/// the other disk, or a project not on the disk.
+#[test]
+fn a_project_wave_reads_back_by_number() {
+    let mut img = stock_disk();
+    let read = |img: &[u8], number: u16, current: Option<DiskTarget>| {
+        let out = run(PRJ, &DiskRequest::ReadProjectWave { number }, VolumeCopy::Card { image: img.to_vec() }, &card_view(current));
+        assert!(out.change.is_none(), "a read changes nothing");
+        match out.result {
+            Ok(DiskReply::ProjectWave(file)) => file,
+            other => panic!("expected a project wave: {other:?}"),
+        }
+    };
+    let wav = read(&img, 225, None).expect("225 is on the disk");
+    assert_eq!(wav.name, "225 Old Pad.wav");
+    assert_eq!(wav.bytes, wav16(1, 44_100, &[1, 2, 3]));
+    assert_eq!(read(&img, 226, None), None, "no file of that number");
+    assert_eq!(read(&img, 2, None), None, "a link to a preset wave is no user sample");
+
+    // A WAV under a link of the same number: the link wins, as in the OS.
+    {
+        let mut vol = Volume::open(&mut img).expect("volume");
+        vol.write(&format!("{PRJ}/WAVE/003 Shadow.wav"), &wav16(1, 44_100, &[4])).expect("wav");
+    }
+    assert_eq!(read(&img, 3, None), None);
+
+    // The OS's current project, when it is on the volume the request was sent to.
+    let same = DiskTarget { backing: Backing::Card, project: PRJ.to_owned() };
+    assert_eq!(read(&img, 225, Some(same)).map(|f| f.name), Some("225 Old Pad.wav".to_owned()));
+    let other = DiskTarget { backing: Backing::Card, project: "Song.prj".to_owned() };
+    {
+        let mut vol = Volume::open(&mut img).expect("volume");
+        for dir in ["Song.prj", "Song.prj/WAVE"] {
+            vol.create_dir(dir).expect("mkdir");
+        }
+        vol.write("Song.prj/WAVE/225 Lead.wav", &wav16(1, 44_100, &[5, 6])).expect("wav");
+    }
+    assert_eq!(read(&img, 225, Some(other)).map(|f| f.name), Some("225 Lead.wav".to_owned()), "the current project's own file");
+    let missing = DiskTarget { backing: Backing::Card, project: "Gone.prj".to_owned() };
+    assert_eq!(read(&img, 225, Some(missing)), None, "a current project not on the disk holds nothing");
+    assert_eq!(read(&img, 225, Some(DiskTarget::internal())), None, "the current project is on the other disk");
+}

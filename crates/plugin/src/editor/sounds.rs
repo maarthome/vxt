@@ -7,7 +7,12 @@
 //!
 //! The flows drive the synth's own Disk screens (see `vxt_engine::flow`), on the project the OS has
 //! open: the internal one, or a project on the PC card.
+//!
+//! Samples the OS lists with no file in the work copy are read back from the internal disk when the
+//! OS saved them there, one at a time while the synth is idle, whichever tab shows; the rest are
+//! named under SAMPLES as `not in the saved copy` (see `work_copy::ReadBack`).
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,19 +20,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, Align2, RichText, Sense, Vec2};
-use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskTarget, PatchSource, ProjectFile};
+use vxt_engine::disk::{AudioFile, Backing, DiskInfo, DiskReply, DiskResult, DiskTarget, PatchSource, ProjectFile};
 use vxt_engine::flow::{FlowReply, FlowRequest, FlowResult, ImportedWave, ProjectLoad};
 use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::pc_card::{DEFAULT_CARD_BYTES, MAX_CARD_BYTES, MIN_CARD_BYTES};
+use vxt_engine::synth_state::UserSample;
 use vxt_engine::{CardFileReply, CardFileResult, CardMode, CardStatus, Status};
 
 use super::{
     CONTROL_WIDTH, DOT_ERROR, PickManyFuture, State, open_dialog, outline_button, outline_width, read_p00_body, readout, row,
     rule, segment_row,
 };
-use crate::hub::Snapshot;
+use crate::hub::{Hub, Snapshot};
 use crate::native_ui::{kit, theme};
-use crate::work_copy::{MAX_SAMPLE_FILE, SentFiles, keep_imported, keep_project};
+use crate::work_copy::{MAX_SAMPLE_FILE, ReadBack, SentFiles, keep_imported, keep_project};
 
 /// The sizes NEW CARD… offers, and their captions. The second is the default.
 const CARD_SIZES: [(u64, &str); 5] =
@@ -44,6 +50,10 @@ const MONO_BYTES_PER_SECOND: f64 = 88_200.0;
 /// A project folder's subfolders, as the OS writes them.
 const PATCH_DIR: &str = "Patch";
 const WAVE_DIR: &str = "Wave";
+/// Shown after the name of a sample the work copy has no file for.
+const NOT_SAVED: &str = "not in the saved copy";
+/// Flagged samples named under SAMPLES; the rest are counted.
+const FLAGS_SHOWN: usize = 6;
 
 /// The row an operation belongs to: its progress line and its outcome show under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +203,15 @@ struct Note {
     error: bool,
 }
 
+/// A disk request sent to the engine and waiting for its answer. The engine answers its disk
+/// requests one each, in order, so the answers are paired with these in order.
+#[derive(Debug)]
+enum DiskAsk {
+    Info,
+    /// A read-back of this sample, as the OS listed it when it was asked for.
+    Wave(UserSample),
+}
+
 /// An action that waits for CONFIRM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Confirm {
@@ -222,6 +241,11 @@ pub(super) struct Sounds {
     info_at: Option<Instant>,
     info_generation: u64,
     info_asked: Option<Instant>,
+    /// The disk requests waiting for their answers, oldest first, and the engine they went to.
+    disk_waiting: VecDeque<DiskAsk>,
+    disk_generation: u64,
+    /// Samples read back from the internal disk for the work copy, or flagged.
+    read_back: ReadBack,
 }
 
 impl Default for Sounds {
@@ -240,6 +264,9 @@ impl Default for Sounds {
             info_at: None,
             info_generation: 0,
             info_asked: None,
+            disk_waiting: VecDeque::new(),
+            disk_generation: 0,
+            read_back: ReadBack::default(),
         }
     }
 }
@@ -296,7 +323,8 @@ impl Sounds {
 pub(super) fn poll(ctx: &egui::Context, state: &mut State) {
     poll_dialog(ctx, state);
     poll_running(ctx, state);
-    poll_info(state);
+    poll_disk(state);
+    want_read_back(state, read_back_ready, Hub::request_project_wave);
 }
 
 fn poll_dialog(ctx: &egui::Context, state: &mut State) {
@@ -375,11 +403,33 @@ fn poll_running(ctx: &egui::Context, state: &mut State) {
     }
 }
 
-/// Take the disk info's answer, if one came.
-fn poll_info(state: &mut State) {
-    let Some(asked) = state.sounds.info_asked else { return };
-    match state.hub.take_disk_result() {
-        Some(result) => {
+/// Take the answers to the disk requests sent, in order. Those of an engine that was replaced are
+/// gone with it.
+fn poll_disk(state: &mut State) {
+    let generation = state.hub.generation();
+    let tab = &mut state.sounds;
+    if tab.disk_generation != generation {
+        tab.disk_generation = generation;
+        tab.disk_waiting.clear();
+        tab.info_asked = None;
+    }
+    tab.read_back.sync(generation);
+    // The info is asked for again after a while; a late answer still pairs with its request.
+    if tab.info_asked.is_some_and(|asked| asked.elapsed() >= INFO_TIMEOUT) {
+        tab.info_asked = None;
+    }
+    while !state.sounds.disk_waiting.is_empty()
+        && let Some(result) = state.hub.take_disk_result()
+    {
+        let Some(ask) = state.sounds.disk_waiting.pop_front() else { break };
+        disk_reply(state, ask, result);
+    }
+}
+
+/// The answer to `ask`.
+fn disk_reply(state: &mut State, ask: DiskAsk, result: DiskResult) {
+    match ask {
+        DiskAsk::Info => {
             state.sounds.info_asked = None;
             state.sounds.info_at = Some(Instant::now());
             state.sounds.info_generation = state.hub.generation();
@@ -387,8 +437,44 @@ fn poll_info(state: &mut State) {
                 state.sounds.info = Some(info);
             }
         }
-        None if asked.elapsed() >= INFO_TIMEOUT => state.sounds.info_asked = None,
-        None => {}
+        DiskAsk::Wave(sample) => {
+            let file = match result {
+                Ok(DiskReply::ProjectWave(file)) => file,
+                Ok(other) => {
+                    log::warn!("VXT Emulator: unexpected answer to the read-back of sample {}: {other:?}", sample.number);
+                    None
+                }
+                Err(e) => {
+                    log::info!("VXT Emulator: sample {} could not be read from the internal disk ({e})", sample.number);
+                    None
+                }
+            };
+            let (hub, tab) = (&state.hub, &mut state.sounds);
+            hub.with_sample_store(|store| tab.read_back.answered(store, &sample, file));
+        }
+    }
+}
+
+/// Whether a read-back may be asked for now: the V-Synth OS runs and nothing else uses the disk or
+/// the OS's screens (no operation, dialog, flow or card work), so it never waits behind a flow.
+fn read_back_ready(state: &State) -> bool {
+    state.card == CardMode::VSynth
+        && matches!(state.hub.snapshot().status, Some(Status::Ready { .. }))
+        && !is_busy(state, &state.hub.pc_card_status())
+}
+
+/// Ask `send` for the next sample to read back (see [`ReadBack::next`]), one at a time, once
+/// `ready` allows. Cheap when there is nothing to ask for: `ready` is only asked then.
+fn want_read_back(state: &mut State, ready: impl FnOnce(&State) -> bool, send: impl FnOnce(&Hub, u16) -> bool) {
+    if state.sounds.read_back.is_waiting() {
+        return;
+    }
+    let listed = state.hub.listed_samples();
+    let (hub, tab) = (&state.hub, &state.sounds);
+    let Some(sample) = hub.with_sample_store(|store| tab.read_back.next(&listed, store).cloned()) else { return };
+    if ready(state) && send(&state.hub, sample.number) {
+        state.sounds.read_back.asking(sample.number);
+        state.sounds.disk_waiting.push_back(DiskAsk::Wave(sample));
     }
 }
 
@@ -399,6 +485,7 @@ fn want_info(state: &mut State, snap: &Snapshot, busy: bool) {
     let outdated = tab.info_generation != state.hub.generation() || tab.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY);
     if ready && !busy && tab.info_asked.is_none() && outdated && state.hub.request_disk_info() {
         state.sounds.info_asked = Some(Instant::now());
+        state.sounds.disk_waiting.push_back(DiskAsk::Info);
     }
     if state.sounds.info_generation != state.hub.generation() && state.sounds.info_asked.is_none() {
         state.sounds.info = None;
@@ -1154,6 +1241,9 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
             small(ui, "Switch V-CARD to V-Synth to load samples, presets and projects.", theme::INK_SEC);
         }
         status(ui, state, Place::Samples);
+        if vsynth {
+            flagged_samples(ui, state);
+        }
         if state.sounds.offer_save && state.sounds.running.is_none() {
             ui.add_space(4.0);
             if outline_button(ui, "SAVE TO DISK", !busy) {
@@ -1162,6 +1252,39 @@ fn samples_row(ui: &mut egui::Ui, state: &mut State, busy: bool, vsynth: bool, c
             }
         }
     });
+}
+
+/// The samples the OS lists that the work copy has no file for, each followed by
+/// [`NOT_SAVED`]; past [`FLAGS_SHOWN`] they are counted.
+fn flagged_samples(ui: &mut egui::Ui, state: &State) {
+    const HOVER: &str = "The DAW project keeps no file of this sample, so a rebuild cannot bring it back. \
+                         Load it again with LOAD SAMPLES\u{2026}, or save the project on the synth (Disk \u{2192} Save Project).";
+    let listed = state.hub.listed_samples();
+    if listed.is_empty() {
+        return;
+    }
+    let names: Vec<String> = state.hub.with_sample_store(|store| {
+        state.sounds.read_back.flagged(&listed, store).iter().map(|s| format!("{:03} {}", s.number, s.name.trim_end())).collect()
+    });
+    if names.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    let font = theme::font_ui(ui.painter(), 11.0);
+    for name in names.iter().take(FLAGS_SHOWN) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (text, colour) in [(name.as_str(), theme::INK), (NOT_SAVED, theme::INK_SEC)] {
+                let width = kit::text_width(ui.painter(), &font, text);
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+                ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, text, font.clone(), colour);
+                response.on_hover_text(HOVER);
+            }
+        });
+    }
+    if names.len() > FLAGS_SHOWN {
+        small(ui, &format!("and {} more {NOT_SAVED}", names.len() - FLAGS_SHOWN), theme::INK_SEC);
+    }
 }
 
 /// A small menu under a button (`open` holds the button's rectangle while it shows), with one

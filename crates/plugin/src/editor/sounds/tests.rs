@@ -39,6 +39,108 @@ fn a_loaded_presets_samples_go_into_the_sample_store() {
     assert_eq!(s.sounds.note.as_ref().map(|n| n.error), Some(false));
 }
 
+/// The OS's sample list as a refresh reads it, kept for SOUNDS.
+fn list_samples(s: &State, samples: &[(u16, &str, bool)]) {
+    let samples = samples
+        .iter()
+        .map(|&(number, name, edited)| vxt_engine::synth_state::UserSample { number, name: name.into(), edited, bytes: 0 })
+        .collect();
+    let part = vxt_engine::PatchPart {
+        current_patch: 0,
+        edit_buffer: [0; vxt_engine::p00::BODY_LEN],
+        edited: false,
+        project_saved: false,
+        slots: Vec::new(),
+        samples,
+    };
+    assert!(s.hub.keep_work_copy(Some(&part), CardMode::VSynth, s.hub.work.epoch()));
+}
+
+/// Ask for the next read-back as the tab does once the synth is idle; returns the numbers sent.
+fn read_back_round(s: &mut State) -> Vec<u16> {
+    let mut sent = Vec::new();
+    want_read_back(s, |_| true, |_, number| {
+        sent.push(number);
+        true
+    });
+    sent
+}
+
+/// The text the SOUNDS tab draws, one shape per line.
+fn sounds_text(s: &mut State) -> String {
+    fn walk(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+            _ => {}
+        }
+    }
+    s.setup_open = true;
+    crate::editor::SetupTab::Sounds.save(&s.params);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::skin::fonts());
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 2000.0))),
+        ..Default::default()
+    };
+    let mut text = String::new();
+    for _ in 0..2 {
+        text.clear();
+        let out = ctx.run(input.clone(), |ctx| crate::editor::draw(ctx, s));
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut text);
+        }
+    }
+    text
+}
+
+/// A sample the OS lists unedited (saved by its Save Project) with no file in the store is read
+/// back from the internal disk: the engine's answer goes into the store under the OS's name and
+/// the file's name on the disk. Each number is asked for once per engine run; one the disk has no
+/// file for is flagged and not asked again.
+#[test]
+fn an_unedited_sample_without_a_file_is_read_back_once() {
+    let mut s = state();
+    list_samples(&s, &[(225, "Pad", false), (226, "Lost", false)]);
+    assert_eq!(read_back_round(&mut s), [225]);
+    assert_eq!(read_back_round(&mut s), [0u16; 0], "one at a time: nothing more while 225 is asked");
+    assert!(!sounds_text(&mut s).contains(NOT_SAVED), "a sample being read back is not flagged");
+
+    let bytes = vec![5u8; 64];
+    let wav = AudioFile { name: "225 Pad.wav".into(), bytes: bytes.clone() };
+    let ask = s.sounds.disk_waiting.pop_front().expect("the read-back waits for its answer");
+    disk_reply(&mut s, ask, Ok(DiskReply::ProjectWave(Some(wav))));
+    let kept: Vec<_> = s.hub.with_sample_store(|store| {
+        store.files().map(|f| (f.number, f.os_name.clone(), f.file_name.clone(), f.bytes.clone(), f.edited)).collect()
+    });
+    assert_eq!(kept, [(225, "Pad".to_owned(), "225 Pad.wav".to_owned(), bytes, false)]);
+    assert!(s.hub.saved.is_dirty(), "the work copy is saved again");
+
+    assert_eq!(read_back_round(&mut s), [226]);
+    let ask = s.sounds.disk_waiting.pop_front().expect("226 asked");
+    disk_reply(&mut s, ask, Ok(DiskReply::ProjectWave(None)));
+    assert_eq!(read_back_round(&mut s), [0u16; 0], "asked once per engine run");
+    let text = sounds_text(&mut s);
+    assert!(text.contains("226 Lost") && text.contains(NOT_SAVED), "226 is flagged:\n{text}");
+    assert!(!text.contains("225 Pad"), "225 has its file");
+}
+
+/// A sample the OS marks edited (imported or recorded and not saved) with no file is never read
+/// back (the disk's copy, if any, is stale): SOUNDS flags it at once.
+#[test]
+fn an_edited_sample_without_a_file_is_flagged() {
+    let mut s = state();
+    list_samples(&s, &[(230, "Take 1", true)]);
+    assert_eq!(read_back_round(&mut s), [0u16; 0], "no request");
+    assert!(s.sounds.disk_waiting.is_empty());
+    let text = sounds_text(&mut s);
+    let line = text.lines().position(|l| l.contains("230 Take 1")).expect("the sample is named");
+    assert_eq!(text.lines().nth(line + 1), Some(NOT_SAVED), "the flag follows its name:\n{text}");
+}
+
 #[test]
 fn closing_setup_closes_the_sounds_menus() {
     let button = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(80.0, 20.0));
