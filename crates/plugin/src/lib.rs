@@ -672,7 +672,7 @@ mod tests {
         // Only the note-on is left, and only processed audio ends it.
         let stopped = |plugin: &VxtEmulator, what: &str| {
             assert_eq!(plugin.hub.saved.held_notes(), 0, "{what}: no note held");
-            assert_eq!(plugin.hub.saved.playing_reason(), Some("note-on"), "{what}: the transport is not playing");
+            assert_eq!(plugin.hub.saved.playing_reason(std::time::Instant::now()), Some("note-on"), "{what}: the transport is not playing");
         };
         let mut plugin = VxtEmulator::default();
         playing(&plugin);

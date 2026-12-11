@@ -402,9 +402,12 @@ pub struct WorkCopyState {
     same_load: AtomicBool,
     /// Whether the last host load (not a set of the running state again) had no machine state.
     last_load_empty: AtomicBool,
-    /// When an empty state was set again while the empty load before it rebuilds its copy: the
-    /// `work-copy` set that follows says whether it is the same load (see `MachineState::set`).
-    empty_repeat: Mutex<Option<Instant>>,
+    /// The host load's turn: held through each `machine-state` and `work-copy` set and through
+    /// the refresher's [`Hub::settle_empty_repeat`], so no two of them interleave. It holds when
+    /// an empty state was set again while the empty load before it rebuilds its copy: the
+    /// `work-copy` set that follows claims it first thing and says whether it is the same load
+    /// (see `MachineState::set`); if none comes, the refresher does.
+    load_turn: Mutex<Option<Instant>>,
     /// When a host load that brought a machine state was set; cleared by the `work-copy` set that
     /// brings its copy. A project saved without a copy (by an older version, or before anything
     /// changed) gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
@@ -441,15 +444,10 @@ impl WorkCopyState {
         self.last_load_empty.store(empty, Ordering::Release);
     }
 
-    /// Whether the `machine-state` set just made was an empty state again while the empty load
-    /// before it rebuilds its copy (see `MachineState::set`).
-    pub(crate) fn note_empty_repeat(&self, repeat: bool) {
-        *lock(&self.empty_repeat) = repeat.then(Instant::now);
-    }
-
-    /// Take the empty state set again, if one waits for its copy: when it was set.
-    fn take_empty_repeat(&self) -> Option<Instant> {
-        lock(&self.empty_repeat).take()
+    /// Take the host load's turn (see `load_turn`): held until the guard drops. It holds when an
+    /// empty state set again waits for its copy.
+    pub(crate) fn load_turn(&self) -> MutexGuard<'_, Option<Instant>> {
+        lock(&self.load_turn)
     }
 
     /// Whether the copy the host loaded holds the same work as `copy` (see [`same_work`]).
@@ -988,15 +986,12 @@ impl Hub {
     /// existed): another preset's, with no copy, so it takes effect as `WorkCopyField::set` would
     /// let it. The refresher calls it each tick, parked or not.
     pub(crate) fn settle_empty_repeat(&self, now: Instant) {
-        let due = {
-            let mut repeat = lock(&self.work.empty_repeat);
-            let due = repeat.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS);
-            if due {
-                *repeat = None;
-            }
-            due
-        };
-        if due {
+        // The turn is held through the load: a `work-copy` set that claims the record, or a new
+        // `machine-state` set, comes before (and the record is gone or new) or after (and finds
+        // this load done).
+        let mut turn = self.work.load_turn();
+        if turn.is_some_and(|set| now.saturating_duration_since(set) >= LOAD_FIELDS) {
+            *turn = None;
             self.load_machine_state(Ok(Vec::new()), true);
         }
     }
@@ -1150,6 +1145,10 @@ fn same_work(a: &WorkCopy, b: &WorkCopy) -> bool {
 
 impl PersistentField<'_, String> for WorkCopyField {
     fn set(&self, text: String) {
+        // The host load's turn, through the whole set. An empty state set again is claimed before
+        // anything else, so the refresher cannot settle it while a large copy decodes.
+        let mut turn = self.hub.work.load_turn();
+        let repeat = turn.take().is_some();
         // The state the engine runs, set again: its copy, the rebuild and the pin stay as they are.
         if self.hub.work.same_load.swap(false, Ordering::AcqRel) {
             return;
@@ -1167,7 +1166,9 @@ impl PersistentField<'_, String> for WorkCopyField {
         // preset's, with another copy or none, and it takes effect now: the engine starts again
         // from a fresh boot (it may already rebuild the replaced copy), and this copy is offered to
         // it as to any load's start.
-        if self.hub.work.take_empty_repeat().is_some() {
+        #[cfg(test)]
+        self.hub.run_point("work copy decoded");
+        if repeat {
             if let Some(Ok(copy)) = &decoded
                 && self.hub.work.offered_is(copy)
             {
@@ -2037,6 +2038,54 @@ mod tests {
         hub.stop();
     }
 
+    /// The refresher's settle and the host's field sets take turns. A copy that decodes slowly
+    /// (longer than `LOAD_FIELDS`) has claimed the empty state set again first, so the refresher
+    /// settles nothing and the same work runs on without a second rebuild. A new load that comes
+    /// while the refresher settles one waits for it, and wins.
+    #[test]
+    fn the_refresher_and_the_host_load_take_turns() {
+        type Waiting = Arc<Mutex<Option<std::thread::JoinHandle<()>>>>;
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let text = |copy: &WorkCopy| encode_base64(&copy.encode());
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        WorkCopyField::new(Arc::clone(&hub)).set(text(&copy()));
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(copy()));
+        let running = hub.generation();
+        // At the point `name`, `then` runs on another thread while this one waits a moment.
+        let meanwhile = |name: &'static str, then: fn(&Arc<Hub>)| -> Waiting {
+            let waiting = Waiting::default();
+            hub.at_point(name, {
+                let waiting = Arc::clone(&waiting);
+                let weak = Arc::downgrade(&hub);
+                move |_: &Hub| {
+                    let hub = weak.upgrade().expect("the hub");
+                    *lock(&waiting) = Some(std::thread::spawn(move || then(&hub)));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            waiting
+        };
+
+        // The same copy set again, decoding slowly: the refresher tries to settle meanwhile.
+        let settler = meanwhile("work copy decoded", |hub| hub.settle_empty_repeat(Instant::now() + LOAD_FIELDS));
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        WorkCopyField::new(Arc::clone(&hub)).set(text(&copy()));
+        lock(&settler).take().expect("the settle ran").join().expect("settled");
+        assert_eq!(hub.generation(), running, "nothing restarts");
+        assert!(hub.rebuild_pending());
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), None, "no second rebuild");
+
+        // An empty state again and no copy: the refresher settles it, and a new load comes then.
+        let loader = meanwhile("host load cleared", |hub| MachineState::new(Arc::clone(hub)).set(encode_base64(&[7u8; 32])));
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        hub.settle_empty_repeat(Instant::now() + LOAD_FIELDS);
+        lock(&loader).take().expect("the load ran").join().expect("loaded");
+        assert_eq!(*hub.saved.text(), encode_base64(&[7u8; 32]), "the new load's delta is the saved one");
+        assert!(hub.saved.applied_is(&[7u8; 32]), "and the engine runs it");
+        hub.stop();
+    }
+
     /// The first start after the host load, not restored: the loaded copy is rebuilt, once, and
     /// a later restart in the same session rebuilds nothing.
     #[test]
@@ -2544,9 +2593,11 @@ mod tests {
         hub.saved.note_midi(&[0x90, 60, 100]);
         hub.saved.note_midi(&[0x80, 60, 0]);
         process(false, Duration::from_secs(1), 0.0);
-        assert!(!hub.read_back_gate(true, late), "a note-on a second of audio ago");
+        // Read while blocks come (a host that stops processing ends the note-on's window).
+        let soon = || Instant::now() + SETTLE;
+        assert!(!hub.read_back_gate(true, soon()), "a note-on a second of audio ago");
         process(false, NOTE_QUIET.saturating_sub(Duration::from_secs(1)), 0.0);
-        assert!(hub.read_back_gate(true, late));
+        assert!(hub.read_back_gate(true, soon()));
 
         process(true, Duration::from_millis(10), 0.0);
         assert!(!hub.read_back_gate(true, late), "the transport plays");

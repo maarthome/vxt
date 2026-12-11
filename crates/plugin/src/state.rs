@@ -16,8 +16,10 @@
 //!   cannot cover while it sounds, so playback always wins. A state changed while the synth plays
 //!   is captured once it stops. The playing windows are measured in processed audio, not in wall
 //!   time ([`SavedState::note_block`]): an offline render, however fast or slow, reads as real time
-//!   does, and nothing lapses because blocks stop coming. A held note or a playing transport stands
-//!   as the last block left it; a reset, a deactivation or a new engine port forgets them, so a lost
+//!   does. A host that stops processing while the synth sounds keeps captures back; one that
+//!   stops once the output is silent ends a note-on's window after [`NOTE_QUIET`] without a block
+//!   (nobody plays through the plugin then). A held note or a playing transport stands as the
+//!   last block left it; a reset, a deactivation or a new engine port forgets them, so a lost
 //!   note-off never holds captures back for good. Closing the editor takes one more, if
 //!   changed and not playing; deactivating the plugin takes one, if changed, on a helper thread. A
 //!   capture begun before the last change settled leaves it logged for the next one.
@@ -109,6 +111,10 @@ impl MachineState {
 
 impl PersistentField<'_, String> for MachineState {
     fn set(&self, text: String) {
+        // The host load's turn, through the whole set: the refresher settles no empty state set
+        // again meanwhile (see `Hub::settle_empty_repeat`). A new load drops one waiting.
+        let mut turn = self.hub.work.load_turn();
+        *turn = None;
         let decoded = decode_base64(&text);
         // The state the running engine was started from, set again (some hosts set it twice when
         // a project opens; an undo, an A/B compare): the engine keeps running as it is, so its
@@ -127,8 +133,8 @@ impl PersistentField<'_, String> for MachineState {
         // refresher once none came (see `Hub::settle_empty_repeat`). Another preset's empty state,
         // with another copy or none, takes effect then.
         let repeat = decoded.as_ref().is_ok_and(Vec::is_empty) && self.hub.rebuilds_empty_load();
-        self.hub.work.note_empty_repeat(repeat);
         if repeat {
+            *turn = Some(Instant::now());
             return;
         }
         self.hub.load_machine_state(decoded, false);
@@ -347,8 +353,8 @@ pub struct SavedState {
     last_note_on: AtomicU64,
     /// Whether the host's transport played in the last audio block.
     transport_playing: AtomicBool,
-    /// When the last audio block came (wall time), in the same form as `last_change`. Only read by
-    /// [`SavedState::last_block_age`]: no guard lapses with it.
+    /// When the last audio block came (wall time), in the same form as `last_change` (see
+    /// [`SavedState::last_block_age`]).
     last_block: AtomicU64,
     /// Set by any change since the running engine started (cleared by [`SavedState::engine_started`]):
     /// unlike the change log, a capture does not clear it, so it says whether the engine still
@@ -478,7 +484,8 @@ impl SavedState {
     ///
     /// The note-on and sound windows ([`NOTE_QUIET`], [`SOUND_QUIET`]) count only processed audio,
     /// so they read the same whether the host renders in real time or offline, faster or slower,
-    /// and a host that stops processing leaves them where they stood. The transport and the held
+    /// and a host that stops processing leaves them where they stood (but for a silent note-on's,
+    /// see [`SavedState::playing_reason`]). The transport and the held
     /// notes stand as the last block left them too, until a block, a reset, a deactivation or a new
     /// engine port changes them ([`SavedState::note_stopped`]).
     #[allow(
@@ -509,10 +516,10 @@ impl SavedState {
             && Duration::from_nanos(self.processed.load(Ordering::Relaxed).saturating_sub(last - 1)) < window
     }
 
-    /// How long ago (wall time) the last audio block came, if any came. No guard lapses with it:
-    /// a host that stops processing while the synth sounds, plays or holds a note keeps captures
-    /// back until it processes again or resets; this is where a later rule for one that stopped
-    /// would read how long it has been.
+    /// How long ago (wall time) the last audio block came, if any came. Only a silent note-on's
+    /// window ends with it ([`SavedState::playing_reason`]): a host that stops processing while
+    /// the synth sounds, plays or holds a note keeps captures back until it processes again or
+    /// resets.
     #[must_use]
     pub fn last_block_age(&self, now: Instant) -> Option<Duration> {
         let last = self.last_block.load(Ordering::Relaxed);
@@ -635,7 +642,7 @@ impl SavedState {
         if recent(&self.last_failed, FAILED_RETRY) {
             return Some("failed");
         }
-        if let Some(playing) = self.playing_reason() {
+        if let Some(playing) = self.playing_reason(now) {
             return Some(playing);
         }
         if Self::within(&self.last_change, now, SETTLE) {
@@ -644,28 +651,34 @@ impl SavedState {
         None
     }
 
-    /// What says the synth plays, if anything: the last block's transport plays, a note is held,
-    /// less than [`NOTE_QUIET`] of audio was processed since the last note-on, or less than
-    /// [`SOUND_QUIET`] since the output last sounded. None of it depends on the wall clock (see
-    /// [`SavedState::note_block`]).
-    pub(crate) fn playing_reason(&self) -> Option<&'static str> {
+    /// What says the synth plays at `now`, if anything: the last block's transport plays, a note
+    /// is held, less than [`NOTE_QUIET`] of audio was processed since the last note-on, or less
+    /// than [`SOUND_QUIET`] since the output last sounded. Measured in processed audio (see
+    /// [`SavedState::note_block`]), with one exception: the note-on window also ends once the
+    /// output has been silent for [`SOUND_QUIET`] of processed audio and no block has come for
+    /// [`NOTE_QUIET`] of wall time at `now`. Nobody plays through the plugin then (a host that
+    /// stops processing once a short note has died away); a host that stops while the output
+    /// still sounds, the transport plays or a note is held keeps captures back.
+    pub(crate) fn playing_reason(&self, now: Instant) -> Option<&'static str> {
+        let sounding = self.processed_within(&self.last_sound, SOUND_QUIET);
+        let idle = self.last_block_age(now).is_none_or(|age| age >= NOTE_QUIET);
         if self.transport_playing.load(Ordering::Relaxed) {
             Some("transport")
         } else if self.held_notes() > 0 {
             Some("held notes")
-        } else if self.processed_within(&self.last_note_on, NOTE_QUIET) {
+        } else if self.processed_within(&self.last_note_on, NOTE_QUIET) && (sounding || !idle) {
             Some("note-on")
-        } else if self.processed_within(&self.last_sound, SOUND_QUIET) {
+        } else if sounding {
             Some("sound")
         } else {
             None
         }
     }
 
-    /// Whether the synth plays ([`SavedState::playing_reason`]). No capture runs then.
+    /// Whether the synth plays at `now` ([`SavedState::playing_reason`]). No capture runs then.
     #[must_use]
-    pub fn is_playing(&self) -> bool {
-        self.playing_reason().is_some()
+    pub fn is_playing(&self, now: Instant) -> bool {
+        self.playing_reason(now).is_some()
     }
 
     /// Whether the synth is not playing ([`SavedState::is_playing`]) and the last change is
@@ -673,7 +686,7 @@ impl SavedState {
     /// internal disk, which pauses the engine as a capture does.
     #[must_use]
     pub fn is_quiet(&self, now: Instant) -> bool {
-        !self.is_playing() && !Self::within(&self.last_change, now, SETTLE)
+        !self.is_playing(now) && !Self::within(&self.last_change, now, SETTLE)
     }
 
     /// Take the change log before a refresh starts: the refresh covers these changes. A change made
@@ -950,7 +963,7 @@ impl Hub {
 
     /// Whether [`Hub::save_soon`] may capture now: changed, not stopping, and parked or not playing.
     fn flush_allowed(&self) -> bool {
-        self.saved.is_dirty() && !self.saved.is_stopping() && (self.is_parked() || !self.saved.is_playing())
+        self.saved.is_dirty() && !self.saved.is_stopping() && (self.is_parked() || !self.saved.is_playing(Instant::now()))
     }
 
     /// Whether an engine runs that was started from `delta` (not empty): setting it again
@@ -1431,11 +1444,13 @@ mod tests {
         saved.note_midi(&[0x82, 60, 0]);
         assert_eq!(saved.held_notes(), 1, "a note-off on another channel leaves the note held");
         saved.note_midi(&[0x81, 60, 0]);
-        assert!(!saved.refresh_due(later), "no audio processed since the note-on");
+        // Read while blocks come: a host that stops processing ends a silent note-on's window.
+        let soon = || Instant::now() + SETTLE;
+        assert!(!saved.refresh_due(soon()), "no audio processed since the note-on");
         render(&saved, false, NOTE_QUIET.saturating_sub(BLOCK), 0.0);
-        assert!(!saved.refresh_due(later), "less than NOTE_QUIET of audio since the note-on");
+        assert!(!saved.refresh_due(soon()), "less than NOTE_QUIET of audio since the note-on");
         render(&saved, false, BLOCK, 0.0);
-        assert!(saved.refresh_due(later), "due once NOTE_QUIET of audio was processed after it");
+        assert!(saved.refresh_due(soon()), "due once NOTE_QUIET of audio was processed after it");
 
         render(&saved, false, BLOCK, 0.01);
         assert!(!saved.refresh_due(later), "the output sounds");
@@ -1477,7 +1492,7 @@ mod tests {
 
         saved.note_midi(&[0x90, 60, 100]);
         render(&saved, false, NOTE_QUIET, 0.0);
-        assert_eq!(saved.playing_reason(), Some("held notes"));
+        assert_eq!(saved.playing_reason(gap), Some("held notes"));
         assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "a held note stands");
         saved.note_midi(&[0x80, 60, 0]);
         assert!(saved.refresh_due(gap), "released");
@@ -1487,16 +1502,20 @@ mod tests {
         render(&saved, false, SOUND_QUIET, 0.0);
         assert!(saved.refresh_due(gap), "silent audio after it");
 
+        // A note-on, silent: its window stands while blocks come (a pause between notes), and
+        // ends once no block has come for NOTE_QUIET (nobody plays through the plugin).
         saved.note_midi(&[0x90, 60, 100]);
         saved.note_midi(&[0x80, 60, 0]);
-        assert!(!saved.refresh_due(gap) && !saved.refresh_due(long), "no audio since the note-on");
+        assert_eq!(saved.playing_reason(Instant::now()), Some("note-on"));
+        assert!(!saved.refresh_due(t0), "a block came a second ago");
+        assert!(saved.refresh_due(gap), "silent, and no block for NOTE_QUIET");
         render(&saved, false, NOTE_QUIET, 0.0);
-        assert!(saved.refresh_due(gap));
+        assert!(saved.refresh_due(t0), "NOTE_QUIET of audio after it");
 
         // A stop forgets a held note and the transport, however the last block left them.
         saved.note_midi(&[0x90, 60, 100]);
         render(&saved, true, NOTE_QUIET, 0.0);
-        assert_eq!(saved.playing_reason(), Some("transport"));
+        assert_eq!(saved.playing_reason(gap), Some("transport"));
         saved.note_stopped();
         assert_eq!(saved.held_notes(), 0, "a stop forgets the held notes");
         assert!(saved.refresh_due(gap), "and the transport");
@@ -1505,6 +1524,36 @@ mod tests {
         let at = Instant::now();
         saved.note_block(false, 480, 48_000.0, at);
         assert_eq!(saved.last_block_age(at + Duration::from_secs(10)), Some(Duration::from_secs(10)));
+    }
+
+    /// A short note dies away and the host stops processing (some ignore the plugin's keep-alive):
+    /// after `SOUND_QUIET` of processed silence and `NOTE_QUIET` of wall time with no block, nobody
+    /// plays through the plugin, so the note-on's window no longer holds captures back. A host
+    /// that stops while the note still sounds holds them, however long.
+    #[test]
+    fn a_host_that_stops_after_a_note_died_away_lets_captures_run() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        saved.note_midi(&[0x90, 60, 100]);
+        render(&saved, false, Duration::from_millis(100), 0.3);
+        saved.note_midi(&[0x80, 60, 0]);
+        render(&saved, false, Duration::from_secs(1), 0.0);
+        let last = Instant::now();
+        assert_eq!(saved.playing_reason(last), Some("note-on"), "blocks come: a pause between notes");
+        assert_eq!(saved.playing_reason(last + Duration::from_millis(1900)), Some("note-on"));
+        let gap = last + Duration::from_secs(3);
+        assert_eq!(saved.playing_reason(gap), None, "no block for 3 s after 1 s of silence");
+        assert!(saved.refresh_due(gap));
+
+        // The same without the silent audio: the host stopped while the note sounded.
+        let saved = SavedState::default();
+        saved.note_change(Change::Edit);
+        saved.note_midi(&[0x90, 60, 100]);
+        render(&saved, false, Duration::from_millis(100), 0.3);
+        saved.note_midi(&[0x80, 60, 0]);
+        let gap = Instant::now() + Duration::from_secs(3);
+        assert_eq!(saved.playing_reason(gap), Some("note-on"));
+        assert!(!saved.refresh_due(gap) && !saved.refresh_due(gap + Duration::from_hours(1)), "still held");
     }
 
     /// Silence is processed silent audio: wall time alone ends no sound, and a sounding block
@@ -1536,6 +1585,7 @@ mod tests {
         let t0 = Instant::now();
         let step = Duration::from_secs_f64(512.0 / 48_000.0);
         let mut at = t0;
+        let mut last = t0;
         let mut reasons = Vec::new();
         // In 2048-frame steps at 48 kHz (42.7 ms): the transport plays, then a note, then its
         // release sounds, then silence.
@@ -1554,12 +1604,15 @@ mod tests {
             for _ in 0..4 {
                 realtime.note_block(playing, 512, 48_000.0, at);
                 realtime.note_output(swing);
+                last = at;
                 at += step;
             }
             bounce.note_block(playing, 4096, 96_000.0, t0);
             bounce.note_output(swing);
-            assert_eq!(bounce.playing_reason(), realtime.playing_reason(), "step {i}");
-            reasons.push(realtime.playing_reason());
+            // Each read as the block ends.
+            let reason = realtime.playing_reason(last);
+            assert_eq!(bounce.playing_reason(t0), reason, "step {i}");
+            reasons.push(reason);
         }
         // Each guard held where it should: the held note until its note-off (step 30), the note-on
         // for NOTE_QUIET of audio after its step (20) began, through step 65; the release sound
@@ -1570,10 +1623,10 @@ mod tests {
         assert_eq!(reasons[65], Some("note-on"));
         assert_eq!(reasons[66], None, "NOTE_QUIET of audio after the note-on");
         assert!(reasons[66..].iter().all(Option::is_none), "nothing after");
-        let quiet = Instant::now() + SETTLE;
         realtime.note_change(Change::Edit);
         bounce.note_change(Change::Edit);
-        assert_eq!(bounce.refresh_due(quiet), realtime.refresh_due(quiet));
+        let quiet = Instant::now() + SETTLE;
+        assert!(bounce.refresh_due(quiet) && realtime.refresh_due(quiet), "both due once settled");
     }
 
     /// A host load empties the change log, and a refresh running across the load puts back none of
