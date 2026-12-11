@@ -1524,6 +1524,27 @@ mod tests {
         hub.stop();
     }
 
+    /// A capture requested before a host load and delivered after it reads the machine the load
+    /// replaces: it is not kept, neither saved with the loaded state nor made the next start's.
+    /// Also when it arrives between the `machine-state` set and the `work-copy` set, before the
+    /// copy is pinned.
+    #[test]
+    fn a_capture_from_before_a_host_load_is_not_kept() {
+        let host = [7u8; 32];
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let requested = hub.work.epoch();
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&host));
+        assert!(!hub.keep_capture(&[9u8; 32], None, requested), "between the two fields");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host));
+        WorkCopyField::new(Arc::clone(&hub)).set(encode_base64(&copy().encode()));
+        assert!(!hub.keep_capture(&[9u8; 32], None, requested), "after both");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
+        hub.saved.keep_newest_for_restart();
+        assert_eq!(hub.saved.take_pending().as_deref(), Some(&host[..]), "the next start's is the host's delta");
+        hub.stop();
+    }
+
     /// The host deactivates the plugin during the fresh boot, before the rebuild is decided (the
     /// refresher does not tend the copy while parked), for longer than the grace period: the
     /// release takes one more refresh, which reads the fresh boot (a stand-in capture: no OS

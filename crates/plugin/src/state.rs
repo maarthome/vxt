@@ -257,6 +257,19 @@ impl SavedState {
         *Self::lock(&self.newest) = text;
     }
 
+    /// Keep `delta` as the state to save if `keep` says so, asked under the lock a host load's
+    /// [`set_pending`](Self::set_pending) takes to store its delta: the check and the store are
+    /// one step against a load. Encoded before the lock is taken. Returns whether it was kept.
+    pub fn store_if(&self, delta: &[u8], keep: impl FnOnce() -> bool) -> bool {
+        let text = Arc::new(encode_base64(delta));
+        let mut newest = Self::lock(&self.newest);
+        if !keep() {
+            return false;
+        }
+        *newest = text;
+        true
+    }
+
     /// The newest delta as base64 text (empty when there is none). Only clones a pointer.
     #[must_use]
     pub fn text(&self) -> Arc<String> {
@@ -519,12 +532,15 @@ impl Hub {
     /// then a fresh boot without the user's work, and its delta, saved with the copy or made the
     /// next start's (a release after a long deactivation), would restore at the next start and
     /// leave the copy unrebuilt. The host's delta stays the saved one, so that start is fresh
-    /// again and the rebuild still due. Returns whether the capture was kept.
+    /// again and the rebuild still due. Nor is a capture requested before a host load, a reset or
+    /// a work-copy load (the work copy's epoch moved since `epoch`): it read the machine they
+    /// replace. A host load bumps the epoch before it stores its delta, and the check is made
+    /// under the lock that store takes ([`SavedState::store_if`]), so a capture either lands
+    /// before the load's delta (which replaces it) or is dropped. Returns whether it was kept.
     pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64) -> bool {
-        if self.rebuild_pending() {
+        if !self.saved.store_if(delta, || self.work.epoch() == epoch && !self.rebuild_pending()) {
             return false;
         }
-        self.saved.store(delta);
         if let Some(card) = self.engine_card() {
             self.keep_work_copy(part, card, epoch);
         }

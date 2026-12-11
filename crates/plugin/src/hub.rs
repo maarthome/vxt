@@ -576,10 +576,11 @@ impl Hub {
     pub fn reset_to_factory(&self) -> bool {
         let Some(package) = self.package() else { return false };
         let card = self.card();
+        // The user's work goes with it: the factory state has none. Cleared first: its epoch
+        // drops a capture of the machine before the reset (see `Hub::keep_capture`).
+        self.clear_work_copy();
         // An empty delta restores as a fresh boot; the refresher takes a real one once it runs.
         self.saved.store(&[]);
-        // The user's work goes with it: the factory state has none.
-        self.clear_work_copy();
         self.saved.note_change();
         self.set_package_and_card(&package, card, Start::Reset);
         true
