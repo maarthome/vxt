@@ -571,3 +571,94 @@ fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
         assert!(again > SILENT, "[{label}] the state taken after the way back is silent (rms {again:.6})");
     }
 }
+
+/// The work part a state request reads at the same pause as the state: the one slot written since
+/// the boot and no other, the edit buffer as the state holds it (edited, so the project is not
+/// saved), the selected patch and the samples. While a flow runs the request answers busy at once,
+/// like a plain state request.
+#[test]
+#[ignore = "runs a flow on the user's OS package; see the module docs"]
+fn work_part_lists_the_written_slot_and_the_edit() {
+    let Some((zip, cache, snap, package)) = firmware() else { return };
+    let boot = Machine::load_state(&snap).expect("load boot snapshot");
+    let factory_18 = synth_state::user_slot(&boot.board.xt_ram, 18).expect("slot 18");
+    assert_ne!(synth_state::user_slot(&boot.board.xt_ram, 17), Some(factory_18), "slots 17 and 18 differ at the boot");
+    drop(boot);
+
+    let mut live = start_live(Config::new(&zip, &cache));
+    settle(&mut live);
+    // Slot 17 gets patch 18's body: a valid patch that differs from 17's. The load selects slot 17.
+    let body = vxt_engine::p00::ram_to_file(&factory_18).to_vec();
+    assert!(live.engine.load_patches(vec![vxt_engine::p00::PatchFile { slot: 17, body }]));
+    let started = Instant::now();
+    let loaded = loop {
+        let _ = pull(&mut live, Duration::from_millis(100));
+        if let Some(result) = live.engine.take_patch_load() {
+            break result;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "the patch load did not end");
+    };
+    assert_eq!(loaded, vxt_engine::p00::PatchLoadResult::Loaded(1));
+    let _ = pull(&mut live, Duration::from_millis(500));
+    // An edit of the edit buffer (zone 0's TVA level), as the editor sends it.
+    assert!(live.engine.send_midi_raw(synth_state::dt1_u7(synth_state::addr_zone(0, 0x07), 50)));
+    let _ = pull(&mut live, Duration::from_millis(500));
+
+    let requester = live.engine.state_requester();
+    let (saved, timing, part) = requester.request_work(Duration::from_secs(10)).expect("a state and its work part");
+    let part = part.expect("the V-Synth OS runs with a known patch layout");
+    eprintln!(
+        "request_work: encode {:.1} ms, wait {:.1} ms, delta {:.1} ms, work part {:.1} ms; slots {:?}, patch {}, edited {}, saved {}, samples {:?}",
+        timing.encode.as_secs_f64() * 1000.0,
+        timing.wait.as_secs_f64() * 1000.0,
+        timing.delta.as_secs_f64() * 1000.0,
+        timing.work.as_secs_f64() * 1000.0,
+        part.slots.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        part.current_patch,
+        part.edited,
+        part.project_saved,
+        part.samples
+    );
+    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
+    let edit = synth_state::edit_buffer(&m.board.xt_ram).expect("edit buffer");
+    assert_eq!(part.slots.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [17], "only the written slot differs from the boot");
+    assert!(part.slots[0].1 == factory_18, "the slot holds the written body");
+    assert!(part.edit_buffer == edit, "the edit buffer is the one in the state");
+    assert!(part.edit_buffer != factory_18, "the edit buffer holds the edit");
+    assert!(part.edited && edit[0] == 1, "the edit buffer is marked edited");
+    assert_eq!(part.current_patch, 17, "the selected patch");
+    assert_eq!(part.current_patch, synth_state::SynthState::read_from_machine(&m).expect("OS state").patch_num);
+    assert_eq!(part.samples, synth_state::user_samples(&m.board.sdram), "the samples of the state");
+    assert!(!part.project_saved, "an edited patch is not saved");
+
+    // While a flow runs: busy at once, as for a plain state request.
+    let files = vec![AudioFile { name: "Work.wav".into(), bytes: sine_wav() }];
+    assert!(live.engine.run_flow(FlowRequest::ImportSamples(files)));
+    let started = Instant::now();
+    let mut busy_answers = 0;
+    let result = loop {
+        let _ = pull(&mut live, Duration::from_millis(250));
+        if let Some(result) = live.engine.take_flow_result() {
+            break result;
+        }
+        assert!(started.elapsed() < Duration::from_mins(3), "the import did not end");
+        let asked = Instant::now();
+        match requester.request_work(Duration::from_secs(5)) {
+            Err(StateError::Busy) => {
+                assert!(asked.elapsed() < Duration::from_secs(1), "a busy answer took {:?}", asked.elapsed());
+                busy_answers += 1;
+            }
+            Ok(_) => assert!(busy_answers == 0 || !live.engine.flow_busy(), "a work part was given while the flow ran"),
+            Err(e) => panic!("work request during the flow: {e}"),
+        }
+    };
+    let Ok(FlowReply::Imported(waves)) = result else { panic!("import: {result:?}") };
+    let number = waves[0].number;
+    assert!(busy_answers >= 5, "only {busy_answers} requests were asked while the flow ran");
+    let (_, _, part) = requester.request_work(Duration::from_secs(10)).expect("a state once the flow has ended");
+    let part = part.expect("the V-Synth OS runs");
+    eprintln!("after the import of {number} ({busy_answers} busy answers): samples {:?}", part.samples);
+    assert!(part.samples.iter().any(|s| s.number == number && s.edited), "the imported sample, unsaved");
+    assert!(!part.project_saved);
+}

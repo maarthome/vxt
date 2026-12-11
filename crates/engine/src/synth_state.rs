@@ -620,10 +620,13 @@ impl SysexImage {
 /// `false` while booting or when a VC-1/VC-2 card OS is running instead).
 #[must_use]
 pub fn is_vsynth_os_active(m: &Machine) -> bool {
-    if m.board.model != machine::Model::VSynthXt {
-        return false;
-    }
-    let ram = &m.board.xt_ram;
+    m.board.model == machine::Model::VSynthXt && is_vsynth_os_in(&m.board.xt_ram)
+}
+
+/// [`is_vsynth_os_active`] for an XT's `xt_ram` alone (from a saved state, say): whether V-Synth XT
+/// OS 2.02 is resident in it.
+#[must_use]
+pub fn is_vsynth_os_in(ram: &[u8]) -> bool {
     // Check `pid 0x0103` (Patch Name char 0) and `pid 0x0104` (char 1) in the master descriptor table:
     // byte_off=1, width=7, bit_pos=0/7, min=0x20, max=0x7F.
     let desc0 = (DESC_TABLE_VA - XT_RAM_BASE) as usize + 0x0103 * 12;
@@ -910,6 +913,32 @@ pub fn user_slot(xt_ram: &[u8], slot: usize) -> Option<[u8; BODY_LEN]> {
     }
     let start = SLOT_BASE + slot * BODY_LEN;
     xt_ram.get(start..start + BODY_LEN)?.try_into().ok()
+}
+
+/// The user slots whose body in `xt_ram` differs from the same slot in `base_xt_ram` (the boot
+/// snapshot's), in slot order, as `(slot, body)`. A slot the base is too short to hold counts as
+/// changed; one `xt_ram` is too short to hold is left out.
+#[must_use]
+pub fn changed_slots(xt_ram: &[u8], base_xt_ram: &[u8]) -> Vec<(u16, [u8; BODY_LEN])> {
+    (0..SLOTS)
+        .filter_map(|slot| {
+            let body = user_slot(xt_ram, slot)?;
+            let same = user_slot(base_xt_ram, slot).is_some_and(|base| base == body);
+            (!same).then_some((slot as u16, body))
+        })
+        .collect()
+}
+
+/// The selected patch (0-based, `0..=511`), as the OS keeps it: Part 1's bank LSB and program
+/// number in the setup block (`pid 1` and `pid 2`), the place [`SynthState::read_from_machine`]
+/// reads `patch_num` from. Bank Select LSB `n` and Program Change `p` select patch `128 n + p`
+/// ([`midi_select_patch`]). `None` when the descriptor table has no entry for either, or a value is
+/// out of range (another OS, or the OS still starting).
+#[must_use]
+pub fn current_patch(xt_ram: &[u8]) -> Option<u16> {
+    let bank = read_param(xt_ram, SETUP_BASE_VA, 0x0001).filter(|b| (0..=3).contains(b))?;
+    let program = read_param(xt_ram, SETUP_BASE_VA, 0x0002).filter(|p| (0..=127).contains(p))?;
+    Some(((bank as u16) << 7) | program as u16)
 }
 
 /// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
@@ -1584,6 +1613,42 @@ mod tests {
         let at = SLOT_BASE + 3 * BODY_LEN;
         assert!(ram[at..at + BODY_LEN].iter().all(|&b| b == 0xAB));
         assert_eq!(ram.iter().filter(|&&b| b != 0).count(), BODY_LEN);
+    }
+
+    #[test]
+    fn changed_slots_lists_only_differing_slots() {
+        let base = vec![0x11u8; EDIT_BUFFER + BODY_LEN];
+        let mut ram = base.clone();
+        let mut body3 = [0x11u8; BODY_LEN];
+        body3[BODY_LEN - 1] = 0x22;
+        let body511 = [0x33u8; BODY_LEN];
+        assert!(write_user_slot(&mut ram, 3, &body3));
+        assert!(write_user_slot(&mut ram, 511, &body511));
+        // Bytes outside the slots (the edit buffer, the byte before the first slot) are not slots.
+        ram[EDIT_BUFFER] ^= 0xFF;
+        ram[SLOT_BASE - 1] ^= 0xFF;
+        assert_eq!(changed_slots(&ram, &base), vec![(3, body3), (511, body511)]);
+        assert!(changed_slots(&base, &base).is_empty());
+        // A base too short to hold a slot counts every slot the RAM holds as changed.
+        assert_eq!(changed_slots(&ram, &base[..SLOT_BASE + BODY_LEN]).len(), SLOTS - 1);
+    }
+
+    #[test]
+    fn current_patch_reads_the_part_bank_and_program() {
+        let mut ram = test_ram();
+        assert_eq!(current_patch(&[]), None, "no descriptor table");
+        assert_eq!(current_patch(&ram), None, "no descriptors for the bank and the program");
+        // The setup block: pid 1 the bank LSB at byte 1, pid 2 the program at byte 2.
+        put_desc(&mut ram, 0x0001, &Spec { boff: 1, width: 8, bpos: 0, zoff: 0, defv: 0, min: 0, max: 3 });
+        put_desc(&mut ram, 0x0002, &Spec { boff: 2, width: 8, bpos: 0, zoff: 0, defv: 0, min: 0, max: 127 });
+        let setup = (SETUP_BASE_VA - XT_RAM_BASE) as usize;
+        assert_eq!(current_patch(&ram), Some(0));
+        ram[setup + 1] = 2;
+        ram[setup + 2] = 17;
+        assert_eq!(current_patch(&ram), Some(2 * 128 + 17));
+        ram[setup + 1] = 3;
+        ram[setup + 2] = 127;
+        assert_eq!(current_patch(&ram), Some(511));
     }
 
     #[test]

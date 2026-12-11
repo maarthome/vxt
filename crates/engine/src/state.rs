@@ -5,6 +5,9 @@
 //! included, nothing released). The caller then computes the delta against the cached snapshot on
 //! a helper thread, so the page comparison and compression never run on the worker.
 //!
+//! [`StateRequester::request_work`] also reads the user's patch work ([`PatchPart`]) from the same
+//! payload, on the same helper thread: the moment the delta describes, with no extra pause.
+//!
 //! While a flow drives the OS through its Disk screens the worker answers [`StateError::Busy`] at
 //! once instead: on those screens the OS keeps its sound off, and the flow that would bring it back
 //! to PATCH PLAY runs on the host side and is not part of the state, so a state saved then would
@@ -25,8 +28,11 @@ use machine::Machine;
 use machine::delta::{self, DeltaError};
 
 use crate::engine::Options;
+use crate::p00::BODY_LEN;
+use crate::patch_waves::PatchLayout;
 use crate::pc_card::CardSlot;
 use crate::shared::Shared;
+use crate::synth_state::{self, UserSample};
 
 
 /// The decompressed boot snapshot a delta is made against, kept between requests.
@@ -161,6 +167,70 @@ pub struct StateTiming {
     pub payload_bytes: usize,
     /// Size of the delta, in bytes.
     pub delta_bytes: usize,
+    /// Reading the [`PatchPart`] on the helper thread, after the delta ([`StateRequester::request_work`]
+    /// only; zero otherwise).
+    pub work: Duration,
+}
+
+/// The user's patch work at the moment of a state capture: the patch part of a
+/// [`crate::WorkCopy`], read from the captured state by [`StateRequester::request_work`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchPart {
+    /// The selected patch, 0-based ([`synth_state::current_patch`]).
+    pub current_patch: u16,
+    /// The temporary patch (what plays, with its unsaved edits), in the RAM layout of a user slot.
+    pub edit_buffer: [u8; BODY_LEN],
+    /// The OS's "edited" mark of the temporary patch: its byte 0, which a parameter edit sets to 1
+    /// and selecting a patch, PATCH Write and Save Project clear (seen on the real OS: the
+    /// `project_round_trip_keeps_the_edited_wave` flow test).
+    pub edited: bool,
+    /// Whether the internal project on disk holds this work, as far as the state shows it: the
+    /// edit buffer is not marked edited, no sample in sample RAM is marked edited (the OS clears
+    /// that mark when Save Project writes the sample), and no user slot differs from the boot
+    /// snapshot.
+    ///
+    /// The OS marks unsaved samples and an edited temporary patch; no mark of its for a slot
+    /// written since the last Save Project is known, and the plugin's own patch loads write slots
+    /// directly, past any mark the OS could keep. A slot that differs from the boot snapshot
+    /// (whose slots are the internal project the OS loaded at power-on) may have been saved since,
+    /// or not; this says `false` then, so a rebuild never runs a Save Project the user had not run.
+    /// The cost of the doubt: work that was saved after its slots were written rebuilds unsaved.
+    pub project_saved: bool,
+    /// Every user slot whose body differs from the boot snapshot's ([`synth_state::changed_slots`]).
+    pub slots: Vec<(u16, [u8; BODY_LEN])>,
+    /// The samples the OS holds in sample RAM ([`synth_state::user_samples`]).
+    pub samples: Vec<UserSample>,
+}
+
+impl PatchPart {
+    /// The patch part of the machine whose RAMs are `xt_ram` and `sdram`, against the boot
+    /// snapshot's `base_xt_ram`. `None` unless the V-Synth OS runs in both with a patch layout the
+    /// plugin recognises and a readable selected patch.
+    #[must_use]
+    pub(crate) fn read(xt_ram: &[u8], sdram: &[u8], base_xt_ram: &[u8]) -> Option<Self> {
+        if !synth_state::is_vsynth_os_in(xt_ram) || !synth_state::is_vsynth_os_in(base_xt_ram) {
+            return None;
+        }
+        PatchLayout::from_xt_ram(xt_ram)?;
+        let current_patch = synth_state::current_patch(xt_ram)?;
+        let edit_buffer = synth_state::edit_buffer(xt_ram)?;
+        let edited = edit_buffer[0] != 0;
+        let slots = synth_state::changed_slots(xt_ram, base_xt_ram);
+        let samples = synth_state::user_samples(sdram);
+        let project_saved = !edited && slots.is_empty() && !samples.iter().any(|s| s.edited);
+        Some(Self { current_patch, edit_buffer, edited, project_saved, slots, samples })
+    }
+
+    /// The patch part of the state `payload` against the boot snapshot's payload `base`. `None` as
+    /// for [`read`](Self::read), and when either is not an XT's payload.
+    fn from_payloads(payload: &[u8], base: &[u8]) -> Option<Self> {
+        let now = delta::payload_rams(payload).ok()?;
+        let boot = delta::payload_rams(base).ok()?;
+        if now.model != machine::Model::VSynthXt || boot.model != machine::Model::VSynthXt {
+            return None;
+        }
+        Self::read(now.xt_ram, now.sdram, boot.xt_ram)
+    }
 }
 
 /// The worker's end of the state channel, with what a payload is tagged with.
@@ -310,6 +380,23 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), StateError> {
+        self.capture(timeout, false).map(|(delta, timing, _)| (delta, timing))
+    }
+
+    /// [`request_timed`](Self::request_timed), also reading the user's patch work from the same
+    /// captured state: the same pause of the worker and the same [`StateError::Busy`] rule. The
+    /// patch part is read on the helper thread after the delta, from the payload and the cached
+    /// base (whose slots it compares), within `timeout`. It is `None` when the running OS is not
+    /// the V-Synth OS or its patch layout is not recognised.
+    ///
+    /// # Errors
+    /// As for [`request`](Self::request).
+    pub fn request_work(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
+        self.capture(timeout, true)
+    }
+
+    /// A capture and its delta, and with `work` its [`PatchPart`].
+    fn capture(&self, timeout: Duration, work: bool) -> Result<(Vec<u8>, StateTiming, Option<PatchPart>), StateError> {
         let deadline = std::time::Instant::now() + timeout;
         let (reply, captured) = mpsc::channel();
         let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
@@ -347,19 +434,22 @@ impl StateRequester {
             let _utility = crate::qos::set_utility();
             let started = std::time::Instant::now();
             let Captured { payload, package, snap, .. } = captured;
-            let outcome = base_with_crc(&snap)
-                .map_err(|e| format!("reading the cached boot snapshot: {e}"))
-                .map(|(base, crc)| delta::encode_delta_with_base_crc(&base, crc, &payload, &package));
-            let delta_time = started.elapsed();
+            let outcome = base_with_crc(&snap).map_err(|e| format!("reading the cached boot snapshot: {e}")).map(|(base, crc)| {
+                let delta = delta::encode_delta_with_base_crc(&base, crc, &payload, &package);
+                let delta_time = started.elapsed();
+                let part = work.then(|| PatchPart::from_payloads(&payload, &base)).flatten();
+                (delta, delta_time, part, started.elapsed() - delta_time)
+            });
             // The payload buffer goes back for the next request, whatever the outcome.
             *spare_lock(&shared.state_buffer) = Some(payload);
-            let _gone = done.send(outcome.map(|d| (d, delta_time)));
+            let _gone = done.send(outcome);
         })?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let (delta, delta_time) =
+        let (delta, delta_time, part, work_time) =
             result.recv_timeout(remaining).map_err(|_| "computing the state delta took too long".to_string())??;
-        let timing = StateTiming { encode, wait, delta: delta_time, payload_bytes, delta_bytes: delta.len() };
-        Ok((delta, timing))
+        let timing =
+            StateTiming { encode, wait, delta: delta_time, payload_bytes, delta_bytes: delta.len(), work: work_time };
+        Ok((delta, timing, part))
     }
 }
 
@@ -472,6 +562,7 @@ mod tests {
         };
         let started = Instant::now();
         assert_eq!(requester.request(Duration::from_secs(5)), Err(StateError::Busy));
+        assert_eq!(requester.request_work(Duration::from_secs(5)), Err(StateError::Busy), "the work part obeys the same rule");
         assert!(started.elapsed() < Duration::from_secs(2), "a busy answer does not wait");
         assert_eq!(spare_lock(&shared.state_buffer).as_ref().map(Vec::capacity), Some(1234), "the buffer is kept");
         // After the flow: a real capture. Its delta fails here (no snapshot file), as a failure.
@@ -484,6 +575,66 @@ mod tests {
         assert!(matches!(after, Err(StateError::Failed(ref why)) if why.contains("cached boot snapshot")), "{after:?}");
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("worker");
+    }
+
+    /// An `xt_ram` the V-Synth OS checks accept: every descriptor a plain 7-bit field, Patch
+    /// Name's first two the OS's own (its signature), and patch 17 (bank 0, program 17) selected.
+    fn os_ram() -> Vec<u8> {
+        const DESC_TABLE: usize = 0x017A_167C;
+        const SETUP: usize = 0x0197_9CD0;
+        let mut ram = vec![0u8; synth_state::EDIT_BUFFER + BODY_LEN];
+        for pid in 0..0x0300 {
+            let boff = if pid < 3 { pid as u8 } else { 0 };
+            let at = DESC_TABLE + pid * 12;
+            ram[at..at + 12].copy_from_slice(&[boff, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0]);
+        }
+        let name0 = DESC_TABLE + 0x0103 * 12;
+        ram[name0..name0 + 12].copy_from_slice(&[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+        ram[name0 + 12..name0 + 24].copy_from_slice(&[0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+        ram[SETUP + 2] = 17 << 1;
+        ram
+    }
+
+    /// The patch part: the selected patch, the slots that differ from the base, the edit buffer and
+    /// its mark; saved only with no edit, no written slot and no unsaved sample; none off the OS.
+    #[test]
+    fn the_patch_part_reads_the_work_and_whether_it_is_saved() {
+        let base = os_ram();
+        assert!(synth_state::is_vsynth_os_in(&base));
+        let mut ram = base.clone();
+        let part = PatchPart::read(&ram, &[], &base).expect("the OS runs");
+        assert_eq!((part.current_patch, part.edited, part.project_saved), (17, false, true));
+        assert!(part.slots.is_empty() && part.samples.is_empty());
+
+        let body = [0x42u8; BODY_LEN];
+        assert!(synth_state::write_user_slot(&mut ram, 17, &body));
+        let part = PatchPart::read(&ram, &[], &base).expect("the OS runs");
+        assert_eq!(part.slots, vec![(17, body)]);
+        assert!(!part.project_saved, "a slot written since the boot may be unsaved");
+
+        let mut edited = base.clone();
+        edited[synth_state::EDIT_BUFFER] = 1;
+        let part = PatchPart::read(&edited, &[], &base).expect("the OS runs");
+        assert!(part.edited && !part.project_saved);
+        assert_eq!(part.edit_buffer, synth_state::edit_buffer(&edited).expect("edit buffer"));
+
+        // A sample record as the OS keeps it (see `synth_state::user_samples`), marked edited.
+        let mut sdram = vec![0u8; 4096];
+        sdram[0x100..0x104].copy_from_slice(&3224u32.to_le_bytes());
+        for o in [0x08, 0x10, 0x18, 0x24] {
+            sdram[0x100 + o..0x104 + o].copy_from_slice(&0x8E90_F000u32.to_le_bytes());
+        }
+        sdram[0x130..0x134].copy_from_slice(&1u32.to_le_bytes());
+        sdram[0x134..0x139].copy_from_slice(b"SawA\0");
+        let part = PatchPart::read(&base, &sdram, &base).expect("the OS runs");
+        assert_eq!(part.samples.iter().map(|s| (s.number, s.edited)).collect::<Vec<_>>(), [(225, true)]);
+        assert!(!part.project_saved, "an unsaved sample");
+        sdram[0x130] = 0;
+        assert!(PatchPart::read(&base, &sdram, &base).expect("the OS runs").project_saved, "a saved sample");
+
+        let other = vec![0u8; base.len()];
+        assert_eq!(PatchPart::read(&other, &[], &base), None, "another OS");
+        assert_eq!(PatchPart::read(&base, &[], &other), None, "a base of another OS");
     }
 
     /// Finished delta threads are joined by the next request, so a long-running engine keeps no

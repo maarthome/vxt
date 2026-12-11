@@ -38,7 +38,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
 use crate::snapshot::{HEADER_LEN, MAGIC};
-use crate::{Machine, SNAPSHOT_VERSION};
+use crate::{Machine, Model, SNAPSHOT_VERSION};
 
 /// Delta layout version written after [`DELTA_MAGIC`].
 pub const DELTA_FORMAT: u32 = 1;
@@ -230,6 +230,42 @@ fn from_payload(bytes: &[u8]) -> Result<Machine, DeltaError> {
     dsp.after_load();
     machine.board.dsp = dsp;
     Ok(machine)
+}
+
+/// The memories of a state payload a reader of the synth's RAM needs, borrowed from the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadRams<'a> {
+    /// The model whose board the payload holds.
+    pub model: Model,
+    /// SDRAM (area 3).
+    pub sdram: &'a [u8],
+    /// The XT's second RAM bank (empty on the V-Synth).
+    pub xt_ram: &'a [u8],
+}
+
+/// The start of a payload, up to the two RAMs: the fields of [`Machine`] and [`crate::Board`] in
+/// their order (bincode writes a nested struct's fields in place, with no framing).
+#[derive(serde::Deserialize)]
+struct PayloadStart<'a> {
+    _cpu: crate::Cpu,
+    model: Model,
+    #[serde(borrow)]
+    _flash: crate::flash::FlashInPayload<'a>,
+    sdram: &'a [u8],
+    xt_ram: &'a [u8],
+}
+
+/// The model, SDRAM and XT RAM of a state payload (see [`Machine::payload`]), read in place: only the
+/// CPU and the flash's small state ahead of them are decoded, nothing of the size of a RAM is copied.
+/// For a reader of the synth's memory at a saved moment that has the payload but not the machine.
+///
+/// # Errors
+/// [`DeltaError::Corrupt`] if the bytes do not start like a machine's payload.
+pub fn payload_rams(payload: &[u8]) -> Result<PayloadRams<'_>, DeltaError> {
+    let cfg = bincode::config::standard();
+    let (start, _): (PayloadStart<'_>, usize) =
+        bincode::serde::borrow_decode_from_slice(payload, cfg).map_err(|e| DeltaError::Corrupt(e.to_string()))?;
+    Ok(PayloadRams { model: start.model, sdram: start.sdram, xt_ram: start.xt_ram })
 }
 
 /// Number of pages a payload of `len` bytes is split into.
@@ -612,6 +648,24 @@ mod tests {
         assert_eq!(restored.steps, original.steps);
         assert_eq!(format!("{:?}", restored.cpu), format!("{:?}", original.cpu));
         assert!(restored.board.sdram == original.board.sdram, "SDRAM differs after resume");
+    }
+
+    #[test]
+    fn payload_rams_are_the_machines_rams() {
+        for model in [Model::VSynth, Model::VSynthXt] {
+            let mut machine = Machine::new(counter_flash(), model, None);
+            machine.run(500, None);
+            machine.board.sdram[0x1234] = 0xA5;
+            if let Some(b) = machine.board.xt_ram.last_mut() {
+                *b = 0x5A;
+            }
+            let payload = machine.payload();
+            let rams = payload_rams(&payload).expect("the payload's RAMs");
+            assert_eq!(rams.model, model);
+            assert!(rams.sdram == machine.board.sdram.as_slice(), "SDRAM");
+            assert!(rams.xt_ram == machine.board.xt_ram.as_slice(), "XT RAM");
+        }
+        assert!(matches!(payload_rams(&[1, 2, 3]), Err(DeltaError::Corrupt(_))));
     }
 
     #[test]
