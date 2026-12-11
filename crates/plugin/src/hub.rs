@@ -249,7 +249,14 @@ pub struct Hub {
     /// Every helper thread this instance starts (refresher, park, flush, perf log, engine stops),
     /// joined by [`Hub::stop`]. See `helpers`.
     pub(crate) helpers: Helpers,
+    /// A step a test runs once at a named point of a host load or a reset (tests only).
+    #[cfg(test)]
+    point: Mutex<Option<(&'static str, TestStep)>>,
 }
+
+/// A step [`Hub::at_point`] runs (tests only).
+#[cfg(test)]
+type TestStep = Box<dyn Fn(&Hub) + Send>;
 
 impl Default for Hub {
     fn default() -> Self {
@@ -285,6 +292,8 @@ impl Hub {
             mute_acknowledged: AtomicBool::new(false),
             load_mute: LoadMute::new(),
             helpers: Helpers::default(),
+            #[cfg(test)]
+            point: Mutex::new(None),
         }
     }
 
@@ -1103,6 +1112,21 @@ impl Hub {
 
     fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
         self.handoff.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `step` once, when a host load or a reset reaches the point `name` (tests only).
+    #[cfg(test)]
+    pub(crate) fn at_point(&self, name: &'static str, step: impl Fn(&Self) + Send + 'static) {
+        *lock(&self.point) = Some((name, Box::new(step)));
+    }
+
+    /// The step set for the point `name`, if any, taken and run with no lock held (tests only).
+    #[cfg(test)]
+    pub(crate) fn run_point(&self, name: &str) {
+        let step = lock(&self.point).take_if(|(at, _)| *at == name);
+        if let Some((_, step)) = step {
+            step(self);
+        }
     }
 
     /// Let the engine go as a park's release does, keeping its newest state for the next start.

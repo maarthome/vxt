@@ -100,12 +100,17 @@ impl PersistentField<'_, String> for MachineState {
             }
             return;
         }
+        // The engine start this load brings is the one that may rebuild the work. Noted before
+        // the clear: from here until that start moves the generation, no capture is kept (see
+        // `Hub::keep_capture`), also one that reads the epoch after the clear and captures the
+        // engine this load replaces, which would write its work as this project's copy.
+        self.hub.note_host_load();
         // A loaded state replaces the instance's work too. The `work-copy` field sorts after this
         // one, so the project's copy, if it has one, is set next; a project saved before that
         // field existed has none, and must not keep this instance's.
         self.hub.clear_work_copy();
-        // The engine start this load brings is the one that may rebuild the work.
-        self.hub.note_host_load();
+        #[cfg(test)]
+        self.hub.run_point("host load cleared");
         match decoded {
             Ok(delta) if delta.is_empty() => {
                 // No delta, but the card was restored just before (`card` sorts before this field:
@@ -549,8 +554,9 @@ impl Hub {
     /// requester's, taken with it under the slot lock): a load or a reset keeps the engine it
     /// replaces in the slot until its restart, after the epoch moved and its delta was stored, so
     /// a refresh that starts in between reads the new epoch but captures the old machine. While
-    /// a host load's restart is still to come ([`Hub::host_load_starting`]) nothing is kept
-    /// either: the generation has not moved yet. Returns whether it was kept.
+    /// a host load's restart is still to come ([`Hub::host_load_starting`], noted before the
+    /// load's clear) nothing is kept either: the generation has not moved yet. Returns whether it
+    /// was kept.
     pub(crate) fn keep_capture(&self, delta: &[u8], part: Option<&vxt_engine::PatchPart>, epoch: u64, generation: u64) -> bool {
         let current = || {
             self.work.epoch() == epoch

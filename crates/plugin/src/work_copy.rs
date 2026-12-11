@@ -1587,14 +1587,38 @@ mod tests {
         let hub = Arc::new(Hub::new());
         hub.set_package(Path::new(crate::hub::tests::MISSING));
         let replaced = hub.generation();
-        hub.clear_work_copy();
         hub.note_host_load();
+        hub.clear_work_copy();
         hub.saved.set_pending(&host);
         assert!(!hub.keep_capture(&[9u8; 32], None, hub.work.epoch(), replaced), "before the restart");
         assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
         hub.restart_for_host(Path::new(crate::hub::tests::MISSING));
         hub.host_load_set();
         assert!(hub.saved.applied_is(&host), "the restart starts from the host's delta");
+        hub.stop();
+    }
+
+    /// A capture made while a host load is set, after its clear (it reads the load's epoch) and by
+    /// the engine the load replaces (its generation has not moved): not kept. A project with no
+    /// `work-copy` field gets no copy of the replaced machine's work, and its saved delta is the
+    /// host's.
+    #[test]
+    fn a_capture_after_a_host_loads_clear_is_not_kept() {
+        let host = [7u8; 32];
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let kept = Arc::new(std::sync::Mutex::new(None));
+        hub.at_point("host load cleared", {
+            let kept = Arc::clone(&kept);
+            move |hub: &Hub| {
+                let capture = hub.keep_capture(&[9u8; 32], Some(&part(0, Vec::new())), hub.work.epoch(), hub.generation());
+                *lock(&kept) = Some(capture);
+            }
+        });
+        MachineState::new(Arc::clone(&hub)).set(encode_base64(&host));
+        assert_eq!(*lock(&kept), Some(false), "the replaced engine's capture after the clear");
+        assert!(hub.work_copy_text().is_empty(), "no copy of the replaced machine's work");
+        assert_eq!(*hub.saved_state_text(), encode_base64(&host), "a host save gets the host's delta");
         hub.stop();
     }
 
