@@ -438,7 +438,7 @@ fn want_info(state: &mut State, snap: &Snapshot, busy: bool) {
     let tab = &state.sounds;
     let ready = matches!(snap.status, Some(Status::Ready { .. })) && state.card == CardMode::VSynth;
     let outdated = tab.info_generation != state.hub.generation() || tab.info_at.is_none_or(|at| at.elapsed() >= INFO_EVERY);
-    if ready && !busy && tab.info_asked.is_none() && outdated && state.hub.request_disk_info() {
+    if ready && !busy && tab.info_asked.is_none() && outdated && state.hub.request_disk_info().is_some() {
         state.sounds.info_asked = Some(Instant::now());
         state.sounds.disk_waiting.push_back(DiskAsk::Info);
     }

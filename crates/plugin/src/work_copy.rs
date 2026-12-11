@@ -717,13 +717,25 @@ impl Hub {
             if let Some(result) = self.take_flow(Owner::Hub) {
                 self.finish_rebuild(result);
             }
-        } else if let Some(copy) = self.rebuild_due()
-            && !self.send_flow(Owner::Hub, None, FlowRequest::RestoreWork(Box::new(copy)))
-        {
-            // The engine went between: the copy stays pinned, for a later load.
-            lock(&self.work.rebuild).phase = Phase::Idle;
+        } else if let Some(copy) = self.rebuild_due() {
+            self.send_rebuild(copy);
         }
         self.tend_read_back();
+    }
+
+    /// Send the rebuild [`Hub::rebuild_due`] decided, to the engine it was decided for. With that
+    /// engine gone (or another one running) nothing is sent and the rebuild ends: the copy stays
+    /// pinned, for a later load. Whether it was sent.
+    pub(crate) fn send_rebuild(&self, copy: WorkCopy) -> bool {
+        let Phase::Running { generation: decided, .. } = lock(&self.work.rebuild).phase else { return false };
+        if self.send_flow(Owner::Hub, Some(decided), None, FlowRequest::RestoreWork(Box::new(copy))).is_some() {
+            return true;
+        }
+        let mut rebuild = lock(&self.work.rebuild);
+        if matches!(rebuild.phase, Phase::Running { generation, .. } if generation == decided) {
+            rebuild.phase = Phase::Idle;
+        }
+        false
     }
 
     /// One read-back round: take the disk's answers, then ask for the next sample when the synth
@@ -733,18 +745,19 @@ impl Hub {
             && self.engine_ready()
             && !self.flow_busy()
             && !self.pc_card_status().busy;
-        self.read_back_step(ready, || self.take_disk(Owner::Hub), |number| {
-            self.send_disk(Owner::Hub, DiskRequest::ReadProjectWave { number })
+        self.read_back_step(ready, || self.take_disk(Owner::Hub), |number, generation| {
+            self.send_disk(Owner::Hub, Some(generation), DiskRequest::ReadProjectWave { number }).is_some()
         });
     }
 
-    /// A read-back round with `take` for the disk's next answer and `send` to ask for a sample's
-    /// WAV, asking only when `ready` (see [`ReadBack`]).
+    /// A read-back round with `take` for the disk's next answer and `send` to ask the engine of a
+    /// generation for a sample's WAV, asking only when `ready` (see [`ReadBack`]). The request
+    /// goes only to the engine the round was decided for: one that replaced it gets none.
     pub(crate) fn read_back_step(
         &self,
         ready: bool,
         mut take: impl FnMut() -> Option<DiskResult>,
-        send: impl FnOnce(u16) -> bool,
+        send: impl FnOnce(u16, u64) -> bool,
     ) {
         let mut state = lock(&self.work.read_back);
         state.sync(self.generation());
@@ -772,7 +785,7 @@ impl Hub {
         let listed = self.listed_samples();
         let read_back = &state.read_back;
         let Some(sample) = self.with_sample_store(|store| read_back.next(&listed, store).cloned()) else { return };
-        if send(sample.number) {
+        if send(sample.number, state.generation) {
             state.read_back.asking(sample.number);
             state.asked.push_back(sample);
         }
@@ -1261,6 +1274,31 @@ mod tests {
         hub.stop();
     }
 
+    /// A restart between the rebuild's decision and its send: the request decided for the old
+    /// engine is not sent to the new one, the rebuild ends there and the copy stays pinned.
+    #[test]
+    fn a_restart_between_decision_and_send_sends_nothing() {
+        let hub = loaded(Some(&copy()));
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), Some(copy()), "decided for this engine");
+        // The engine is replaced before the refresher sends the rebuild.
+        hub.restart_for_host(Path::new(crate::hub::tests::MISSING));
+        assert!(!hub.send_rebuild(copy()), "nothing is sent to the new engine");
+        assert!(!hub.flow_busy());
+        assert!(hub.work_copy_pinned(), "the copy is kept for a later load");
+        assert_eq!(hub.rebuild_due_with(fresh(), VSYNTH), None, "and the new engine does not rebuild it");
+        assert_eq!(hub.rebuild_note(), None);
+        // The read-back asks only the engine its round was decided for.
+        let listing = vec![listed(225, "Pad")];
+        assert!(!hub.keep_work_copy(Some(&part(0, listing)), CardMode::VSynth, hub.work.epoch()), "pinned: listed only");
+        let mut asked = Vec::new();
+        hub.read_back_step(true, || None, |n, generation| {
+            asked.push((n, generation));
+            true
+        });
+        assert_eq!(asked, [(225, hub.generation())]);
+        hub.stop();
+    }
+
     /// Deliberate fresh starts keep their behaviour: switching the V-Card, choosing another
     /// package and Reset to factory never rebuild; nor does a start on a card OS.
     #[test]
@@ -1392,13 +1430,13 @@ mod tests {
         let listing = vec![listed(225, "Pad"), listed(226, "Lost"), UserSample { edited: true, ..listed(230, "Take 1") }];
         assert!(hub.keep_work_copy(Some(&part(0, listing)), CardMode::VSynth, hub.work.epoch()));
         let mut sent = Vec::new();
-        hub.read_back_step(false, || None, |n| {
+        hub.read_back_step(false, || None, |n, _| {
             sent.push(n);
             true
         });
         assert_eq!(sent, [0u16; 0], "not while the synth is busy");
         for _ in 0..2 {
-            hub.read_back_step(true, || None, |n| {
+            hub.read_back_step(true, || None, |n, _| {
                 sent.push(n);
                 true
             });
@@ -1407,7 +1445,7 @@ mod tests {
         let flagged = |hub: &Hub| hub.flagged_samples().iter().map(|s| s.number).collect::<Vec<_>>();
         assert_eq!(flagged(&hub), [230], "an edited sample at once");
         let mut answers = vec![Ok(DiskReply::ProjectWave(Some(AudioFile { name: "225 Pad.wav".into(), bytes: vec![5; 64] })))].into_iter();
-        hub.read_back_step(true, || answers.next(), |n| {
+        hub.read_back_step(true, || answers.next(), |n, _| {
             sent.push(n);
             true
         });
@@ -1415,7 +1453,7 @@ mod tests {
         assert!(hub.saved.is_dirty(), "the work copy is saved again");
         assert_eq!(sent, [225, 226], "the next one is asked for");
         let mut answers = vec![Ok(DiskReply::ProjectWave(None))].into_iter();
-        hub.read_back_step(true, || answers.next(), |n| {
+        hub.read_back_step(true, || answers.next(), |n, _| {
             sent.push(n);
             true
         });

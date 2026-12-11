@@ -126,17 +126,26 @@ impl<T> Routed<T> {
         }
     }
 
+    /// Whether a request decided for the engine of `expected` (any engine with `None`) may go to
+    /// the engine of `generation`, the one running now.
+    fn admit(&mut self, generation: u64, expected: Option<u64>) -> bool {
+        self.sync(generation);
+        expected.is_none_or(|g| g == generation)
+    }
+
     /// `owner` sent a request.
     fn sent(&mut self, owner: Owner) {
         self.owners.push_back(owner);
     }
 
-    /// The engine's next answer: it belongs to the oldest request without one. (An answer with no
-    /// request known goes to the editor, as all of them did before there were two senders.)
+    /// The engine's next answer: it belongs to the oldest request without one. An answer with no
+    /// request known is dropped: handing it to either sender would pair it with a request it does
+    /// not answer.
     fn arrived(&mut self, answer: T) {
-        match self.owners.pop_front().unwrap_or(Owner::Editor) {
-            Owner::Editor => self.editor.push_back(answer),
-            Owner::Hub => self.hub.push_back(answer),
+        match self.owners.pop_front() {
+            Some(Owner::Editor) => self.editor.push_back(answer),
+            Some(Owner::Hub) => self.hub.push_back(answer),
+            None => log::warn!("VXT Emulator: dropped an engine answer with no request known for it"),
         }
     }
 
@@ -345,16 +354,18 @@ impl Hub {
         // own start hold (taken in `Engine::start`) has taken over.
         let _restart = self.hold_load_mute();
         self.unpark();
-        let (old, pc_card) = {
+        let (old, pc_card, generation) = {
             let mut slot = self.lock_slot();
             slot.package = Some(package.to_path_buf());
             slot.card = card;
             slot.error = None;
             // The new engine takes over the card; it waits for the old one to release the file.
             let pc_card = slot.note_pc_card();
-            (slot.engine.take(), pc_card)
+            // The generation changes with the engine, under the slot lock: whoever holds the lock
+            // and sees an engine sees that engine's generation.
+            let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            (slot.engine.take(), pc_card, generation)
         };
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.work_started(generation, why);
         // The port the audio thread last retired is no longer needed; drop it here, not there.
         let retired = self.lock_handoff().retired.take();
@@ -861,66 +872,91 @@ impl Hub {
     /// Run a flow through the OS's Disk screens on the project the OS has open (see
     /// [`EngineHandle::run_flow`]), for the editor. `false` with no engine running.
     pub fn run_flow(&self, request: FlowRequest) -> bool {
-        self.send_flow(Owner::Editor, None, request)
+        self.send_flow(Owner::Editor, None, None, request).is_some()
     }
 
     /// Run a flow on the project folder at `target`, for tests that set up a card project the
     /// way the OS's own Save Project does. `false` with no engine running.
     #[cfg(test)]
     pub fn run_flow_on(&self, target: DiskTarget, request: FlowRequest) -> bool {
-        self.send_flow(Owner::Editor, Some(target), request)
+        self.send_flow(Owner::Editor, None, Some(target), request).is_some()
     }
 
-    /// Send a flow for `owner`, on `target` or the project the OS has open. Its answer comes from
-    /// [`Hub::take_flow`] for that owner.
-    pub(crate) fn send_flow(&self, owner: Owner, target: Option<DiskTarget>, request: FlowRequest) -> bool {
+    /// Send a flow for `owner`, on `target` or the project the OS has open, to the engine of
+    /// generation `expected` (any engine with `None`). Its answer comes from [`Hub::take_flow`]
+    /// for that owner. The generation the flow went to; `None` with no engine running, or another
+    /// engine than the one the request was decided for (it would act on a machine it was not
+    /// meant for).
+    pub(crate) fn send_flow(
+        &self,
+        owner: Owner,
+        expected: Option<u64>,
+        target: Option<DiskTarget>,
+        request: FlowRequest,
+    ) -> Option<u64> {
         self.saved.note_input();
         let mut routed = lock(&self.flows);
-        routed.sync(self.generation());
-        let sent = self.lock_slot().engine.as_ref().is_some_and(|e| match target {
+        let slot = self.lock_slot();
+        let generation = self.generation();
+        if !routed.admit(generation, expected) {
+            return None;
+        }
+        let sent = slot.engine.as_ref().is_some_and(|e| match target {
             Some(target) => e.run_flow_on(target, request),
             None => e.run_flow(request),
         });
-        if sent {
+        drop(slot);
+        sent.then(|| {
             routed.sent(owner);
-        }
-        sent
+            generation
+        })
     }
 
     /// The oldest finished flow `owner` sent, once. The machine changed, so the saved state is
     /// refreshed once it settles.
     pub(crate) fn take_flow(&self, owner: Owner) -> Option<FlowResult> {
         let mut routed = lock(&self.flows);
+        let slot = self.lock_slot();
         routed.sync(self.generation());
-        if let Some(engine) = self.lock_slot().engine.as_ref() {
+        if let Some(engine) = slot.engine.as_ref() {
             while let Some(result) = engine.take_flow_result() {
                 routed.arrived(result);
                 self.saved.note_input();
             }
         }
+        drop(slot);
         routed.take(owner)
     }
 
-    /// Send a disk request for `owner`; its answer comes from [`Hub::take_disk`] for that owner.
-    pub(crate) fn send_disk(&self, owner: Owner, request: DiskRequest) -> bool {
+    /// Send a disk request for `owner` to the engine of generation `expected` (any engine with
+    /// `None`); its answer comes from [`Hub::take_disk`] for that owner. The generation it went
+    /// to, as for [`Hub::send_flow`].
+    pub(crate) fn send_disk(&self, owner: Owner, expected: Option<u64>, request: DiskRequest) -> Option<u64> {
         let mut routed = lock(&self.disks);
-        routed.sync(self.generation());
-        let sent = self.lock_slot().engine.as_ref().is_some_and(|e| e.run_disk(request));
-        if sent {
-            routed.sent(owner);
+        let slot = self.lock_slot();
+        let generation = self.generation();
+        if !routed.admit(generation, expected) {
+            return None;
         }
-        sent
+        let sent = slot.engine.as_ref().is_some_and(|e| e.run_disk(request));
+        drop(slot);
+        sent.then(|| {
+            routed.sent(owner);
+            generation
+        })
     }
 
     /// The oldest finished disk request `owner` sent, once.
     pub(crate) fn take_disk(&self, owner: Owner) -> Option<DiskResult> {
         let mut routed = lock(&self.disks);
+        let slot = self.lock_slot();
         routed.sync(self.generation());
-        if let Some(engine) = self.lock_slot().engine.as_ref() {
+        if let Some(engine) = slot.engine.as_ref() {
             while let Some(result) = engine.take_disk_result() {
                 routed.arrived(result);
             }
         }
+        drop(slot);
         routed.take(owner)
     }
 
@@ -936,9 +972,9 @@ impl Hub {
 
     /// Ask for the internal disk's free space, the OS's open project and its free sample memory
     /// ([`DiskRequest::Info`], read-only), for the editor. The answer comes from
-    /// [`Hub::take_disk_result`]. `false` with no engine running.
-    pub fn request_disk_info(&self) -> bool {
-        self.send_disk(Owner::Editor, DiskRequest::Info)
+    /// [`Hub::take_disk_result`]. The generation of the engine asked; `None` with no engine running.
+    pub fn request_disk_info(&self) -> Option<u64> {
+        self.send_disk(Owner::Editor, None, DiskRequest::Info)
     }
 
     /// The outcome of the oldest finished disk request the editor sent, once.
@@ -1292,8 +1328,35 @@ pub(crate) mod tests {
         routed.sent(Owner::Hub);
         routed.sync(2);
         routed.arrived(4);
-        assert_eq!(routed.take(Owner::Editor), Some(4), "the old engine's answers and owners are gone");
-        assert_eq!(routed.take(Owner::Hub), None);
+        assert_eq!(routed.take(Owner::Editor), None, "an answer with no request known reaches nobody");
+        assert_eq!(routed.take(Owner::Hub), None, "the old engine's answers and owners are gone");
+    }
+
+    /// A request the hub decided for one engine is not sent once another engine replaced it
+    /// (a restart between the decision and the send), and the new engine's answers stay paired
+    /// with the requests that reached it.
+    #[test]
+    fn a_request_decided_for_a_replaced_engine_is_not_sent() {
+        let mut routed = Routed::default();
+        assert!(routed.admit(1, Some(1)), "the engine it was decided for");
+        routed.sent(Owner::Hub);
+        // The engine is replaced before the next request decided for it goes out.
+        assert!(!routed.admit(2, Some(1)), "a request decided for the replaced engine");
+        assert!(routed.admit(2, None), "the editor's requests go to the engine running");
+        routed.sent(Owner::Editor);
+        routed.arrived(7);
+        assert_eq!(routed.take(Owner::Hub), None, "nothing of the old engine's is left for the hub");
+        assert_eq!(routed.take(Owner::Editor), Some(7));
+
+        // Through the hub: the generation the send was decided for must be the running one.
+        let hub = Hub::new();
+        hub.set_package(Path::new(MISSING));
+        let decided = hub.generation();
+        hub.set_card(CardMode::Vc1);
+        assert_ne!(hub.generation(), decided);
+        assert_eq!(hub.send_disk(Owner::Hub, Some(decided), DiskRequest::Info), None);
+        assert!(!hub.flow_busy());
+        hub.stop();
     }
 
     #[test]

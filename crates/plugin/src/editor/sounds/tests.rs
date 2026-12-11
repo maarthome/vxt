@@ -61,7 +61,7 @@ fn list_samples(s: &State, samples: &[(u16, &str, bool)]) {
 fn read_back_round(s: &State, answer: Option<DiskResult>) -> Vec<u16> {
     let mut sent = Vec::new();
     let mut answer = answer;
-    s.hub.read_back_step(true, || answer.take(), |number| {
+    s.hub.read_back_step(true, || answer.take(), |number, _| {
         sent.push(number);
         true
     });
