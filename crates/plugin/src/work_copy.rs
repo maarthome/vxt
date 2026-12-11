@@ -36,13 +36,15 @@
 //! only after a full rebuild, at Reset to factory, or when a refresh finds its work back in the
 //! machine ([`holds_work`]: every slot of the copy, its edit buffer and every sample by OS name).
 //!
-//! **Read-back.** The refresher also reads back, one at a time while the synth is idle, the
-//! samples the OS lists with no file kept (see [`ReadBack`]); SOUNDS only shows which are flagged.
+//! **Read-back.** The refresher also reads back, one at a time while the synth is idle and the
+//! user is not playing (the refresh's quiet rules), the samples the OS lists with no file kept
+//! (see [`ReadBack`]); SOUNDS only shows which are flagged.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use nih_plug::params::persist::PersistentField;
 use vxt_engine::disk::{AudioFile, DiskReply, DiskRequest, DiskResult, ProjectFile};
@@ -858,9 +860,9 @@ impl Hub {
         (!note.is_empty()).then_some(note)
     }
 
-    /// The refresher's work on the copy, each tick: the rebuild (send it once due, take its
-    /// answer), then the read-back. Never on a host callback.
-    pub(crate) fn tend_work_copy(&self) {
+    /// The refresher's work on the copy, each tick (at `now`): the rebuild (send it once due, take
+    /// its answer), then the read-back. Never on a host callback.
+    pub(crate) fn tend_work_copy(&self, now: Instant) {
         let running = matches!(lock(&self.work.rebuild).phase, Phase::Running { .. });
         if running {
             if let Some(result) = self.take_flow(Owner::Hub) {
@@ -869,7 +871,7 @@ impl Hub {
         } else if let Some(copy) = self.rebuild_due() {
             self.send_rebuild(copy);
         }
-        self.tend_read_back();
+        self.tend_read_back(now);
     }
 
     /// Send the rebuild [`Hub::rebuild_due`] decided, to the engine it was decided for. With that
@@ -888,15 +890,24 @@ impl Hub {
     }
 
     /// One read-back round: take the disk's answers, then ask for the next sample when the synth
-    /// is idle (the V-Synth OS ready, no flow, no card operation).
-    fn tend_read_back(&self) {
-        let ready = self.engine_card() == Some(CardMode::VSynth)
+    /// is idle (the V-Synth OS ready, no flow, no card operation) and the user quiet (see
+    /// [`Hub::read_back_gate`]).
+    fn tend_read_back(&self, now: Instant) {
+        let idle = self.engine_card() == Some(CardMode::VSynth)
             && self.engine_ready()
             && !self.flow_busy()
             && !self.pc_card_status().busy;
-        self.read_back_step(ready, || self.take_disk(Owner::Hub), |number, generation| {
+        self.read_back_step(self.read_back_gate(idle, now), || self.take_disk(Owner::Hub), |number, generation| {
             self.send_disk(Owner::Hub, Some(generation), DiskRequest::ReadProjectWave { number }).is_some()
         });
+    }
+
+    /// Whether a sample may be read back now, with the synth `idle`: a read-back copies the whole
+    /// internal disk on the emulation thread, so it waits for the user to stop playing and using
+    /// the panel, as a refresh does (`SavedState::is_quiet`). Unlike a refresh, it never runs for
+    /// having waited long.
+    pub(crate) fn read_back_gate(&self, idle: bool, now: Instant) -> bool {
+        idle && self.saved.is_quiet(now)
     }
 
     /// A read-back round with `take` for the disk's next answer and `send` to ask the engine of a
@@ -1896,6 +1907,40 @@ mod tests {
         });
         assert_eq!(sent, [225, 226], "each once per engine run");
         assert_eq!(flagged(&hub), [226, 230]);
+        hub.stop();
+    }
+
+    /// The read-back copies the internal disk on the emulation thread, so it waits for the synth
+    /// to be idle and for the user to stop playing, as refreshes do: no note held, no note-on in
+    /// the last `NOTE_QUIET`, no program change in the last `PROGRAM_QUIET`, no panel input in the
+    /// last `INPUT_QUIET`. Unlike a refresh, it never runs because it waited long.
+    #[test]
+    fn the_read_back_waits_while_the_user_plays() {
+        use std::time::Duration;
+
+        use crate::state::{INPUT_QUIET, MAX_STALE, NOTE_QUIET, PROGRAM_QUIET};
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        assert!(hub.read_back_gate(true, t0), "idle and quiet");
+        assert!(!hub.read_back_gate(false, t0), "the synth is busy");
+
+        hub.saved.note_midi(&[0x90, 60, 100]);
+        let late = Instant::now() + MAX_STALE + NOTE_QUIET;
+        assert!(!hub.read_back_gate(true, late), "a note is held, however long");
+        hub.saved.note_midi(&[0x80, 60, 0]);
+        let off = Instant::now();
+        assert!(!hub.read_back_gate(true, off + Duration::from_secs(1)), "a note-on a second ago");
+        assert!(hub.read_back_gate(true, off + NOTE_QUIET + Duration::from_secs(1)));
+
+        hub.saved.note_midi(&[0xC0, 3]);
+        let program = Instant::now();
+        assert!(!hub.read_back_gate(true, program + NOTE_QUIET + Duration::from_secs(1)), "a program change");
+        assert!(hub.read_back_gate(true, program + PROGRAM_QUIET + Duration::from_secs(1)));
+
+        hub.saved.note_input();
+        let input = Instant::now();
+        assert!(!hub.read_back_gate(true, input + Duration::from_millis(500)), "panel input");
+        assert!(hub.read_back_gate(true, input + PROGRAM_QUIET + INPUT_QUIET));
         hub.stop();
     }
 

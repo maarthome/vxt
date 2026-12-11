@@ -366,10 +366,19 @@ impl SavedState {
         if dirty_for >= MAX_STALE {
             return true;
         }
-        let quiet = Self::lock(&self.last_input).is_none_or(|t| now.duration_since(t) >= INPUT_QUIET);
         let spaced = Self::lock(&self.last_refresh).is_none_or(|t| now.duration_since(t) >= REFRESH_EVERY);
+        spaced && self.is_quiet(now)
+    }
+
+    /// Whether the user is neither playing nor using the panel at `now`: no note held, no note-on
+    /// within [`NOTE_QUIET`], no program change within [`PROGRAM_QUIET`], panel input quiet for
+    /// [`INPUT_QUIET`]. Refreshes wait for this (up to [`MAX_STALE`]); so does the work copy's
+    /// read-back from the internal disk, which never has to run.
+    #[must_use]
+    pub fn is_quiet(&self, now: Instant) -> bool {
+        let input = Self::lock(&self.last_input).is_none_or(|t| now.saturating_duration_since(t) >= INPUT_QUIET);
         let recent = Self::within(&self.last_program, now, PROGRAM_QUIET) || Self::within(&self.last_note_on, now, NOTE_QUIET);
-        quiet && spaced && self.held_notes() == 0 && !recent
+        input && self.held_notes() == 0 && !recent
     }
 
     /// Mark the state clean before a refresh starts. Input that arrives during the refresh sets it
@@ -589,7 +598,7 @@ impl Hub {
                 // The rebuild and the read-back first: a refresh after the rebuild's end then
                 // finds the copy unpinned.
                 if !parked {
-                    hub.tend_work_copy();
+                    hub.tend_work_copy(now);
                 }
                 if !parked && hub.saved.refresh_due(now) {
                     hub.run_refresh(now);
