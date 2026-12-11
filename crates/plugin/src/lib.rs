@@ -279,10 +279,10 @@ impl VxtEmulator {
     /// Work out this block's clock bytes from the host transport, and tell the engine whether the
     /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
     /// XT keeps its own clock and a running receiver is stopped. Also tells the refresher that a
-    /// block came and whether the host plays: no state is captured while it does.
+    /// block came at `at` and whether the host plays: no state is captured while it does.
     #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
-    fn prepare_clock(&mut self, transport: &Transport, samples: usize) {
-        self.hub.saved.note_block(transport.playing, std::time::Instant::now());
+    fn prepare_clock(&mut self, transport: &Transport, samples: usize, at: std::time::Instant) {
+        self.hub.saved.note_block(transport.playing, at);
         if let Ok(setting) = self.params.daw_sync.try_lock() {
             self.daw_sync = setting.as_str() != "off";
         }
@@ -419,6 +419,7 @@ impl Plugin for VxtEmulator {
         self.scratch = vec![[0.0; 2]; max_block];
         self.in_scratch = vec![[0.0; 2]; max_block];
         self.output_level = state::OutputLevel::new(buffer_config.sample_rate);
+        self.hub.saved.set_offline(buffer_config.process_mode == ProcessMode::Offline);
         self.resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
@@ -475,7 +476,7 @@ impl Plugin for VxtEmulator {
         // MIDI: every event is queued in order, stamped with its offset in engine frames from the
         // start of this block. Nothing is dropped here: the relay keeps what the engine refuses.
         let to_engine = ENGINE_RATE / self.sample_rate;
-        self.prepare_clock(context.transport(), buffer.samples());
+        self.prepare_clock(context.transport(), buffer.samples(), t0);
         let mut clock_sent = 0;
         let mut events = 0u64;
         while let Some(event) = context.next_event() {
@@ -489,9 +490,9 @@ impl Plugin for VxtEmulator {
                 // A program change, a bank select, a controller or `SysEx` is logged as a change to
                 // capture; notes only say the synth plays. Atomics only; captures run elsewhere.
                 self.hub.saved.note_midi(&bytes[..len]);
-            } else if let Some(off) = midi::choke_as_note_off(&event) {
+            } else if let Some((channel, note)) = midi::choke(&event) {
                 // A choke ends the note as a note-off does, for the held-note count.
-                self.hub.saved.note_midi(&off);
+                self.hub.saved.note_choke(channel, note);
             }
         }
         self.relay_clock(clock_sent, u32::MAX, to_engine);

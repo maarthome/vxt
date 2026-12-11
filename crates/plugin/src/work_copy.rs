@@ -400,6 +400,8 @@ pub struct WorkCopyState {
     /// Set by a `machine-state` set that is the running engine's state again: the `work-copy`
     /// set that follows it changes nothing (see `MachineState::set`).
     same_load: AtomicBool,
+    /// Whether the last host load (not a set of the running state again) had no machine state.
+    last_load_empty: AtomicBool,
     /// When a host load that brought a machine state was set; cleared by the `work-copy` set that
     /// brings its copy. A project saved without a copy (by an older version, or before anything
     /// changed) gets one at the first quiet moment (see [`Hub::want_missing_copy`]).
@@ -429,6 +431,11 @@ impl WorkCopyState {
     /// Whether the `machine-state` set just made was the running engine's state again.
     pub(crate) fn note_same_load(&self, same: bool) {
         self.same_load.store(same, Ordering::Release);
+    }
+
+    /// Whether the host load being set has no machine state.
+    pub(crate) fn note_load_empty(&self, empty: bool) {
+        self.last_load_empty.store(empty, Ordering::Release);
     }
 
     /// Whether the host load being set brought a machine state but (so far) no copy.
@@ -738,6 +745,16 @@ impl Hub {
     /// sent, and any start but the host's (a card, a package, a reset).
     pub(crate) fn rebuild_pending(&self) -> bool {
         matches!(lock(&self.work.rebuild).phase, Phase::Loaded | Phase::Started(_) | Phase::Running { .. }) && self.work.pinned()
+    }
+
+    /// Whether the running engine is the start of the last host load, which had no machine state,
+    /// and the rebuild of its copy is still pending: a host that sets an empty state again (some
+    /// set it twice) sets the state this engine runs, and must not knock its rebuild back.
+    pub(crate) fn rebuilds_empty_load(&self) -> bool {
+        self.work.last_load_empty.load(Ordering::Acquire)
+            && self.has_engine()
+            && self.saved.runs_fresh_boot()
+            && self.rebuild_pending()
     }
 
     /// Whether a host load is being set and the engine start it brings has not begun: the engine
@@ -1866,6 +1883,34 @@ mod tests {
         hub.force_started(hub.generation());
         hub.want_missing_copy(settled());
         assert!(!hub.saved.is_dirty(), "the project brought its copy");
+        hub.stop();
+    }
+
+    /// A project with no machine state and a work copy (as a save made during the rebuild of such
+    /// a project writes it), loaded into the engine the activation just booted: the engine is kept
+    /// as the load's start, and the copy is rebuilt into it. A host that sets the same state again
+    /// while the rebuild runs does not knock it back.
+    #[test]
+    fn an_empty_state_with_a_copy_is_rebuilt_into_the_kept_fresh_boot() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(crate::hub::tests::MISSING));
+        let booted = hub.generation();
+        let load = |hub: &Arc<Hub>, copy: &WorkCopy| {
+            MachineState::new(Arc::clone(hub)).set(String::new());
+            WorkCopyField::new(Arc::clone(hub)).set(encode_base64(&copy.encode()));
+        };
+        load(&hub, &copy());
+        assert_eq!(hub.generation(), booted, "the fresh boot is kept");
+        assert!(hub.work_copy_pinned(), "the copy waits for the rebuild");
+        assert_eq!(hub.rebuild_due_with(Some(RestoreReport::NotRequested), VSYNTH), Some(copy()), "rebuilt into it");
+        assert!(hub.rebuild_pending());
+
+        // Set again, the copy now saved pinned (a save during the rebuild): the rebuild runs on.
+        load(&hub, &WorkCopy { pinned: true, ..copy() });
+        assert_eq!(hub.generation(), booted, "nothing restarts");
+        assert!(hub.rebuild_pending(), "the rebuild is not knocked back");
+        hub.finish_rebuild(rebuilt(0));
+        assert!(hub.rebuild_note().is_some_and(|n| n.starts_with("Rebuilt your work")), "{:?}", hub.rebuild_note());
         hub.stop();
     }
 

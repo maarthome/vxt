@@ -224,8 +224,8 @@ pub struct Hub {
     /// Set by the editor's PANIC key; the audio thread sends all-notes-off and clears it.
     all_notes_off: AtomicBool,
     /// The value last sent on each analog panel channel, plus one; zero for none yet. The editor
-    /// sends every channel again to each new engine and when it opens: a value already sent is no
-    /// change to save (see [`Hub::panel_input`]).
+    /// sends every channel again to each new engine: a value already sent is no change to save
+    /// (see [`Hub::panel_input`]).
     analog_sent: [AtomicU32; ANALOG_CHANNELS],
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
     /// bookkeeping. See `state`.
@@ -323,13 +323,15 @@ impl Hub {
     /// Start the engine for `package` and `card` unless it already runs both.
     pub fn ensure_package_and_card(&self, package: &Path, card: CardMode) {
         self.unpark();
-        let running = {
-            let slot = self.lock_slot();
-            slot.package.as_deref() == Some(package) && slot.engine_card == card && slot.engine.is_some()
-        };
-        if !running {
+        if !self.runs_package_and_card(package, card) {
             self.set_package_and_card(package, card, Start::Host);
         }
+    }
+
+    /// Whether an engine runs `package` on `card`.
+    fn runs_package_and_card(&self, package: &Path, card: CardMode) -> bool {
+        let slot = self.lock_slot();
+        slot.package.as_deref() == Some(package) && slot.engine_card == card && slot.engine.is_some()
     }
 
     /// Record the V-Card to run, without restarting the engine. A running engine keeps its card
@@ -352,10 +354,11 @@ impl Hub {
             }
         };
         if let Some(package) = pkg {
+            // Another machine: captured once its engine is ready. Logged before the start: the
+            // new engine runs its fresh boot, unchanged (see `SavedState::engine_changed`).
+            self.saved.note_change(Change::Other);
             // Do not apply a saved delta from a different card OS onto the newly chosen card.
             self.set_package_and_card(&package, card, Start::Card);
-            // Another machine: captured once its engine is ready.
-            self.saved.note_change(Change::Other);
         }
     }
 
@@ -369,28 +372,35 @@ impl Hub {
     /// package.
     pub fn set_package(&self, package: &Path) {
         let card = self.lock_slot().card;
-        self.set_package_and_card(package, card, Start::Package);
-        // Another machine: captured once its engine is ready.
+        // Another machine: captured once its engine is ready. Logged before the start: the new
+        // engine runs its fresh boot, unchanged (see `SavedState::engine_changed`).
         self.saved.note_change(Change::Other);
+        self.set_package_and_card(package, card, Start::Package);
     }
 
     /// The host loaded no machine state: the factory state, on the card restored just before it
     /// (`card` sorts before `machine-state`: the host restores fields in key order, see
-    /// [`Hub::prefer_card`]). Nothing waits for the next start and nothing is saved. An engine
-    /// that runs that package and card from a fresh boot, `untouched` since (no change was logged
-    /// before the load, none captured), already runs the factory state and is kept: a host sets
-    /// the state twice when a project opens, and the first load of a session finds the engine the
-    /// activation just booted. Any other engine starts again from a fresh boot, so the preset
-    /// takes effect; with no engine yet, the next start boots fresh.
+    /// [`Hub::prefer_card`]). Nothing waits for the next start and nothing is saved.
+    ///
+    /// With no engine (not activated yet, or released after a deactivation) nothing is started:
+    /// the next activation boots fresh, and an engine started here would never be released. An
+    /// engine that runs that package and card from a fresh boot, `untouched` since (no change
+    /// made to it, captured or not), already runs the factory state and is kept: the first load
+    /// of a session finds the engine the activation just booted. It is the load's start, so a work
+    /// copy that follows is rebuilt into it as into a new one. Any other engine starts again from
+    /// a fresh boot, so the preset takes effect.
     pub(crate) fn load_factory_state(&self, untouched: bool) {
         let fresh = untouched && self.saved.runs_fresh_boot();
         self.saved.set_factory();
         let Some(package) = self.package() else { return };
+        if !self.has_engine() {
+            return;
+        }
         let card = self.card();
-        if fresh || !self.has_engine() {
-            self.ensure_package_and_card(&package, card);
+        self.unpark();
+        if fresh && self.runs_package_and_card(&package, card) {
+            self.work_started(self.generation(), Start::Host);
         } else {
-            self.unpark();
             self.set_package_and_card(&package, card, Start::Host);
         }
     }
@@ -424,6 +434,8 @@ impl Hub {
             // The generation changes with the engine, under the slot lock: whoever holds the lock
             // and sees an engine sees that engine's generation.
             let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            // The new engine runs what it starts from: no change made to it yet.
+            self.saved.engine_started();
             (slot.engine.take(), pc_card, generation)
         };
         self.work_started(generation, why);
@@ -913,14 +925,14 @@ impl Hub {
 
     /// Queue an input for the front-panel model. `false` when no engine is running.
     pub fn panel_input(&self, input: PanelInput) -> bool {
-        // An analog value already sent changes nothing: the editor sends them all again when it
-        // opens and to each new engine. The first value of a channel is the editor's own
-        // position, sent as it opens, so it is no change either.
+        // An analog value already sent changes nothing: the editor sends them all again to each
+        // new engine. A channel's first value is a change (the editor's position, sent as it
+        // opens, may not be the machine's): at worst one capture too many, never an edit missed.
         let changed = match input {
-            PanelInput::Analog { ch, value } => self.analog_sent.get(usize::from(ch)).is_some_and(|sent| {
-                let before = sent.swap(u32::from(value) + 1, Ordering::Relaxed);
-                before != 0 && before != u32::from(value) + 1
-            }),
+            PanelInput::Analog { ch, value } => self
+                .analog_sent
+                .get(usize::from(ch))
+                .is_none_or(|sent| sent.swap(u32::from(value) + 1, Ordering::Relaxed) != u32::from(value) + 1),
             _ => true,
         };
         if changed {
@@ -1264,14 +1276,15 @@ pub(crate) mod tests {
         hub.stop();
     }
 
-    /// The editor sends every analog channel again when it opens and to each new engine: a value
-    /// already sent, or the first one of a channel (the editor's own position), is no change; a
-    /// moved slider is.
+    /// The editor sends every analog channel again to each new engine: a value already sent is no
+    /// change; a channel's first value (the editor opens, or a first move with no engine yet) and
+    /// a moved slider are.
     #[test]
     fn an_analog_value_sent_again_is_no_change() {
         let hub = Hub::new();
-        hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
-        assert_eq!(hub.saved.changes(), 0, "the editor opens");
+        assert!(!hub.panel_input(PanelInput::Analog { ch: 3, value: 512 }), "no engine yet");
+        assert_eq!(hub.saved.changes(), Change::Edit.bit(), "a channel's first value");
+        hub.saved.begin_refresh();
         hub.panel_input(PanelInput::Analog { ch: 3, value: 512 });
         assert_eq!(hub.saved.changes(), 0, "sent again to a new engine");
         hub.panel_input(PanelInput::Analog { ch: 3, value: 600 });

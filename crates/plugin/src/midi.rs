@@ -181,12 +181,13 @@ pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
     Some(([status, a, b], len))
 }
 
-/// A CLAP choke as the note-off it amounts to, for the held-note count (`state`): it has no MIDI
-/// of its own ([`encode`] returns `None` for it), and the note it ends is no longer held.
+/// A CLAP choke's channel and note, for the held-note count (`state`): it has no MIDI of its own
+/// ([`encode`] returns `None` for it), and the notes it ends are no longer held. CLAP's -1 (any
+/// channel, any key) comes through as 255.
 #[must_use]
-pub fn choke_as_note_off<S>(event: &NoteEvent<S>) -> Option<[u8; 3]> {
+pub fn choke<S>(event: &NoteEvent<S>) -> Option<(u8, u8)> {
     match *event {
-        NoteEvent::Choke { channel, note, .. } => Some([0x80 | (channel & 0x0F), note & 0x7F, 0]),
+        NoteEvent::Choke { channel, note, .. } => Some((channel, note)),
         _ => None,
     }
 }
@@ -207,19 +208,33 @@ fn pitch_bend_14bit(v: f32) -> u16 {
 mod tests {
     use super::*;
 
-    /// A choke ends its note for the held-note count, as a note-off does; nothing else is one.
+    /// A choke ends its note for the held-note count, as a note-off does; nothing else is one. A
+    /// wildcard channel or key (CLAP's -1, 255 here) ends the notes on every channel or key.
     #[test]
     fn a_choke_counts_as_a_note_off() {
-        let choke: NoteEvent<()> = NoteEvent::Choke { timing: 0, voice_id: None, channel: 2, note: 60 };
-        assert_eq!(choke_as_note_off(&choke), Some([0x82, 60, 0]));
-        assert!(encode(&choke).is_none(), "no MIDI goes to the engine for it");
+        let event = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: None, channel, note };
+        assert_eq!(choke(&event(2, 60)), Some((2, 60)));
+        assert!(encode(&event(2, 60)).is_none(), "no MIDI goes to the engine for it");
         let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 0.8 };
-        assert_eq!(choke_as_note_off(&on), None);
+        assert_eq!(choke(&on), None);
 
         let saved = crate::state::SavedState::default();
-        saved.note_midi(&[0x92, 60, 100]);
-        saved.note_midi(&choke_as_note_off(&choke).unwrap_or_default());
-        assert_eq!(saved.held_notes(), 0);
+        let hold = |notes: &[(u8, u8)]| {
+            for &(ch, n) in notes {
+                saved.note_midi(&[0x90 | ch, n, 100]);
+            }
+        };
+        hold(&[(2, 60), (2, 64)]);
+        saved.note_choke(2, 60);
+        assert_eq!(saved.held_notes(), 1, "one note");
+        saved.note_choke(2, 255);
+        assert_eq!(saved.held_notes(), 0, "any key on the channel");
+        hold(&[(1, 60), (5, 60), (5, 61)]);
+        saved.note_choke(255, 60);
+        assert_eq!(saved.held_notes(), 1, "the key on any channel");
+        hold(&[(1, 60), (9, 70)]);
+        saved.note_choke(255, 255);
+        assert_eq!(saved.held_notes(), 0, "everything");
     }
 
     #[test]
