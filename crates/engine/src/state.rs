@@ -5,6 +5,11 @@
 //! included, nothing released). The caller then computes the delta against the cached snapshot on
 //! a helper thread, so the page comparison and compression never run on the worker.
 //!
+//! While a flow drives the OS through its Disk screens the worker answers [`StateError::Busy`] at
+//! once instead: on those screens the OS keeps its sound off, and the flow that would bring it back
+//! to PATCH PLAY runs on the host side and is not part of the state, so a state saved then would
+//! restore silent for good. The caller keeps the state it has and asks again later.
+//!
 //! Restoring: `Config::restore` carries a delta. The worker reads the cached boot snapshot of the
 //! same package (booting it first when the cache has none), applies the delta and continues from
 //! the saved state. Anything that does not match (another package, another emulator version, a
@@ -88,11 +93,47 @@ pub enum RestoreReport {
     Fresh(String),
 }
 
+/// Why a state request gave no delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateError {
+    /// A flow through the OS's Disk screens is queued or running (the user's, or the way back from
+    /// a DISK screen a restored state was saved on). A state saved now would restore on a Disk
+    /// screen, where the OS keeps its sound off, so none is given: keep the last one and ask again
+    /// once the flow has ended.
+    Busy,
+    /// The engine stopped, did not pause in time, or the delta could not be made.
+    Failed(String),
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("the engine is running a flow through the OS's Disk screens"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for StateError {}
+
+impl From<String> for StateError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 /// A request from a caller to the worker: send back the state at the next chunk boundary.
 pub(crate) struct StateRequest {
-    reply: mpsc::Sender<Captured>,
+    reply: mpsc::Sender<Reply>,
     /// A buffer for the payload, recycled from an earlier request (see [`StateRequester`]).
     buffer: Vec<u8>,
+}
+
+/// The worker's answer to a [`StateRequest`].
+enum Reply {
+    Captured(Captured),
+    /// A flow is under way (see [`StateError::Busy`]); the request's buffer comes back unused.
+    Busy(Vec<u8>),
 }
 
 /// What the worker sends back: the state payload and the facts the delta needs.
@@ -150,8 +191,20 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
 /// transfer (a few ms of emulated time at most; the transfer is not in the state) and the card's
 /// changes are handed to its file, so the state and the file agree. The requester, not the worker,
 /// waits for the file.
-pub(crate) fn serve(m: &mut Machine, queue: &StateQueue<'_>, card: &mut CardSlot) {
+///
+/// While `flow_busy` (a flow through the OS's Disk screens is queued or running, or the worker is
+/// still looking whether a just-restored state was saved on one of those screens) every request is
+/// answered with [`Reply::Busy`] at once, without a capture: see [`StateError::Busy`]. A disk
+/// operation of [`crate::disk::DiskWorker`] alone does not count: it edits a copy of the volume on
+/// a helper thread and puts the result back whole between two chunks, so a capture never sees it
+/// half done.
+pub(crate) fn serve(m: &mut Machine, queue: &StateQueue<'_>, card: &mut CardSlot, flow_busy: bool) {
     while let Ok(request) = queue.rx.try_recv() {
+        if flow_busy {
+            // The caller may have timed out and gone; that is not an error for the worker.
+            let _gone = request.reply.send(Reply::Busy(request.buffer));
+            continue;
+        }
         let started = std::time::Instant::now();
         let card_flushed = card.settle_for_save(m);
         let mut payload = request.buffer;
@@ -164,7 +217,7 @@ pub(crate) fn serve(m: &mut Machine, queue: &StateQueue<'_>, card: &mut CardSlot
             card_flushed,
         };
         // The caller may have timed out and gone; that is not an error for the worker.
-        let _gone = request.reply.send(captured);
+        let _gone = request.reply.send(Reply::Captured(captured));
     }
 }
 
@@ -244,9 +297,11 @@ impl StateRequester {
     /// the worker's pause and the delta computation included, is bounded by `timeout`.
     ///
     /// # Errors
-    /// Fails if the engine has stopped, does not reach a chunk boundary within `timeout` (for
-    /// example while it boots), or the cached snapshot the delta needs is missing or unreadable.
-    pub fn request(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+    /// [`StateError::Busy`] at once while a flow through the OS's Disk screens is queued or running.
+    /// [`StateError::Failed`] if the engine has stopped, does not reach a chunk boundary within
+    /// `timeout` (for example while it boots), or the cached snapshot the delta needs is missing or
+    /// unreadable.
+    pub fn request(&self, timeout: Duration) -> Result<Vec<u8>, StateError> {
         self.request_timed(timeout).map(|(delta, _)| delta)
     }
 
@@ -254,16 +309,24 @@ impl StateRequester {
     ///
     /// # Errors
     /// As for [`request`](Self::request).
-    pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), String> {
+    pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), StateError> {
         let deadline = std::time::Instant::now() + timeout;
         let (reply, captured) = mpsc::channel();
         let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
         let sent = std::time::Instant::now();
         self.tx.send(StateRequest { reply, buffer }).map_err(|_| "the engine has stopped".to_string())?;
-        let captured = captured.recv_timeout(timeout).map_err(|e| match e {
+        let reply = captured.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
             mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
         })?;
+        let captured = match reply {
+            Reply::Captured(captured) => captured,
+            Reply::Busy(buffer) => {
+                // The buffer goes back for the next request, as after a capture.
+                *spare_lock(&self.shared.state_buffer) = Some(buffer);
+                return Err(StateError::Busy);
+            }
+        };
         // The card's file gets the changes made before the capture; a write error is the card's
         // status to report, not a reason to lose the state.
         let mut captured = captured;
@@ -382,6 +445,45 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert_eq!(threads.pending(), 0);
         assert!(threads.spawn(|| {}).is_err(), "a delta thread started after the stop");
+    }
+
+    /// While a flow runs the worker answers at once with `Busy` and captures nothing; the
+    /// requester gets `StateError::Busy` (not a failure) and the payload buffer is kept for the
+    /// next request. Once the flow has ended the same requester is served a capture again.
+    #[test]
+    fn a_request_during_a_flow_is_answered_busy_and_keeps_the_buffer() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared::new(0, 4096));
+        *spare_lock(&shared.state_buffer) = Some(Vec::with_capacity(1234));
+        let requester = StateRequester::new(tx, Arc::clone(&shared));
+        let flow_busy = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (flow_busy, stop) = (Arc::clone(&flow_busy), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+                let mut card = CardSlot::new(None);
+                let queue = StateQueue { rx: &rx, package: "pkg".into(), snap: PathBuf::from("/nonexistent/base.snap") };
+                while !stop.load(Ordering::SeqCst) {
+                    serve(&mut m, &queue, &mut card, flow_busy.load(Ordering::SeqCst));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        let started = Instant::now();
+        assert_eq!(requester.request(Duration::from_secs(5)), Err(StateError::Busy));
+        assert!(started.elapsed() < Duration::from_secs(2), "a busy answer does not wait");
+        assert_eq!(spare_lock(&shared.state_buffer).as_ref().map(Vec::capacity), Some(1234), "the buffer is kept");
+        // After the flow: a real capture. Its delta fails here (no snapshot file), as a failure.
+        flow_busy.store(false, Ordering::SeqCst);
+        // A serve pass that read the flag just before it was cleared may still answer busy.
+        let mut after = requester.request(Duration::from_secs(5));
+        while after == Err(StateError::Busy) && started.elapsed() < Duration::from_secs(5) {
+            after = requester.request(Duration::from_secs(5));
+        }
+        assert!(matches!(after, Err(StateError::Failed(ref why)) if why.contains("cached boot snapshot")), "{after:?}");
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("worker");
     }
 
     /// Finished delta threads are joined by the next request, so a long-running engine keeps no

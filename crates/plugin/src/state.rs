@@ -15,6 +15,10 @@
 //!   A dirty state is never older than [`MAX_STALE`] in the saved field: past that,
 //!   the refresh is taken whatever else is going on. Closing the editor and deactivating the plugin
 //!   take one more, if dirty, on a helper thread.
+//! - No state is taken while a flow drives the OS through its Disk screens: the engine answers
+//!   busy (`vxt_engine::StateError::Busy`), because a state saved there restores on a Disk screen
+//!   where the OS keeps its sound off. The last delta stays the saved one, the state stays dirty,
+//!   and the refresh is tried again every [`BUSY_RETRY`] until the flow has ended.
 //! - Host load: the stored delta is kept and given to the engine at its next start. It is applied
 //!   only if it was made for the same package and emulator version; otherwise the engine boots as
 //!   it would without one, and the editor says why.
@@ -25,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::nih_error;
-use vxt_engine::{CardMode, StateTiming, usage};
+use vxt_engine::{CardMode, StateError, StateTiming, usage};
 
 use crate::hub::Hub;
 
@@ -40,8 +44,12 @@ pub const INPUT_QUIET: Duration = Duration::from_secs(2);
 pub const PROGRAM_QUIET: Duration = Duration::from_secs(10);
 /// After any note-on (any channel), refreshes wait this long, even when no note is held.
 pub const NOTE_QUIET: Duration = Duration::from_secs(5);
-/// A changed state is saved within this long, whatever else is going on (notes held, input).
+/// A changed state is saved within this long, whatever else is going on (notes held, input), unless
+/// a flow through the OS's Disk screens runs that long: no state can be had then.
 pub const MAX_STALE: Duration = Duration::from_mins(5);
+/// After the engine answered busy (a flow runs through the OS's Disk screens), the refresh is
+/// tried again after this long.
+pub const BUSY_RETRY: Duration = Duration::from_secs(2);
 
 /// The clock the saved state's times are kept on: nanoseconds from this instant, so they fit the
 /// atomics the audio thread writes. Started by `Hub::new`.
@@ -179,6 +187,9 @@ pub enum Refresh {
     Taken(StateTiming),
     /// The engine did not answer in time, or the delta could not be made.
     Failed,
+    /// A flow runs through the OS's Disk screens, so the engine gives no state: the last delta is
+    /// kept and the refresh is tried again once the flow has ended.
+    Busy,
 }
 
 /// The newest delta, the delta waiting for the next engine start, and the refresh bookkeeping.
@@ -191,6 +202,8 @@ pub struct SavedState {
     applied: Mutex<Option<u64>>,
     last_input: Mutex<Option<Instant>>,
     last_refresh: Mutex<Option<Instant>>,
+    /// When the engine last answered a refresh busy (see [`BUSY_RETRY`]).
+    last_busy: Mutex<Option<Instant>>,
     /// Set by any change to the machine's state since the newest delta was taken.
     dirty: AtomicBool,
     /// When the state became dirty, in nanoseconds from the epoch (meaningful while dirty).
@@ -323,6 +336,10 @@ impl SavedState {
         if !self.is_dirty() {
             return false;
         }
+        // A flow runs: no state can be had, however stale, until it ends.
+        if Self::lock(&self.last_busy).is_some_and(|t| now.saturating_duration_since(t) < BUSY_RETRY) {
+            return false;
+        }
         // The staleness guarantee overrides every deferral below.
         let dirty_for = Duration::from_nanos(ns_since_epoch(now).saturating_sub(self.dirty_since.load(Ordering::Relaxed)));
         if dirty_for >= MAX_STALE {
@@ -335,13 +352,44 @@ impl SavedState {
     }
 
     /// Mark the state clean before a refresh starts. Input that arrives during the refresh sets it
-    /// dirty again, so it is saved by the next refresh.
-    fn begin_refresh(&self) {
+    /// dirty again, so it is saved by the next refresh. Returns since when the state was dirty, for
+    /// a refresh that gives no delta ([`SavedState::refresh_ended`]).
+    fn begin_refresh(&self) -> u64 {
         self.dirty.store(false, Ordering::Relaxed);
+        self.dirty_since.load(Ordering::Relaxed)
     }
 
     fn refreshed(&self, now: Instant) {
         *Self::lock(&self.last_refresh) = Some(now);
+    }
+
+    /// The bookkeeping after a refresh begun at `now` on a state dirty since `since` (from
+    /// [`SavedState::begin_refresh`]) ended with `outcome`. A failure counts as a refresh, so the
+    /// engine is not asked again for [`REFRESH_EVERY`]. A busy answer leaves the state dirty since
+    /// it was, so the change is saved, and saved within [`MAX_STALE`] of when it was made, once the
+    /// flow has ended; it is asked again after [`BUSY_RETRY`].
+    fn refresh_ended(&self, outcome: Refresh, since: u64, now: Instant) {
+        match outcome {
+            Refresh::Taken(_) => self.refreshed(now),
+            Refresh::Failed => {
+                self.refreshed(now);
+                self.note_change();
+            }
+            Refresh::Busy => {
+                *Self::lock(&self.last_busy) = Some(now);
+                self.keep_dirty(since);
+            }
+            Refresh::NotReady => self.note_change(),
+        }
+    }
+
+    /// Dirty again, and since `since` at the latest (a change made during the refresh is newer).
+    fn keep_dirty(&self, since: u64) {
+        if self.dirty.swap(true, Ordering::Relaxed) {
+            self.dirty_since.fetch_min(since, Ordering::Relaxed);
+        } else {
+            self.dirty_since.store(since, Ordering::Relaxed);
+        }
     }
 
     /// Hold the refresh turn, as a refresh in progress does (tests only).
@@ -402,6 +450,8 @@ impl Hub {
                 self.saved.store(&delta);
                 Refresh::Taken(timing)
             }
+            // Not a failure: the last delta is the one to keep while a flow runs.
+            Err(StateError::Busy) => Refresh::Busy,
             Err(e) => {
                 log::warn!("VXT Emulator: no fresh state ({e}); the last one is kept");
                 Refresh::Failed
@@ -409,12 +459,12 @@ impl Hub {
         }
     }
 
-    /// One refresh: clean the dirty flag, take a delta, and record when it was tried. A failed
-    /// attempt counts as a refresh, so the engine is not asked again for [`REFRESH_EVERY`].
+    /// One refresh: clean the dirty flag, take a delta, and record how it went
+    /// ([`SavedState::refresh_ended`]).
     #[allow(clippy::cast_precision_loss, reason = "sizes and times for a log line")]
     pub(crate) fn run_refresh(&self, now: Instant) {
         let _turn = SavedState::lock(&self.saved.turn);
-        self.saved.begin_refresh();
+        let since = self.saved.begin_refresh();
         let before = usage::process_usage().unwrap_or_default();
         let started = Instant::now();
         let outcome = self.take_delta(REFRESH_TIMEOUT);
@@ -438,17 +488,12 @@ impl Hub {
                 rss_grow as f64 / 1e6,
             ));
         };
+        self.saved.refresh_ended(outcome, since, now);
         match outcome {
-            Refresh::Taken(t) => {
-                self.saved.refreshed(now);
-                line("ok", Some(t));
-            }
-            Refresh::Failed => {
-                self.saved.refreshed(now);
-                self.saved.note_change();
-                line("failed", None);
-            }
-            Refresh::NotReady => self.saved.note_change(),
+            Refresh::Taken(t) => line("ok", Some(t)),
+            Refresh::Failed => line("failed", None),
+            // Asked again every `BUSY_RETRY` while a flow runs: not worth a line each time.
+            Refresh::Busy | Refresh::NotReady => {}
         }
     }
 
@@ -785,6 +830,77 @@ mod tests {
         saved.note_change();
         assert!(!saved.refresh_due(before + Duration::from_secs(1)), "a note-on 1 s ago defers the refresh");
         assert!(saved.refresh_due(before + Duration::from_secs(6)), "due 6 s after the note-on");
+    }
+
+    /// While a flow runs the engine answers busy: the last good delta stays the saved one, the
+    /// change stays pending (and as old as it was), the refresh is tried again after `BUSY_RETRY`,
+    /// and once the flow has ended the change is saved.
+    #[test]
+    fn a_busy_answer_keeps_the_last_delta_and_saves_the_change_after_the_flow() {
+        let saved = SavedState::default();
+        saved.store(&[1, 2, 3]);
+        let good = saved.text();
+        let t0 = Instant::now();
+        saved.note_change();
+        let dirty_since = saved.dirty_since.load(Ordering::Relaxed);
+        assert!(saved.refresh_due(t0));
+
+        let since = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Busy, since, t0);
+        assert_eq!(saved.text(), good, "the last good delta is still the saved one");
+        assert!(saved.is_dirty(), "the change is still to be saved");
+        assert_eq!(saved.dirty_since.load(Ordering::Relaxed), dirty_since, "and is as old as it was");
+        assert!(!saved.refresh_due(t0 + Duration::from_secs(1)), "not asked again at once");
+
+        // Still busy at the retry: the same again, however stale.
+        let retry = t0 + BUSY_RETRY;
+        assert!(saved.refresh_due(retry), "asked again after BUSY_RETRY");
+        let since = saved.begin_refresh();
+        saved.note_change();
+        saved.refresh_ended(Refresh::Busy, since, retry);
+        assert_eq!(saved.dirty_since.load(Ordering::Relaxed), dirty_since, "a change during the refresh keeps the older time");
+
+        // The flow has ended: the next attempt gets a delta, which becomes the saved state.
+        let after = retry + BUSY_RETRY;
+        assert!(saved.refresh_due(after));
+        let since = saved.begin_refresh();
+        saved.store(&[4, 5, 6]);
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), since, after);
+        assert_eq!(*saved.text(), encode_base64(&[4, 5, 6]));
+        assert!(!saved.is_dirty());
+        assert!(!saved.refresh_due(after + Duration::from_secs(1)));
+    }
+
+    /// A state dirty for longer than [`MAX_STALE`] is still not asked for within [`BUSY_RETRY`] of a
+    /// busy answer: a long flow is not asked every tick.
+    #[test]
+    fn a_stale_state_waits_out_the_busy_retry() {
+        let saved = SavedState::default();
+        let t0 = Instant::now();
+        saved.note_change();
+        let stale = t0 + MAX_STALE + Duration::from_secs(1);
+        assert!(saved.refresh_due(stale), "due when stale");
+        let since = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Busy, since, stale);
+        assert!(!saved.refresh_due(stale + Duration::from_secs(1)), "not within the retry, however stale");
+        assert!(saved.refresh_due(stale + BUSY_RETRY), "due again after it");
+    }
+
+    /// A busy answer does not count as a refresh: once the flow ends, the change is saved at the
+    /// next look rather than [`REFRESH_EVERY`] after the busy answer.
+    #[test]
+    fn a_busy_answer_does_not_space_the_next_refresh() {
+        let saved = SavedState::default();
+        let t0 = Instant::now();
+        saved.note_change();
+        let since = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), since, t0);
+        saved.note_change();
+        let at = t0 + REFRESH_EVERY;
+        assert!(saved.refresh_due(at));
+        let since = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Busy, since, at);
+        assert!(saved.refresh_due(at + BUSY_RETRY), "due again right after the retry time");
     }
 
     #[test]

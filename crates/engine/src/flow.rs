@@ -14,9 +14,16 @@
 //! ends, so no switch stays held. MIDI and sliders pass. A flow always ends on the PATCH PLAY
 //! screen (the screen a user was on is not known while the screen reader is off).
 //!
+//! On its DISK screens the OS keeps its sound off. A state saved there (by an older build, which
+//! saved during flows, or by a user who left the synth on a DISK screen) restores onto that screen
+//! with no flow to bring it back, so it stays silent. After such a restore the worker asks
+//! [`peek_restored`] where the OS is, and when it is on a DISK screen runs the way back to PATCH
+//! PLAY as a flow of its own ([`FlowRunner::submit_leave_restored`]).
+//!
 //! Timings below are the OS 2.02's on the emulator, in emulated time.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use machine::Machine;
 use machine::panel::Switch;
@@ -192,6 +199,9 @@ pub struct FlowFinished {
     pub select: Option<u16>,
     /// User panel inputs dropped while the flow ran.
     pub ignored_input: u32,
+    /// The runner's own flow ([`FlowRunner::submit_leave_restored`]): its `result` is for nobody
+    /// and is not published.
+    pub internal: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -997,6 +1007,119 @@ fn write_edits() -> Step {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// A restored state on a DISK screen
+// ---------------------------------------------------------------------------------------------
+
+/// How long [`peek_restored`] watches the disks: longer than the gaps between two accesses inside
+/// one of the OS's disk operations, which stay under half of [`disk::QUIET_MS`].
+const PEEK_WATCH_MS: u64 = 1_500;
+/// How long [`peek_restored`] waits for the OS to draw a title after EXIT: a DISK screen redraws
+/// within a few hundred ms (from anywhere else nothing need be drawn, so the wait runs out).
+const PEEK_EXIT_MS: u64 = 1_500;
+/// The step [`peek_restored`] runs the machine in, between two looks.
+const PEEK_STEP_MS: u64 = 10;
+/// How often the way back from a disk operation looks again whether it has ended.
+const SETTLE_POLL_MS: u64 = 100;
+
+/// Where the OS of a machine restored from a saved state is, as far as its sound goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restored {
+    /// Not on a DISK screen: PATCH PLAY, an edit page, a menu. Left as it is: the user may have
+    /// saved there on purpose.
+    Elsewhere,
+    /// Idle on one of the OS's DISK screens (a file browser, or a dialog over one), where the OS
+    /// keeps its sound off.
+    OnDisk,
+    /// In the middle of a disk operation (Load Project's "Processing..."): the OS reads or writes a
+    /// disk. It is let finish, and then left if it ended on a DISK screen.
+    DiskBusy,
+}
+
+/// Tell where the OS of `copy`, a second machine restored from the same saved state as the one the
+/// worker runs, is. The restored machine itself is not touched; `copy` is changed and is to be
+/// dropped afterwards.
+///
+/// The screen reader only knows what the OS draws after it is attached, and an idle OS draws
+/// nothing new, so the screen cannot just be read. Instead the copy's disks are watched for
+/// [`PEEK_WATCH_MS`] (an operation under way touches them), and then EXIT is pressed on it: from a
+/// DISK screen the OS goes back up to the DISK UTILITY MENU, or closes the dialog over the DISK
+/// screen, and draws its title; from anywhere else it shows a screen of another name. The DISK
+/// UTILITY MENU itself counts as elsewhere: its EXIT leads to PATCH PLAY, as an edit page's does,
+/// and the OS plays there.
+///
+/// Returns [`Restored::Elsewhere`] at once once `cancel` is set (the engine stops).
+pub fn peek_restored(copy: &mut Machine, cancel: &AtomicBool) -> Restored {
+    let activity = disk::volume_activity(copy);
+    if !run_peek(copy, PEEK_WATCH_MS, cancel, |_| false) {
+        return Restored::Elsewhere;
+    }
+    let nand_busy = copy.board.nand.as_ref().is_some_and(|n| !n.is_idle());
+    if nand_busy || disk::volume_activity(copy) != activity {
+        return Restored::DiskBusy;
+    }
+    let mut screen = ScreenText::new();
+    screen.attach(copy);
+    copy.tap_switch(Switch::Exit);
+    let _ = run_peek(copy, PEEK_EXIT_MS, cancel, |m| {
+        screen.update(m);
+        screen.title().is_some()
+    });
+    let on_disk = !cancel.load(Ordering::Relaxed) && screen.title().is_some_and(|t| t.starts_with("DISK"));
+    screen.detach(copy);
+    if on_disk { Restored::OnDisk } else { Restored::Elsewhere }
+}
+
+/// Run `m` for up to `ms`, in [`PEEK_STEP_MS`] steps, until `done` says so. Returns `false` if
+/// `cancel` was set or the machine stopped advancing, either of which ends it early.
+fn run_peek(m: &mut Machine, ms: u64, cancel: &AtomicBool, mut done: impl FnMut(&mut Machine) -> bool) -> bool {
+    let end = after(m, ms);
+    while m.cycles < end {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let before = m.cycles;
+        m.run_cycles(after(m, PEEK_STEP_MS).min(end));
+        if m.cycles == before {
+            return false;
+        }
+        if done(m) {
+            break;
+        }
+    }
+    true
+}
+
+/// The way back to PATCH PLAY for a restored OS that `restored` says is on a DISK screen.
+fn leave_restored(restored: Restored) -> Vec<Step> {
+    match restored {
+        Restored::Elsewhere => Vec::new(),
+        // The title is not known yet: Home presses EXIT, and the OS draws where that leads.
+        Restored::OnDisk => vec![Step::Home(0)],
+        Restored::DiskBusy => vec![settle_then_leave(None, None)],
+    }
+}
+
+/// Wait (at most [`PROJECT_MS`]) until the disk operation the OS was restored in has ended (the
+/// disks quiet, as [`DiskWorker`] waits for them) and the OS has drawn the screen it ended on; then
+/// go back to PATCH PLAY if that is a DISK screen. Never fails: a wait that runs out leaves the OS
+/// as it is.
+fn settle_then_leave(deadline: Option<u64>, gate: Option<disk::QuietGate>) -> Step {
+    then(move |_, m, s| {
+        let deadline = deadline.unwrap_or_else(|| after(m, PROJECT_MS));
+        let mut gate = gate.unwrap_or_else(|| disk::QuietGate::new(m));
+        gate.observe(m);
+        let quiet = gate.is_quiet(m) && (m.card().is_none() || gate.is_quiet_on(m, Backing::Card));
+        if quiet && let Some(title) = s.title() {
+            return Ok(if title.starts_with("DISK") { vec![Step::Home(0)] } else { Vec::new() });
+        }
+        if m.cycles >= deadline {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Step::Sleep(SETTLE_POLL_MS), settle_then_leave(Some(deadline), Some(gate))])
+    })
+}
+
 /// The steps of `request`.
 #[allow(clippy::too_many_lines, reason = "one arm per request, each a short recipe")]
 fn steps(request: FlowRequest) -> Vec<Step> {
@@ -1175,12 +1298,22 @@ struct Run {
     ignored: u32,
     /// Switches the user released while the flow ran, released again at its end.
     released: Vec<Switch>,
+    /// The runner's own flow ([`Job::LeaveRestored`]): nobody waits for its result.
+    internal: bool,
+}
+
+/// What the runner was asked to run.
+enum Job {
+    /// A caller's flow; its result goes back to the caller.
+    Request(FlowRequest),
+    /// The way back to PATCH PLAY for a restored state saved on a DISK screen.
+    LeaveRestored(Restored),
 }
 
 /// Runs [`FlowRequest`]s against a machine, one at a time, between chunks (see the module docs).
 pub struct FlowRunner {
     /// Flows and their projects; `None` is the project the OS has current when the flow starts.
-    queue: VecDeque<(Option<DiskTarget>, FlowRequest)>,
+    queue: VecDeque<(Option<DiskTarget>, Job)>,
     run: Option<Run>,
     /// The flows' own disk worker: a request of the plugin's waits while a flow runs.
     disk: DiskWorker,
@@ -1218,13 +1351,24 @@ impl FlowRunner {
 
     /// Queue a flow on the project at `target`; it runs after those before it.
     pub fn submit(&mut self, target: DiskTarget, request: FlowRequest) {
-        self.queue.push_back((Some(target), request));
+        self.queue.push_back((Some(target), Job::Request(request)));
     }
 
     /// Queue a flow on the project the OS has current when it starts ([`disk::current_project`];
     /// the internal project when the OS's RAM does not say).
     pub fn submit_current(&mut self, request: FlowRequest) {
-        self.queue.push_back((None, request));
+        self.queue.push_back((None, Job::Request(request)));
+    }
+
+    /// Queue the way back to PATCH PLAY for a machine restored where [`peek_restored`] found it:
+    /// nothing for [`Restored::Elsewhere`]. It runs as a flow (it owns the panel, and the worker
+    /// holds the load mute and answers state requests busy meanwhile), but its
+    /// [`FlowFinished::internal`] result is for nobody.
+    pub fn submit_leave_restored(&mut self, restored: Restored) {
+        if restored != Restored::Elsewhere {
+            // Ahead of any flow asked for meanwhile: those start from PATCH PLAY.
+            self.queue.push_front((None, Job::LeaveRestored(restored)));
+        }
     }
 
     /// Whether a flow is running (it owns the panel and the disk).
@@ -1267,7 +1411,7 @@ impl FlowRunner {
         if self.run.is_none() {
             // Keep the disk worker's quiet gate current, so a flow's first disk step need not wait.
             let _ = self.disk.poll(m);
-            let (target, request) = self.queue.pop_front()?;
+            let (target, job) = self.queue.pop_front()?;
             let target = target.unwrap_or_else(|| disk::current_project(m).unwrap_or_else(DiskTarget::internal));
             self.screen.attach(m);
             self.started = m.cycles;
@@ -1291,7 +1435,11 @@ impl FlowRunner {
                 unstage: None,
                 preset: None,
             };
-            self.run = Some(Run { steps: steps(request).into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new() });
+            let (steps, internal) = match job {
+                Job::Request(request) => (steps(request), false),
+                Job::LeaveRestored(restored) => (leave_restored(restored), true),
+            };
+            self.run = Some(Run { steps: steps.into(), active: Active::Start, ctx, failure: None, ignored: 0, released: Vec::new(), internal });
         }
         self.screen.update(m);
         let run = self.run.as_mut()?;
@@ -1356,6 +1504,6 @@ impl FlowRunner {
             None => run.ctx.reply.ok_or(DiskError::Internal),
         };
         let select = if result.is_ok() { run.ctx.select } else { None };
-        Some(FlowFinished { result, select, ignored_input: run.ignored })
+        Some(FlowFinished { result, select, ignored_input: run.ignored, internal: run.internal })
     }
 }

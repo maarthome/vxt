@@ -1076,6 +1076,12 @@ fn card_activity(m: &Machine) -> u64 {
     m.card().map_or(u64::MAX, |c| c.commands)
 }
 
+/// The NAND's and the card's activity counters together: either changes when the OS touches its
+/// disk.
+pub(crate) fn volume_activity(m: &Machine) -> (u64, u64) {
+    (activity(m), card_activity(m))
+}
+
 /// The activity counter of `backing`'s volume.
 fn backing_activity(m: &Machine, backing: Backing) -> u64 {
     match backing {

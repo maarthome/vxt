@@ -6,6 +6,9 @@
 //! runs so only the first run boots, which takes about a minute).
 //!
 //! One test function runs the stages in order, because they share the cache and the snapshot file.
+//! The tests of states saved around the OS's Disk screens are ignored (they run flows, and take a
+//! minute or two): run them with `cargo test --release -p vxt-engine --test state -- --ignored
+//! --nocapture --test-threads=1`.
 
 #![allow(clippy::cast_precision_loss, reason = "sizes and timings are only printed")]
 
@@ -17,7 +20,11 @@ use machine::Machine;
 use machine::delta;
 use machine::dsp::DspEngine;
 use machine::panel::Switch;
-use vxt_engine::{AudioPort, Config, Engine, Framebuffer, RestoreReport, Status};
+use vxt_engine::disk::{AudioFile, DiskTarget};
+use vxt_engine::flow::{FlowReply, FlowRequest, FlowRunner};
+use vxt_engine::screen::ScreenText;
+use vxt_engine::synth_state;
+use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Framebuffer, LoadMute, RestoreReport, StateError, Status};
 
 /// CPU cycles per second of emulated time.
 const CPU_HZ: u64 = machine::dsp::CPU_HZ;
@@ -264,4 +271,303 @@ fn saved_state_resumes_exactly_and_the_engine_restores_it() {
         final_stats.produced_frames, final_stats.underrun_frames
     );
     assert!(final_stats.produced_frames > 0, "the restored engine produces audio");
+}
+
+// ---------------------------------------------------------------------------------------------
+// States and the OS's Disk screens
+// ---------------------------------------------------------------------------------------------
+
+/// Below this RMS a held note counts as silent (the OS on a Disk screen gives about 3e-6).
+const SILENT: f64 = 1e-4;
+
+/// The package and the cache, or `None` (with a skip note) without `VSYNTH_XT_ZIP`.
+fn firmware() -> Option<(PathBuf, PathBuf, PathBuf, String)> {
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return None;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE")
+        .map_or_else(|| std::env::temp_dir().join("vxt-state-test-cache"), PathBuf::from);
+    let snap = ensure_snapshot(&zip, &cache);
+    let package = vxt_engine::cache::hash_file(&zip).expect("hash package");
+    Some((zip, cache, snap, package))
+}
+
+/// A running engine with its audio port and its own load mute.
+struct Live {
+    engine: EngineHandle,
+    port: AudioPort,
+    mute: LoadMute,
+}
+
+fn start_live(mut config: Config) -> Live {
+    let mute = LoadMute::new();
+    config.load_mute = mute.clone();
+    let mut engine = Engine::start(config).expect("spawn engine");
+    let status = engine.wait_ready(Duration::from_hours(1));
+    assert!(matches!(status, Status::Ready { .. }), "engine: {status:?}");
+    let port = engine.take_audio().expect("audio port");
+    Live { engine, port, mute }
+}
+
+/// Pull audio at the real-time rate for `wall` (as a host does) and return it.
+fn pull(live: &mut Live, wall: Duration) -> Vec<[f32; 2]> {
+    let start = Instant::now();
+    let mut block = [[0.0f32; 2]; 512];
+    let mut out = Vec::new();
+    let mut pulled = 0u64;
+    while start.elapsed() < wall {
+        let _ = live.port.pop_frames(&mut block);
+        out.extend_from_slice(&block);
+        pulled += block.len() as u64;
+        let due = Duration::from_secs_f64(pulled as f64 / 44_100.0);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+    out
+}
+
+fn rms_f32(frames: &[[f32; 2]]) -> f64 {
+    let sum: f64 = frames.iter().map(|f| f64::from(f[0]).powi(2)).sum();
+    (sum / frames.len().max(1) as f64).sqrt()
+}
+
+fn rms_i32(frames: &[[i32; 2]]) -> f64 {
+    let sum: f64 = frames.iter().map(|f| (f64::from(f[0]) / 2_147_483_648.0).powi(2)).sum();
+    (sum / frames.len().max(1) as f64).sqrt()
+}
+
+/// Pull audio until the engine plays: its port has prerolled and the load mute is released.
+fn settle(live: &mut Live) {
+    let start = Instant::now();
+    while !live.port.is_ready() || live.mute.is_held() {
+        assert!(start.elapsed() < Duration::from_mins(2), "the engine never got ready to play");
+        let _ = pull(live, Duration::from_millis(100));
+    }
+}
+
+/// Hold middle C for 2 s on the engine and return the RMS while it is held.
+fn engine_note(live: &mut Live) -> f64 {
+    let at = live.port.consumed();
+    assert!(live.port.send_midi(at, &[0x90, 60, 100]));
+    let held = pull(live, Duration::from_secs(2));
+    let at = live.port.consumed();
+    assert!(live.port.send_midi(at, &[0x80, 60, 0]));
+    let _ = pull(live, Duration::from_millis(300));
+    rms_f32(&held)
+}
+
+/// Run `m` for `cycles`, its audio dropped.
+fn run_for(m: &mut Machine, cycles: u64) {
+    let until = m.cycles + cycles;
+    play(m, until, &mut VecDeque::new(), &mut Vec::new());
+}
+
+/// Hold middle C for 2 s on a machine and return the RMS of its last second.
+fn machine_note(m: &mut Machine) -> f64 {
+    let mut out = Vec::new();
+    m.board.soc.serial_rx_push(1, &[0x90, 60, 100]);
+    play(m, m.cycles + 2 * CPU_HZ, &mut VecDeque::new(), &mut out);
+    m.board.soc.serial_rx_push(1, &[0x80, 60, 0]);
+    rms_i32(&out[out.len().saturating_sub(44_100)..])
+}
+
+/// One second of a 440 Hz sine as a mono 16-bit WAV.
+fn sine_wav() -> Vec<u8> {
+    let rate = 44_100u32;
+    let samples: Vec<i32> = (0..rate)
+        .map(|i| {
+            let v = (2.0 * std::f64::consts::PI * 440.0 * f64::from(i) / f64::from(rate)).sin() * 0.5;
+            #[allow(clippy::cast_possible_truncation, reason = "a sample in range")]
+            let s = (v * 2_147_483_647.0) as i32;
+            s & !0xFF
+        })
+        .collect();
+    vxt_engine::wavefile::encode_wav(&vxt_engine::wavefile::Audio { rate, channels: 1, bits: 16, samples })
+}
+
+/// While a flow drives the OS through its Disk screens the engine gives no state (it answers busy
+/// at once); once the flow has ended it does, and that state restores audible with the imported
+/// sample in sample RAM and in the edit buffer.
+#[test]
+#[ignore = "runs a flow on the user's OS package; see the module docs"]
+fn no_state_is_taken_during_a_flow_and_the_one_after_it_restores_audible() {
+    let Some((zip, cache, snap, package)) = firmware() else { return };
+    let mut live = start_live(Config::new(&zip, &cache));
+    let _ = pull(&mut live, Duration::from_secs(1));
+    let files = vec![AudioFile { name: "Saved.wav".into(), bytes: sine_wav() }];
+    assert!(live.engine.run_flow(FlowRequest::ImportSamples(files)));
+
+    let started = Instant::now();
+    let mut busy_answers = 0;
+    let result = loop {
+        let _ = pull(&mut live, Duration::from_millis(250));
+        if let Some(result) = live.engine.take_flow_result() {
+            break result;
+        }
+        assert!(started.elapsed() < Duration::from_mins(3), "the import did not end");
+        let asked = Instant::now();
+        match live.engine.request_state(Duration::from_secs(5)) {
+            Err(StateError::Busy) => {
+                assert!(asked.elapsed() < Duration::from_secs(1), "a busy answer took {:?}", asked.elapsed());
+                busy_answers += 1;
+            }
+            // Before the worker has taken the flow from its queue the OS is still on PATCH PLAY, and
+            // after the flow's end it is there again; in between no state may be given.
+            Ok(_) => assert!(
+                busy_answers == 0 || !live.engine.flow_busy(),
+                "a state was given while the flow ran ({busy_answers} busy answers before, {:?} in)",
+                started.elapsed()
+            ),
+            Err(e) => panic!("state request during the flow: {e}"),
+        }
+    };
+    let Ok(FlowReply::Imported(waves)) = result else { panic!("import: {result:?}") };
+    let number = waves[0].number;
+    eprintln!("import of wave {number} answered busy to {busy_answers} state requests while it ran");
+    assert!(busy_answers >= 5, "only {busy_answers} requests were asked while the flow ran");
+
+    // Zone 0 OSC 1 of the edit buffer plays the imported wave, as the editor's wave picker sets it.
+    assert!(live.engine.send_midi_raw(synth_state::dt1_u7(synth_state::addr_zone(0, 0x12), 1)));
+    let _ = pull(&mut live, Duration::from_millis(200));
+    assert!(live.engine.send_midi_raw(synth_state::dt1_nib4_u16(synth_state::addr_zone(0, 0x28), number)));
+    let _ = pull(&mut live, Duration::from_millis(500));
+    let before = engine_note(&mut live);
+    let saved = live.engine.request_state(Duration::from_secs(10)).expect("a state once the flow has ended");
+    drop(live);
+
+    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let m = Machine::from_delta(&base, &saved, &package).expect("decode the saved state");
+    assert!(
+        synth_state::user_samples(&m.board.sdram).iter().any(|w| w.number == number),
+        "the imported wave {number} is in the saved sample RAM"
+    );
+
+    let mut config = Config::new(&zip, &cache);
+    config.restore = Some(saved);
+    let mut live = start_live(config);
+    assert_eq!(live.engine.restore_report(), RestoreReport::Restored);
+    settle(&mut live);
+    assert!(!live.engine.flow_busy(), "a state saved on PATCH PLAY is left as it is");
+    let state = live.engine.synth_state(0).expect("the V-Synth OS runs");
+    assert_eq!(state.zones[0].osc1.wave_num, number, "the edit buffer still plays the imported wave");
+    let level = engine_note(&mut live);
+    eprintln!("note on the imported wave: rms {before:.6} before the save, {level:.6} after the restore");
+    assert!(level > SILENT, "the restored state is silent (rms {level:.6})");
+}
+
+/// A machine as the engine prepares a restored one, from `delta` on `base`.
+fn restored_machine(base: &[u8], delta: &[u8], package: &str) -> Machine {
+    let mut m = Machine::from_delta(base, delta, package).expect("apply delta");
+    resume(&mut m);
+    for channel in 0..16u8 {
+        m.board.soc.serial_rx_push(1, &[0xB0 | channel, 123, 0]);
+    }
+    m
+}
+
+/// Run `request` on `m` as the worker does, until `at(screen)` says so; return the state then
+/// (captured at the machine, as older builds let the engine save during a flow).
+fn capture_during(m: &mut Machine, request: FlowRequest, base: &[u8], package: &str, at: impl Fn(&ScreenText) -> bool) -> Vec<u8> {
+    let mut flows = FlowRunner::new();
+    flows.submit(DiskTarget::internal(), request);
+    let start = m.cycles;
+    loop {
+        assert!(flows.poll(m).is_none(), "the flow ended before the point to save at");
+        if at(flows.screen()) {
+            return m.state_delta(base, package);
+        }
+        assert!(m.cycles - start < 120 * CPU_HZ, "the flow never reached the point to save at");
+        let next = m.cycles + 240_000;
+        m.run_cycles(next);
+        let _ = m.board.dsp.take_capture();
+    }
+}
+
+/// A state saved on one of the OS's DISK screens (idle on the Import Files browser, and in the
+/// middle of Load Project) restores silent on its own; the engine finds it there after the
+/// restore, takes the OS back to PATCH PLAY under the load mute, gives no state until it is there,
+/// and the note plays. The patch and its edit buffer are the ones saved.
+#[test]
+#[ignore = "runs flows on the user's OS package; see the module docs"]
+fn a_state_saved_on_a_disk_screen_comes_back_to_patch_play() {
+    let Some((zip, cache, snap, package)) = firmware() else { return };
+    let base = delta::snapshot_payload(&snap).expect("base payload");
+    let fresh = || {
+        let mut m = Machine::load_state(&snap).expect("load boot snapshot");
+        prepare(&mut m);
+        run_for(&mut m, CPU_HZ / 2);
+        m
+    };
+    let mut cases = Vec::new();
+    // Idle on DISK Import Files, the file browser open.
+    let mut m = fresh();
+    let files = vec![AudioFile { name: "OnDisk.wav".into(), bytes: sine_wav() }];
+    let on_browser = capture_during(&mut m, FlowRequest::ImportSamples(files), &base, &package, |s| {
+        s.title() == Some("DISK Import Files") && s.dialog_title().is_none() && s.counter().is_some()
+    });
+    cases.push(("Import Files browser", on_browser));
+    // In the middle of Load Project: the OS reads the patches, drawing each file's name.
+    let mut m = fresh();
+    let loading = capture_during(&mut m, FlowRequest::LoadProject { files: Vec::new(), discard_unsaved: true }, &base, &package, |s| {
+        s.items().iter().any(|t| std::path::Path::new(t.text.trim_end()).extension().is_some_and(|e| e.eq_ignore_ascii_case("p00")))
+    });
+    cases.push(("Load Project processing", loading));
+
+    for (label, saved) in cases {
+        let mut m = restored_machine(&base, &saved, &package);
+        run_for(&mut m, CPU_HZ);
+        let unhealed = machine_note(&mut m);
+        eprintln!("[{label}] the saved state on its own: note rms {unhealed:.6}");
+        assert!(unhealed < SILENT, "[{label}] the case does not reproduce the silence");
+        let saved_os = synth_state::SynthState::read_from_machine(&Machine::from_delta(&base, &saved, &package).expect("decode"))
+            .map(|s| s.patch_num);
+        let saved_edit = synth_state::edit_buffer(&Machine::from_delta(&base, &saved, &package).expect("decode").board.xt_ram);
+
+        let mut config = Config::new(&zip, &cache);
+        config.restore = Some(saved);
+        let started = Instant::now();
+        let mut live = start_live(config);
+        assert_eq!(live.engine.restore_report(), RestoreReport::Restored);
+        let mut busy_answers = 0;
+        // The look at where the OS is runs beside the worker's start; the way back follows it.
+        while !live.engine.flow_busy() {
+            let _ = live.engine.request_state(Duration::from_secs(5)).expect_err("no state before the look has ended");
+            let _ = pull(&mut live, Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_mins(1), "[{label}] the way back to PATCH PLAY never started");
+        }
+        while live.engine.flow_busy() {
+            assert!(live.mute.is_held(), "[{label}] the load mute holds while the OS leaves the DISK screen");
+            match live.engine.request_state(Duration::from_secs(5)) {
+                Err(StateError::Busy) => busy_answers += 1,
+                Ok(_) => assert!(!live.engine.flow_busy(), "[{label}] a state was given on the DISK screen"),
+                Err(e) => panic!("[{label}] state request: {e}"),
+            }
+            let _ = pull(&mut live, Duration::from_millis(250));
+            assert!(started.elapsed() < Duration::from_mins(3), "[{label}] the OS did not leave the DISK screen");
+        }
+        settle(&mut live);
+        let level = engine_note(&mut live);
+        let after = live.engine.request_state(Duration::from_secs(10)).expect("a state once on PATCH PLAY");
+        let m = Machine::from_delta(&base, &after, &package).expect("decode");
+        let os = synth_state::SynthState::read_from_machine(&m).map(|s| s.patch_num);
+        let edit = synth_state::edit_buffer(&m.board.xt_ram);
+        eprintln!(
+            "[{label}] restored and back on PATCH PLAY after {:.1} s ({busy_answers} state requests answered busy): note rms {level:.6}; \
+             patch {saved_os:?} -> {os:?}; edit buffer kept {}",
+            started.elapsed().as_secs_f64(),
+            saved_edit == edit
+        );
+        assert!(level > SILENT, "[{label}] still silent after the restore (rms {level:.6})");
+        assert_eq!(os, saved_os, "[{label}] the patch is the one saved");
+        if label == "Import Files browser" {
+            assert_eq!(edit, saved_edit, "[{label}] the edit buffer is the one saved");
+        }
+        // The state taken now restores audible on its own (PATCH PLAY: nothing to leave).
+        let mut m = restored_machine(&base, &after, &package);
+        run_for(&mut m, CPU_HZ);
+        let again = machine_note(&mut m);
+        assert!(again > SILENT, "[{label}] the state taken after the way back is silent (rms {again:.6})");
+    }
 }

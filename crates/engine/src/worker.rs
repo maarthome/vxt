@@ -14,7 +14,7 @@ use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
 use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::disk::DiskWorker;
-use crate::flow::FlowRunner;
+use crate::flow::{FlowRunner, Restored};
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -136,9 +136,11 @@ pub(crate) fn run(
                 }
             }
         };
+        let mut peek = None;
         if report == RestoreReport::Restored {
             state::resume(&mut m, &config.options).map_err(anyhow::Error::msg)?;
             state::release_held_notes(&mut m);
+            peek = RestorePeek::start(config, &hash, &snap, &m);
         } else {
             prepare(&mut m, &config.options)?;
         }
@@ -173,7 +175,7 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, &mut card_slot, &mut holds, learner, peek);
         // The card's last changes reach its file, and the file is released, before the engine ends.
         card_slot.shutdown(Some(&mut m));
         Ok(())
@@ -183,6 +185,74 @@ pub(crate) fn run(
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
+}
+
+/// The look at where the V-Synth OS of a machine just restored from `config.restore` is (see
+/// [`crate::flow::peek_restored`]), taken on a helper thread (`vxt-peek`) while the worker starts
+/// up, so it adds nothing to the start. It runs on a second machine restored from the same delta:
+/// the worker's machine is not touched. Dropping it cancels the look and joins the thread.
+struct RestorePeek {
+    rx: mpsc::Receiver<Restored>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RestorePeek {
+    /// Start the look, unless `m` runs a card OS (no DISK screens the flows know) or the thread
+    /// cannot be started (then the state is left as it is, as before).
+    fn start(config: &Config, hash: &str, snap: &Path, m: &Machine) -> Option<Self> {
+        if config.card != CardMode::VSynth || !crate::synth_state::is_vsynth_os_active(m) {
+            return None;
+        }
+        let delta = config.restore.clone()?;
+        let (hash, snap) = (hash.to_owned(), snap.to_path_buf());
+        // Without the JIT (compiling for one look costs more than it saves), with idle skipping.
+        let options = Options { jit: false, ..config.options.clone() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::clone(&cancel);
+        let handle = std::thread::Builder::new()
+            .name("vxt-peek".into())
+            .spawn(move || {
+                let _utility = crate::qos::set_utility();
+                let _gone = tx.send(peek_copy(&delta, &hash, &snap, &options, &stop));
+            })
+            .ok()?;
+        Some(Self { rx, cancel, handle: Some(handle) })
+    }
+
+    /// Where the OS was found, once the look has ended.
+    fn poll(&mut self) -> Option<Restored> {
+        let restored = match self.rx.try_recv() {
+            Ok(restored) => restored,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => Restored::Elsewhere,
+        };
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        Some(restored)
+    }
+}
+
+impl Drop for RestorePeek {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Restore `delta` again on a machine of its own and look where its OS is.
+fn peek_copy(delta: &[u8], hash: &str, snap: &Path, options: &Options, cancel: &AtomicBool) -> Restored {
+    let Ok(mut copy) = state::restore(delta, hash, snap) else { return Restored::Elsewhere };
+    if state::resume(&mut copy, options).is_err() {
+        return Restored::Elsewhere;
+    }
+    // Its audio is never heard: none is kept.
+    copy.board.dsp.set_capture_limit(0);
+    crate::flow::peek_restored(&mut copy, cancel)
 }
 
 /// Boot the requested card (`VSynth`, `Vc1`, or `Vc2`) and cache its snapshot atomically.
@@ -595,6 +665,7 @@ fn play(
     card_slot: &mut CardSlot,
     holds: &mut LoadHolds,
     mut learner: Option<Learner>,
+    mut peek: Option<RestorePeek>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
     let opts = &config.options;
@@ -626,6 +697,15 @@ fn play(
     // `.p00` patches were written and their Program Change has not left the outbox yet.
     let mut patches_pending = false;
     while !stop.load(Ordering::Relaxed) {
+        // A state saved on a DISK screen: back to PATCH PLAY first, under the load mute.
+        if let Some(restored) = peek.as_mut().and_then(RestorePeek::poll) {
+            peek = None;
+            if restored != Restored::Elsewhere {
+                flows.submit_leave_restored(restored);
+                holds.begin(Load::Flow);
+                shared.flow_busy.store(true, Ordering::Relaxed);
+            }
+        }
         let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
             OsEdge::None => {}
@@ -722,7 +802,9 @@ fn play(
             }
             // Success or failure: a failed flow can leave samples in RAM.
             SynthSync::refresh_catalog(m, shared);
-            if let Ok(mut results) = shared.flow_results.lock() {
+            if !done.internal
+                && let Ok(mut results) = shared.flow_results.lock()
+            {
                 results.push_back(done.result);
             }
             shared.flow_busy.store(flows.is_busy(), Ordering::Relaxed);
@@ -737,7 +819,7 @@ fn play(
             SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
-        state::serve(m, &state, card_slot);
+        state::serve(m, &state, card_slot, flows.is_busy() || peek.is_some());
         // The patches' Program Change has gone out once the outbox is empty.
         patches_pending &= !card.outbox.is_empty();
         note_loads(holds, m.cycles, shared, ring.capacity - frames.slots(), [
@@ -780,7 +862,7 @@ fn play(
                 origin += m.cycles - start;
                 card_slot.poll(m);
                 card_slot.publish(&shared.card_status, &shared.card_results);
-                state::serve(m, &state, card_slot);
+                state::serve(m, &state, card_slot, flows.is_busy() || peek.is_some());
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
                 publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
@@ -810,7 +892,7 @@ fn play(
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             card_slot.poll(m);
             card_slot.publish(&shared.card_status, &shared.card_results);
-            state::serve(m, &state, card_slot);
+            state::serve(m, &state, card_slot, flows.is_busy() || peek.is_some());
             card.pump(m, shared);
             let mut produced = 0u64;
             for [l, r] in m.board.dsp.take_capture() {

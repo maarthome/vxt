@@ -19,7 +19,7 @@ use crate::p00::{PatchFile, PatchLoadResult};
 use crate::pc_card::{CardCommand, CardFileResult, CardStatus};
 use crate::port::AudioPort;
 use crate::shared::Shared;
-use crate::state::{RestoreReport, StateRequest, StateRequester};
+use crate::state::{RestoreReport, StateError, StateRequest, StateRequester};
 use crate::synth_state::{SynthCatalog, SynthState};
 use crate::{setup, worker};
 
@@ -404,9 +404,11 @@ impl EngineHandle {
     /// non-audio thread.
     ///
     /// # Errors
-    /// Fails if the engine has no state to give (still booting, or stopped), does not reach a
-    /// chunk boundary in time, or the cached boot snapshot is missing or unreadable.
-    pub fn request_state(&self, timeout: Duration) -> Result<Vec<u8>, String> {
+    /// [`StateError::Busy`] at once while a flow through the OS's Disk screens is queued or
+    /// running. [`StateError::Failed`] if the engine has no state to give (still booting, or
+    /// stopped), does not reach a chunk boundary in time, or the cached boot snapshot is missing or
+    /// unreadable.
+    pub fn request_state(&self, timeout: Duration) -> Result<Vec<u8>, StateError> {
         self.state_requester().request(timeout)
     }
 
