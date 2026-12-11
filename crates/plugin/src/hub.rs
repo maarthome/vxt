@@ -158,6 +158,15 @@ impl<T> Routed<T> {
     }
 }
 
+/// One engine as [`Hub::engine_view`] read it: its generation, card and restore report together,
+/// so a decision made from them is about that engine and no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EngineView {
+    pub generation: u64,
+    pub card: Option<CardMode>,
+    pub report: Option<RestoreReport>,
+}
+
 /// Why the engine is (re)started, for the rebuild of the work copy: only the first start after
 /// the host loads a state may rebuild (see `work_copy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,6 +666,18 @@ impl Hub {
     /// Whether the engine is ready (booted, and not stopped).
     pub(crate) fn engine_ready(&self) -> bool {
         self.lock_slot().engine.as_ref().is_some_and(|e| matches!(e.status(), Status::Ready { .. }))
+    }
+
+    /// The running engine's generation, card (`None` with no engine) and restore report (`None`
+    /// until it is ready), read under one slot lock: all three are of the same engine.
+    pub(crate) fn engine_view(&self) -> EngineView {
+        let slot = self.lock_slot();
+        let engine = slot.engine.as_ref();
+        EngineView {
+            generation: self.generation(),
+            card: engine.map(|_| slot.engine_card),
+            report: engine.filter(|e| matches!(e.status(), Status::Ready { .. })).map(EngineHandle::restore_report),
+        }
     }
 
     /// Why the engine did or did not use its saved state, once it is ready.

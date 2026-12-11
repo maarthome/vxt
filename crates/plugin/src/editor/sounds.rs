@@ -416,18 +416,19 @@ fn poll_disk(state: &mut State) {
     while !state.sounds.disk_waiting.is_empty()
         && let Some(result) = state.hub.take_disk_result()
     {
-        let Some((ask, _)) = state.sounds.disk_waiting.pop_front() else { break };
-        disk_reply(state, &ask, result);
+        let Some((ask, sent_to)) = state.sounds.disk_waiting.pop_front() else { break };
+        disk_reply(state, &ask, sent_to, result);
     }
 }
 
-/// The answer to `ask`.
-fn disk_reply(state: &mut State, ask: &DiskAsk, result: DiskResult) {
+/// The answer to `ask`, from the engine of generation `sent_to` (the one it was sent to, even
+/// when another one runs by now).
+fn disk_reply(state: &mut State, ask: &DiskAsk, sent_to: u64, result: DiskResult) {
     match ask {
         DiskAsk::Info => {
             state.sounds.info_asked = None;
             state.sounds.info_at = Some(Instant::now());
-            state.sounds.info_generation = state.hub.generation();
+            state.sounds.info_generation = sent_to;
             if let Ok(DiskReply::Info(info)) = result {
                 state.sounds.info = Some(info);
             }

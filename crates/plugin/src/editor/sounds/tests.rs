@@ -39,6 +39,20 @@ fn a_disk_ask_waits_for_its_own_answer_across_a_restart() {
     s.hub.stop();
 }
 
+/// An info answer is the info of the engine its request went to: taken after a restart, it is
+/// marked as that engine's, so the tab does not show it as the new engine's and asks again.
+#[test]
+fn an_info_answer_is_marked_with_the_engine_it_came_from() {
+    let mut s = state();
+    let old = s.hub.generation();
+    s.hub.set_package(Path::new(crate::hub::tests::MISSING));
+    assert_ne!(s.hub.generation(), old);
+    let info = DiskInfo { free_bytes: 1, cluster_bytes: 2048, user_waves: Vec::new(), links: Vec::new(), current: None, sample_free: None };
+    disk_reply(&mut s, &DiskAsk::Info, old, Ok(DiskReply::Info(info)));
+    assert_eq!(s.sounds.info_generation, old);
+    s.hub.stop();
+}
+
 /// A preset load's reply keeps the folder's audio files in the work copy's store, by the numbers
 /// the OS gave them; a sample the patch does not play (not imported) is not kept.
 #[test]

@@ -43,7 +43,7 @@ use vxt_engine::synth_state::UserSample;
 use vxt_engine::work_copy::encode_samples;
 use vxt_engine::{CardMode, PatchPart, RestoreReport, SampleFile, WorkCopy, WorkCopyError};
 
-use crate::hub::{Hub, Owner, Start};
+use crate::hub::{EngineView, Hub, Owner, Start};
 use crate::state::{decode_base64, encode_base64};
 
 /// Files larger than this are refused before they are read, and never kept: the synth's sample
@@ -109,17 +109,18 @@ impl SampleStore {
         }
     }
 
-    /// The rebuild gave samples new numbers, `(saved, new)`: their files move to the new numbers,
-    /// each keeping its file and the OS name it was imported under. A file left on a number
-    /// another one moved to is no longer the OS's sample there and goes.
-    pub fn renumber(&mut self, moves: &[(u16, u16)]) {
+    /// The rebuild gave samples new numbers, `(saved, OS name, new)` with the copy's number and
+    /// name: their files move to the new numbers, each keeping its file and that name. Only a
+    /// file that is the copy's sample (the same OS name) moves. A file left on a number another
+    /// one moved to is no longer the OS's sample there and goes.
+    pub fn renumber(&mut self, moves: &[(u16, &str, u16)]) {
         if moves.is_empty() {
             return;
         }
-        let taken: BTreeSet<u16> = moves.iter().map(|&(_, new)| new).collect();
+        let taken: BTreeSet<u16> = moves.iter().map(|&(_, _, new)| new).collect();
         let mut files = std::mem::take(&mut self.files);
-        files.retain_mut(|f| match moves.iter().find(|&&(saved, _)| saved == f.number) {
-            Some(&(_, new)) => {
+        files.retain_mut(|f| match moves.iter().find(|&&(saved, name, _)| saved == f.number && name == f.os_name) {
+            Some(&(_, _, new)) => {
                 f.number = new;
                 true
             }
@@ -526,7 +527,8 @@ enum Phase {
     /// its restore report, and for the copy.
     Started(u64),
     /// The rebuild was sent to the engine of `generation`; `reason` is why the delta was not used.
-    Running { generation: u64, reason: String },
+    /// `samples` are the copy's samples, (saved number, OS name), to move their files by.
+    Running { generation: u64, reason: String, samples: Vec<(u16, String)> },
 }
 
 /// The rebuild's phase and the note of its outcome, for the engine of a generation.
@@ -621,12 +623,21 @@ impl Hub {
     /// delta unpins the copy; a damaged copy is ignored with a note. Waits (returns `None`) while
     /// the engine starts and while the copy has not arrived.
     pub(crate) fn rebuild_due(&self) -> Option<WorkCopy> {
-        self.rebuild_due_with(self.engine_restore_report(), self.engine_card())
+        self.rebuild_due_from(self.engine_view())
     }
 
-    /// [`Hub::rebuild_due`] with the engine's restore report (`None` before it is ready) and card.
+    /// [`Hub::rebuild_due`] for the engine running now, with `report` (`None` before it is ready)
+    /// and `card` given.
+    #[cfg(test)]
     pub(crate) fn rebuild_due_with(&self, report: Option<RestoreReport>, card: Option<CardMode>) -> Option<WorkCopy> {
-        let generation = self.generation();
+        self.rebuild_due_from(EngineView { generation: self.generation(), card, report })
+    }
+
+    /// [`Hub::rebuild_due`] from `view`, one engine's generation, card and report read together.
+    /// Only the engine the phase waits for decides: a report of another engine (the one a restart
+    /// replaced, or the one after it) decides nothing.
+    pub(crate) fn rebuild_due_from(&self, view: EngineView) -> Option<WorkCopy> {
+        let EngineView { generation, card, report } = view;
         let mut rebuild = lock(&self.work.rebuild);
         if !matches!(rebuild.phase, Phase::Started(g) if g == generation) {
             return None;
@@ -658,7 +669,8 @@ impl Hub {
             return None;
         }
         let copy = self.work.offered()?;
-        rebuild.phase = Phase::Running { generation, reason };
+        let samples = copy.samples.iter().map(|f| (f.number, f.os_name.clone())).collect();
+        rebuild.phase = Phase::Running { generation, reason, samples };
         Some(copy)
     }
 
@@ -666,7 +678,7 @@ impl Hub {
     /// refresher writes the rebuilt work again; anything less keeps it. Notes what happened.
     pub(crate) fn finish_rebuild(&self, result: FlowResult) {
         let mut rebuild = lock(&self.work.rebuild);
-        let Phase::Running { generation, reason } = std::mem::take(&mut rebuild.phase) else { return };
+        let Phase::Running { generation, reason, samples } = std::mem::take(&mut rebuild.phase) else { return };
         let note = match result {
             Ok(FlowReply::WorkRestored(done)) => {
                 let mut note =
@@ -679,7 +691,12 @@ impl Hub {
                 }
                 // The files follow the samples to the numbers the OS gave them, before the copy is
                 // written again from the store: under the old numbers the next refresh would drop them.
-                self.with_sample_store(|store| store.renumber(&done.renumbered));
+                let moves: Vec<(u16, &str, u16)> = done
+                    .renumbered
+                    .iter()
+                    .filter_map(|&(saved, new)| samples.iter().find(|(n, _)| *n == saved).map(|(_, name)| (saved, name.as_str(), new)))
+                    .collect();
+                self.with_sample_store(|store| store.renumber(&moves));
                 if done.failed.is_empty() {
                     self.work.pin(false);
                     self.saved.note_change();
@@ -1297,6 +1314,25 @@ mod tests {
         hub.stop();
     }
 
+    /// The decision reads one engine's generation, card and report together: a `Fresh` report of
+    /// the engine a host-load restart replaced decides nothing for the new engine (which may
+    /// restore its delta: the saved delta wins).
+    #[test]
+    fn a_report_of_another_engine_decides_nothing() {
+        let hub = loaded(Some(&copy()));
+        let now = hub.generation();
+        let view = hub.engine_view();
+        assert_eq!((view.generation, view.report), (now, None), "the engine running now, not ready: nothing to decide from");
+        let replaced = EngineView { generation: now - 1, card: VSYNTH, report: fresh() };
+        assert_eq!(hub.rebuild_due_from(replaced), None, "the replaced engine's fresh start");
+        assert!(hub.work_copy_pinned(), "still waiting for this engine's report");
+        let this = EngineView { generation: now, card: VSYNTH, report: Some(RestoreReport::Restored) };
+        assert_eq!(hub.rebuild_due_from(this), None);
+        assert!(!hub.work_copy_pinned(), "this engine restored its delta: the delta wins");
+        assert_eq!(hub.rebuild_note(), None);
+        hub.stop();
+    }
+
     /// A restart between the rebuild's decision and its send: the request decided for the old
     /// engine is not sent to the new one, the rebuild ends there and the copy stays pinned.
     #[test]
@@ -1426,11 +1462,16 @@ mod tests {
         store.insert(226, "Stale", "stale.wav", vec![2]);
         store.insert(230, "Gap Tone", "gap.wav", vec![3]);
         let before = store.generation();
-        store.renumber(&[(230, 226)]);
+        store.renumber(&[(230, "Gap Tone", 226)]);
         let kept: Vec<_> = store.files().map(|f| (f.number, f.os_name.as_str(), f.file_name.as_str(), f.bytes.clone())).collect();
         assert_eq!(kept, [(225, "Tone", "tone.wav", vec![1]), (226, "Gap Tone", "gap.wav", vec![3])], "the stale 226 goes");
         assert!(store.generation() > before);
         store.renumber(&[]);
+        // A file at the saved number that is not the copy's sample (another OS name) stays put.
+        let mut other = SampleStore::default();
+        other.insert(230, "Someone Else", "else.wav", vec![4]);
+        other.renumber(&[(230, "Gap Tone", 226)]);
+        assert_eq!(numbers(&other), [230]);
 
         let mut gap = copy();
         gap.samples.push(vxt_engine::SampleFile {
