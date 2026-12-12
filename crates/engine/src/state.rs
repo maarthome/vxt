@@ -192,8 +192,8 @@ const PIECE: usize = 2 << 20;
 /// rather than answered `Behind` at once: the floor check makes it give way before the host runs
 /// dry, and one that completes measures its pause, which is how a pause once expected long (after
 /// a busy moment) is expected shorter again. Answered at once, it never would be. A capture whose
-/// floor alone leaves the cover no room (a host's declared maximum block far above the fill,
-/// before its first block) is not tried: it would give way at once.
+/// floor alone leaves the cover no room (a host pull far above the fill and this cover) is not
+/// tried: it would give way at once.
 pub const PREBUFFER: usize = 4096;
 /// How long a request waits for the audio queued to reach what its pause needs before it is
 /// answered [`StateError::Behind`]: a machine that cannot get that far ahead in a second is too busy.

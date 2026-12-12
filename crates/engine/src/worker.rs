@@ -1615,9 +1615,9 @@ fn capture_prebuffer(fill: &FillControl, waiting: bool, pause: Duration, pull: u
 /// pulling up to `pull` frames a callback: not while `pull` is zero (its block size is not known),
 /// and not while the capture's goal (`FillControl::capture_goal`, capped) has no room beyond its
 /// floor (`capture_floor`) for a pause of at least `CAPTURE_SLACK`: such a capture would give way
-/// at once. A host declaring blocks far larger than the fill can queue (8,192 frames at BUFFER
-/// 4096, before its first block) is thus answered `Behind` after the wait, without pausing the
-/// machine and without queueing ahead for it.
+/// at once. Such a capture (a host pull far above what the fill and `PREBUFFER` can queue) is
+/// answered `Behind` after the wait, without pausing the machine and without queueing ahead for
+/// it.
 fn capture_possible(fill: &FillControl, pause: Duration, pull: usize) -> bool {
     pull > 0 && fill.capture_goal(pause, pull) >= capture_floor(pull, fill.target).saturating_add(CAPTURE_SLACK)
 }
@@ -2292,18 +2292,18 @@ mod tests {
         }
     }
 
-    /// A pull the capped goal cannot cover with room for a pause (a host's declared 8,192-frame
-    /// maximum before its first block) starts no capture, however much is queued; its real blocks
-    /// then do, at BUFFER 4096 (about 7.9k frames) and at LOWEST.
+    /// A pull the capped goal cannot cover with room for a pause (8,192-frame blocks above the
+    /// fill) starts no capture, however much is queued; 512-frame blocks do, at BUFFER 4096 (about
+    /// 7.9k frames) and at LOWEST.
     #[test]
     fn a_pull_beyond_the_cover_starts_no_capture() {
         use crate::state::FIRST_PAUSE;
-        let declared = 8192 + 256 + 64;
+        let huge = 8192 + 256 + 64;
         let sent = 512 + 256 + 64;
         for target in [4096, 1024] {
             let (f, _) = fill(target, 22_050);
-            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, declared), "{target}: would give way at once");
-            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), declared), "{target}: even a short pause");
+            assert!(!capture_ahead(&f, 22_050, FIRST_PAUSE, huge), "{target}: would give way at once");
+            assert!(!capture_ahead(&f, 22_050, Duration::from_millis(1), huge), "{target}: even a short pause");
             assert!(capture_ahead(&f, f.capture_goal(FIRST_PAUSE, sent), FIRST_PAUSE, sent), "{target}: its blocks");
         }
     }

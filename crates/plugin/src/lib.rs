@@ -471,10 +471,13 @@ impl Plugin for VxtEmulator {
             }
         };
         self.start_floor(max_block);
-        // Until its first block the host may send any block up to the maximum (see `host_pull`).
+        // The pull until the first block (see `host_pull`), for engines started from now on; a
+        // running engine keeps the one it has (see `buffer::pull_at_initialize`).
         let pull = self.host_pull();
         self.hub.set_host_pull(pull);
-        if let Some(port) = self.audio.as_ref() {
+        if let Some(port) = self.audio.as_ref()
+            && let Some(pull) = buffer::pull_at_initialize(port.host_pull(), pull)
+        {
             port.set_host_pull(pull);
         }
         self.start_engine();

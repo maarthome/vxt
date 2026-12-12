@@ -225,6 +225,16 @@ fn latency_ms(samples: u32, host_rate: f64) -> f32 {
     (f64::from(samples) * 1000.0 / host_rate) as f32
 }
 
+/// The pull `initialize` tells an engine whose pull is `running` (see `VxtEmulator::host_pull`): none
+/// for one that has a pull already, which keeps it until the first block (`apply_buffer` sets the
+/// block's pull before that block takes anything). Raising it here would end a capture under way
+/// with `Behind` and lengthen the pause expected of the next, for no slowness of the machine;
+/// keeping it is safe, since nobody pulls before that block and a capture's floor is at least the
+/// fill target anyway. Only an engine with none yet (zero: no capture) is told `pull`.
+pub(crate) fn pull_at_initialize(running: usize, pull: usize) -> Option<usize> {
+    (running == 0).then_some(pull)
+}
+
 impl VxtEmulator {
     /// Report `fill` as the latency: to the editor now, and to the host through `set`.
     pub(crate) fn report_latency(&mut self, fill: usize, set: impl FnOnce(u32)) {
@@ -259,18 +269,18 @@ impl VxtEmulator {
     /// (the engine's floor is this or its fill target, whichever is more): `floor_frames` of the
     /// largest block the host has sent, at least `FIRST_BLOCK_GUESS` (as the fill floor, so tiny
     /// first blocks do not leave a capture too little for a normal one). Before the first block
-    /// since `initialize`, the declared maximum block: the host may send any block up to it, and
-    /// nobody pulls meanwhile, so a capture is safe once that much is queued. A maximum far above
-    /// what the fill and `vxt_engine::PREBUFFER` can queue (8192 frames at BUFFER 4096) then gets
-    /// no capture until the first block; that block sets the real pull and the plugin asks again
-    /// at once (see `apply_buffer`). Zero before `initialize`: no capture.
+    /// since `initialize`, the guess (the declared maximum if smaller), as for the fill floor: the
+    /// declared maximum would buy nothing (nobody pulls before that block, which sets its own
+    /// pull before it takes anything, and the floor is at least the fill target anyway) and would
+    /// hold back every capture of a host declaring far more than it sends. Zero before
+    /// `initialize`: no capture.
     pub(crate) fn host_pull(&self) -> usize {
         if self.block_since_init {
             floor_frames(self.largest_block.max(FIRST_BLOCK_GUESS), self.sample_rate)
         } else if self.max_block == 0 {
             0
         } else {
-            floor_frames(self.max_block, self.sample_rate)
+            floor_frames(self.max_block.min(FIRST_BLOCK_GUESS), self.sample_rate)
         }
     }
 
@@ -289,15 +299,16 @@ impl VxtEmulator {
         self.note_block(block);
         let want = self.hub.fill_frames();
         let pull = self.host_pull();
+        // For an engine started later too, with or without a port here.
+        self.hub.set_host_pull(pull);
         if let Some(port) = self.audio.as_ref() {
             if port.fill_setting() != want {
                 port.set_target_fill(want);
             }
             if port.host_pull() != pull {
                 port.set_host_pull(pull);
-                self.hub.set_host_pull(pull);
-                // A capture that could not get far enough ahead for the old pull (the declared
-                // maximum before this first block, or none) may now: asked for again at once.
+                // A capture that could not get far enough ahead for the old pull (or none, before
+                // this first block) may now: asked for again at once.
                 self.hub.saved.forget_behind();
             }
         }
@@ -403,17 +414,17 @@ mod tests {
         assert_eq!(plugin.largest_block, 256);
     }
 
-    /// The pull a capture keeps queued: nothing before `initialize`; the declared maximum block
-    /// until the first block (nobody pulls meanwhile, so a capture is safe if that much fits); then
-    /// the largest block sent, at least `FIRST_BLOCK_GUESS` (tiny first blocks), and the declared
-    /// maximum again after a new `initialize` until its first block.
+    /// The pull a capture keeps queued: nothing before `initialize`; the first guess (the declared
+    /// maximum if smaller) until the first block, as for the fill floor; then the largest block
+    /// sent, at least `FIRST_BLOCK_GUESS` (tiny first blocks); the guess again after a new
+    /// `initialize` until its first block.
     #[test]
-    fn a_capture_covers_the_blocks_the_host_sends_and_its_maximum_before_any() {
+    fn a_capture_covers_the_blocks_the_host_sends() {
         let mut plugin = VxtEmulator::default();
         assert_eq!(plugin.host_pull(), 0, "not initialized");
         plugin.sample_rate = 44_100.0;
         plugin.start_floor(8192);
-        assert_eq!(plugin.host_pull(), floor_frames(8192, 44_100.0), "before the first block");
+        assert_eq!(plugin.host_pull(), floor_frames(FIRST_BLOCK_GUESS, 44_100.0), "before the first block: the guess");
         plugin.note_block(64);
         assert_eq!(plugin.host_pull(), floor_frames(FIRST_BLOCK_GUESS, 44_100.0), "tiny blocks: the guess");
         plugin.note_block(512);
@@ -422,10 +433,20 @@ mod tests {
         assert_eq!(plugin.host_pull(), floor_frames(512, 44_100.0), "the largest sent");
         plugin.note_block(2048);
         assert_eq!(plugin.host_pull(), floor_frames(2048, 44_100.0), "a larger block raises it");
-        plugin.start_floor(1024);
-        assert_eq!(plugin.host_pull(), floor_frames(1024, 44_100.0), "a new initialize: its maximum until a block");
-        plugin.note_block(256);
-        assert_eq!(plugin.host_pull(), floor_frames(1024, 44_100.0), "the largest kept (clamped to the maximum)");
+        plugin.start_floor(256);
+        assert_eq!(plugin.host_pull(), floor_frames(256, 44_100.0), "a new initialize: the guess, within its maximum");
+        plugin.note_block(128);
+        assert_eq!(plugin.host_pull(), floor_frames(FIRST_BLOCK_GUESS, 44_100.0), "blocks again: at least the guess");
+    }
+
+    /// `initialize` leaves a known pull of a running engine alone (a capture under way must not see
+    /// its floor jump and give way as if the machine were slow); it says the pull only to an engine
+    /// that has none yet.
+    #[test]
+    fn initialize_never_changes_a_running_engines_pull() {
+        assert_eq!(pull_at_initialize(832, 448), None, "kept");
+        assert_eq!(pull_at_initialize(832, 2048), None, "not raised");
+        assert_eq!(pull_at_initialize(0, 832), Some(832), "none yet: said");
     }
 
     /// A new instance starts from `max_block.min(FIRST_BLOCK_GUESS)`, as before the fix.
