@@ -2,7 +2,8 @@
 //! [`crate::editor_size`]); the window may be any multiple of it, kept at the skin's aspect ratio,
 //! and the whole UI is zoomed to fill it. Hosts cannot resize the window themselves (nih-plug
 //! reports it as fixed), so a grip in the window's bottom-right corner asks the host for a new
-//! size. The window's size is part of the saved plugin state, so the scale is too.
+//! size. The window's size is part of the saved plugin state, so the scale is too; the scale a drag
+//! settles on is also kept for new instances (see `crate::settings`).
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -120,10 +121,14 @@ pub fn configure(ctx: &egui::Context) {
 
 /// The resize grip in the bottom-right corner of `ui`'s rect. Dragging it asks the host for a
 /// window at the scale under the pointer; a double-click asks for the skin's default scale.
-pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>, skin: SkinMode) {
+///
+/// Returns the scale the user settled on: at the end of a drag (not on every frame of it) or on a
+/// double-click, and `None` otherwise.
+pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>, skin: SkinMode) -> Option<f32> {
     let corner = ui.max_rect().max;
     let rect = Rect::from_min_max(corner - Vec2::splat(GRIP), corner);
-    let response = ui.interact(rect, Id::new("vxt_resize_grip"), Sense::click_and_drag());
+    let id = Id::new("vxt_resize_grip");
+    let response = ui.interact(rect, id, Sense::click_and_drag());
     let design = crate::editor_size(skin);
 
     let wanted = if response.double_clicked() {
@@ -143,11 +148,24 @@ pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>, skin: SkinMode) {
         if size != editor_state.size() {
             editor_state.set_requested_size(size);
         }
+        if response.dragged() {
+            ui.ctx().data_mut(|data| data.insert_temp(id, scale));
+        }
     }
+    let settled = if response.double_clicked() {
+        wanted
+    } else if response.drag_stopped() {
+        // The scale of the drag's last frame: the pointer may be gone on the release frame.
+        let last = ui.ctx().data_mut(|data| data.remove_temp::<f32>(id));
+        Some(last.unwrap_or_else(|| current_scale(editor_state, skin)))
+    } else {
+        None
+    };
 
     let response = response.on_hover_cursor(CursorIcon::ResizeNwSe);
     let alpha = if response.hovered() || response.dragged() { 150 } else { 70 };
     paint_grip(ui, rect, Color32::from_white_alpha(alpha));
+    settled
 }
 
 /// Three short diagonal lines in the corner, like a window's size box.
@@ -214,6 +232,41 @@ mod tests {
         // Dragging only to the right still grows the window.
         let right = Vec2::new(DESIGN.0 as f32 * 1.4, DESIGN.1 as f32);
         assert!(scale_for_pointer(right, DESIGN) > 1.1);
+    }
+
+    /// Dragging the grip asks for sizes as it goes but settles on a scale only at the release.
+    #[test]
+    fn the_grip_settles_on_a_scale_when_the_drag_ends() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let state = EguiState::from_size(DESIGN.0, DESIGN.1);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(DESIGN.0 as f32, DESIGN.1 as f32));
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(screen), events, ..RawInput::default() };
+            let mut settled = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    settled = settled.or(resize_grip(ui, &state, SkinMode::Hd));
+                });
+            });
+            settled
+        };
+        let grip = Pos2::new(DESIGN.0 as f32 - 4.0, DESIGN.1 as f32 - 4.0);
+        let target = Pos2::new(DESIGN.0 as f32 * 1.5, DESIGN.1 as f32 * 1.5);
+        let halfway = Pos2::new(DESIGN.0 as f32 * 1.2, DESIGN.1 as f32 * 1.2);
+        assert_eq!(frame(vec![Event::PointerMoved(grip)]), None);
+        assert_eq!(frame(vec![button(grip, true)]), None);
+        assert_eq!(frame(vec![Event::PointerMoved(halfway)]), None, "no scale while dragging");
+        assert_eq!(frame(vec![Event::PointerMoved(target)]), None, "no scale while dragging");
+        let settled = frame(vec![button(target, false)]).expect("the release settles a scale");
+        assert!((settled - 1.5).abs() < 0.01, "{settled}");
+        assert_eq!(frame(vec![Event::PointerMoved(grip)]), None);
     }
 
     #[test]

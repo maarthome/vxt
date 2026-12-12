@@ -23,6 +23,7 @@ mod mute;
 pub mod panels;
 pub mod native_ui;
 mod perf;
+mod settings;
 mod skin;
 mod state;
 /// CPU use of the process and its threads. Public only for the `cpu_soak` example, which needs the
@@ -82,21 +83,26 @@ pub fn persisted_skin(params: &VxtParams) -> SkinMode {
 }
 
 /// Keep the editor's saved size when it is the persisted skin's panel at a scale in range, and
-/// set it to the skin's default size otherwise: a size of another shape (another skin's, or an
-/// older build's) must not reach the host or the window. Never blocks, and runs off the audio
-/// thread.
-pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode) {
+/// set it to the skin's panel at `fallback_scale` otherwise: a size of another shape (another
+/// skin's, or an older build's) must not reach the host or the window. Never blocks, and runs off
+/// the audio thread.
+pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode, fallback_scale: f32) {
     let design = editor_size(skin);
-    let (width, height) = match window_scale::scale_of(state.size(), design) {
-        Some(scale) => window_scale::scaled_size(design, scale),
-        None => default_editor_size(skin),
-    };
+    let scale = window_scale::scale_of(state.size(), design).unwrap_or(fallback_scale);
+    let (width, height) = window_scale::scaled_size(design, scale);
     if state.size() == (width, height) {
         return;
     }
     if let Some(fixed) = Arc::into_inner(EguiState::from_size(width, height)) {
         <Arc<EguiState> as nih_plug::params::persist::PersistentField<'_, EguiState>>::set(state, fixed);
     }
+}
+
+/// [`pin_editor_size`] for `params`' persisted skin, with the global scale this instance started
+/// from for that skin (see `settings`) when the saved size is not the skin's.
+pub fn pin_persisted_editor_size(params: &VxtParams) {
+    let skin = persisted_skin(params);
+    pin_editor_size(&params.editor_state, skin, params.settings.start().scale(skin));
 }
 
 /// Whether clock ticks keep going at the host tempo while the transport is stopped. With the XT on
@@ -203,6 +209,9 @@ pub struct VxtParams {
     /// empty for none). See `work_copy`.
     #[persist = "work-copy"]
     pub work_copy: work_copy::WorkCopyField,
+    /// The global settings this instance started from, and where the user's changes to them go.
+    /// Not part of the plugin state.
+    pub settings: settings::Global,
 }
 
 /// Cap logging at warnings for the whole process. The JIT's code generator (Cranelift) logs
@@ -214,10 +223,20 @@ fn quiet_logging() {
     }
 }
 
+/// A new instance starts from the global settings (see `settings`); a project the host restores
+/// then overrides them with its own.
 impl Default for VxtEmulator {
-    #[allow(clippy::cast_possible_truncation, reason = "the engine rate, 44.1 kHz, is exact in f32")]
     fn default() -> Self {
+        Self::with_settings(settings::Global::load(settings::global_dir()))
+    }
+}
+
+impl VxtEmulator {
+    /// A new instance whose persisted settings start from `global`'s.
+    #[allow(clippy::cast_possible_truncation, reason = "the engine rate, 44.1 kHz, is exact in f32")]
+    fn with_settings(global: settings::Global) -> Self {
         quiet_logging();
+        let start = *global.start();
         INSTANCES.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(Hub::new());
         Self {
@@ -230,19 +249,24 @@ impl Default for VxtEmulator {
                 pad_y: controller::int_param(Controller::PadY),
                 beam: controller::int_param(Controller::Beam),
                 package_path: Mutex::new(String::new()),
-                backlight: Mutex::new(String::new()),
-                skin: Mutex::new(String::new()),
+                backlight: Mutex::new(start.backlight.name().to_owned()),
+                skin: Mutex::new(start.skin.name().to_owned()),
                 setup_tab: Mutex::new(String::new()),
-                buffer: buffer::BufferField::new(Arc::clone(&hub)),
-                daw_sync: Mutex::new(String::new()),
+                buffer: {
+                    let field = buffer::BufferField::new(Arc::clone(&hub));
+                    field.choose(start.buffer);
+                    field
+                },
+                daw_sync: Mutex::new((if start.daw_sync { "on" } else { "off" }).to_owned()),
                 card: state::CardField::new(Arc::clone(&hub)),
                 pc_card: state::PcCardField::new(Arc::clone(&hub)),
                 editor_state: {
-                    let (width, height) = default_editor_size(SkinMode::Hd);
+                    let (width, height) = window_scale::scaled_size(editor_size(start.skin), start.scale(start.skin));
                     EguiState::from_size(width, height)
                 },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
                 work_copy: work_copy::WorkCopyField::new(Arc::clone(&hub)),
+                settings: global,
             }),
             hub,
             audio: None,
@@ -250,7 +274,7 @@ impl Default for VxtEmulator {
             controller_sender: controller::Sender::default(),
             clock: clock::ClockGen::new(FREE_RUN_CLOCK),
             clock_block: clock::Block::default(),
-            daw_sync: true,
+            daw_sync: start.daw_sync,
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
             in_resampler: None,
@@ -266,9 +290,7 @@ impl Default for VxtEmulator {
             mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }
-}
 
-impl VxtEmulator {
     /// A new engine port is switched in here, between blocks. This never waits: if the hub is
     /// busy the old port stays, and the MIDI after it still reaches it. A new port releases the
     /// notes that were held on the old one (see `Relay::new_port`), and the new engine holds none.
@@ -380,7 +402,7 @@ impl Plugin for VxtEmulator {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        pin_editor_size(&self.params.editor_state, persisted_skin(&self.params));
+        pin_persisted_editor_size(&self.params);
         let state = editor::State::new(Arc::clone(&self.hub), Arc::clone(&self.params));
         let inner = create_egui_editor(
             Arc::clone(&self.params.editor_state),
@@ -640,12 +662,12 @@ mod tests {
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, stale);
         assert_eq!(params.editor_state.size(), (760, 700), "the stale size was loaded");
 
-        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
 
         let framed = Arc::into_inner(EguiState::from_size(720, 606)).expect("unshared");
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, framed);
-        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
     }
 
@@ -653,9 +675,9 @@ mod tests {
     #[test]
     fn the_editor_size_follows_the_persisted_skin() {
         let params = VxtEmulator::default().params.clone();
-        pin_editor_size(&params.editor_state, SkinMode::Lcd);
+        pin_editor_size(&params.editor_state, SkinMode::Lcd, window_scale::default_scale(SkinMode::Lcd));
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Lcd));
-        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
         assert_eq!(editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
     }
@@ -668,7 +690,7 @@ mod tests {
         let scaled = window_scale::scaled_size(EDITOR_SIZE, 1.5);
         let saved = Arc::into_inner(EguiState::from_size(scaled.0, scaled.1)).expect("unshared");
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
-        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        pin_editor_size(&params.editor_state, SkinMode::Hd, window_scale::default_scale(SkinMode::Hd));
         assert_eq!(params.editor_state.size(), scaled);
     }
 
@@ -739,6 +761,83 @@ mod tests {
         assert_eq!(live.load(Ordering::SeqCst), 0, "a helper thread outlived the plugin");
         assert!(took < crate::hub::tests::STOP_BOUND, "the drop took {took:?}");
         let _ = std::fs::remove_file(log);
+    }
+
+    const GLOBALS: &str =
+        "skin = lcd\nbacklight = amber\nbuffer = low\ndaw-sync = off\nscale-hd = 1.5\nscale-lcd = 1.0\n";
+
+    /// A plugin made as a host makes one, with the global settings in `dir`.
+    fn plugin_with_globals(dir: &settings::tests::TempDir) -> VxtEmulator {
+        VxtEmulator::with_settings(settings::Global::load(Some(dir.0.clone())))
+    }
+
+    /// A new instance starts from the global settings, and its window opens at the global scale
+    /// for its skin, which pinning keeps.
+    #[test]
+    fn a_new_instance_starts_from_the_global_settings() {
+        let dir = settings::tests::TempDir::new("new-instance");
+        std::fs::write(dir.file(), GLOBALS).expect("written");
+        let plugin = plugin_with_globals(&dir);
+        let params = &plugin.params;
+        assert_eq!(persisted_skin(params), SkinMode::Lcd);
+        assert_eq!(params.backlight.lock().expect("not poisoned").as_str(), "amber");
+        assert_eq!(params.buffer.get(), buffer::Buffer::Low);
+        assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off");
+        assert!(!plugin.daw_sync);
+        let at_global = window_scale::scaled_size(editor_size(SkinMode::Lcd), 1.0);
+        assert_eq!(params.editor_state.size(), at_global);
+        pin_persisted_editor_size(params);
+        assert_eq!(params.editor_state.size(), at_global, "pinning keeps the global scale");
+        // What the host saves for this instance carries the global values.
+        let fields = params.serialize_fields();
+        assert_eq!(fields.get("skin").map(String::as_str), Some("\"lcd\""));
+        assert_eq!(fields.get("buffer").map(String::as_str), Some("\"low\""));
+
+        // A project with the HD skin and no size it can use opens at the global HD scale.
+        "hd".clone_into(&mut params.skin.lock().expect("not poisoned"));
+        pin_persisted_editor_size(params);
+        assert_eq!(params.editor_state.size(), window_scale::scaled_size(EDITOR_SIZE, 1.5));
+    }
+
+    /// Without a settings file a new instance has the built-in defaults.
+    #[test]
+    fn without_global_settings_a_new_instance_has_the_defaults() {
+        let dir = settings::tests::TempDir::new("no-file");
+        let plugin = plugin_with_globals(&dir);
+        assert_eq!(persisted_skin(&plugin.params), SkinMode::Hd);
+        assert_eq!(plugin.params.buffer.get(), buffer::Buffer::DEFAULT);
+        assert_eq!(plugin.params.editor_state.size(), default_editor_size(SkinMode::Hd));
+        assert!(plugin.daw_sync);
+        assert!(!dir.file().exists(), "making an instance writes nothing");
+    }
+
+    /// A project the host restores overrides the globals with its own values (a key it lacks
+    /// keeps the global one), and neither the restore nor opening the window writes the file.
+    #[test]
+    fn a_restored_project_overrides_the_globals_and_writes_nothing() {
+        let dir = settings::tests::TempDir::new("restore");
+        std::fs::write(dir.file(), GLOBALS).expect("written");
+        let before = std::fs::read(dir.file()).expect("file");
+        // A project saved by an instance with the built-in settings, without a DAW SYNC key.
+        let mut project = VxtEmulator::with_settings(settings::Global::default()).params.serialize_fields();
+        assert!(project.remove("daw-sync").is_some());
+
+        let plugin = plugin_with_globals(&dir);
+        plugin.params.deserialize_fields(&project);
+        let params = &plugin.params;
+        assert_eq!(persisted_skin(params), SkinMode::Hd);
+        assert_eq!(params.backlight.lock().expect("not poisoned").as_str(), "red");
+        assert_eq!(params.buffer.get(), buffer::Buffer::Normal);
+        assert_eq!(params.daw_sync.lock().expect("not poisoned").as_str(), "off", "the global value");
+        pin_persisted_editor_size(params);
+        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd), "the project's size");
+
+        let mut state = editor::State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
+        let ctx = nih_plug_egui::egui::Context::default();
+        let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| editor::build(ctx, &mut state));
+        let _ = ctx.run(nih_plug_egui::egui::RawInput::default(), |ctx| editor::draw(ctx, &mut state));
+        assert_eq!(std::fs::read(dir.file()).expect("file"), before, "the globals are unchanged");
+        assert_eq!(std::fs::read_dir(&dir.0).expect("folder").count(), 1, "nothing else was written");
     }
 
     /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.

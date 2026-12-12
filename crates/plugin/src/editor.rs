@@ -1,6 +1,7 @@
 //! The editor: the host window for the plugin's two skins, wired to the engine.
 //!
-//! The skin is chosen in SETUP and saved with the plugin state:
+//! The skin is chosen in SETUP and saved with the plugin state, and kept for new instances (see
+//! `crate::settings`):
 //! - the HD screen, drawn in `crate::panels::hd`, which fills the whole window;
 //! - the hardware-copy panel, drawn in `crate::panels::xt` over its own faceplate
 //!   (`skin::xt_chassis`), with the original 320 x 240 LCD in its screen.
@@ -38,6 +39,7 @@ use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
 use crate::native_ui::card::CardUiState;
 use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
+use crate::settings::Change;
 use crate::skin::layout::{self, Area, Backlight, SkinMode};
 use crate::skin::{self, Readouts};
 use crate::VxtParams;
@@ -290,7 +292,9 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
         let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
         panel_ui.set_clip_rect(area);
         panel(&mut panel_ui, state, &snap);
-        crate::window_scale::resize_grip(ui, &state.params.editor_state, state.skin);
+        if let Some(scale) = crate::window_scale::resize_grip(ui, &state.params.editor_state, state.skin) {
+            state.params.settings.remember(Change::Scale(state.skin, scale));
+        }
     });
     setup_window(ctx, state, &snap);
     bank_window(ctx, state);
@@ -575,6 +579,7 @@ pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
     if let Ok(mut saved) = state.params.skin.lock() {
         mode.name().clone_into(&mut saved);
     }
+    state.params.settings.remember(Change::Skin(mode));
     state.hub.set_hd_wanted(mode == SkinMode::Hd);
     if mode == SkinMode::Lcd {
         state.lcd_shown.clear();
@@ -1152,10 +1157,8 @@ fn general_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     row(ui, "DAW SYNC", |ui| {
         let on = daw_sync_on(&state.params);
         let labels = ["ON".to_owned(), "OFF".to_owned()];
-        if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
-            && let Ok(mut saved) = state.params.daw_sync.lock()
-        {
-            (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
+        if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on)) {
+            choose_daw_sync(&state.params, i == 0);
         }
     });
     ui.add_space(10.0);
@@ -1181,16 +1184,10 @@ fn display_tab(ui: &mut egui::Ui, state: &mut State) {
 
     row(ui, "BACKLIGHT", |ui| {
         const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
-        let before = state.backlight;
         let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
         let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
         if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
-            state.backlight = COLOURS[i];
-        }
-        if state.backlight != before
-            && let Ok(mut saved) = state.params.backlight.lock()
-        {
-            state.backlight.name().clone_into(&mut saved);
+            choose_backlight(state, COLOURS[i]);
         }
     });
     ui.add_space(10.0);
@@ -1202,7 +1199,7 @@ fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
         let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
         if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
-            state.params.buffer.choose(Buffer::ALL[i]);
+            choose_buffer(&state.params, Buffer::ALL[i]);
         }
     });
     ui.add_space(10.0);
@@ -1210,6 +1207,32 @@ fn engine_tab(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     engine_section(ui, state, snap);
     rule(ui);
     adc_section(ui, state);
+}
+
+/// The user's backlight: shown, saved with the project and kept for new instances.
+fn choose_backlight(state: &mut State, backlight: Backlight) {
+    if state.backlight == backlight {
+        return;
+    }
+    state.backlight = backlight;
+    if let Ok(mut saved) = state.params.backlight.lock() {
+        backlight.name().clone_into(&mut saved);
+    }
+    state.params.settings.remember(Change::Backlight(backlight));
+}
+
+/// The user's BUFFER: saved with the project, applied by the next block and kept for new instances.
+fn choose_buffer(params: &VxtParams, buffer: Buffer) {
+    params.buffer.choose(buffer);
+    params.settings.remember(Change::Buffer(buffer));
+}
+
+/// The user's DAW SYNC: saved with the project and kept for new instances.
+fn choose_daw_sync(params: &VxtParams, on: bool) {
+    if let Ok(mut saved) = params.daw_sync.lock() {
+        (if on { "on" } else { "off" }).clone_into(&mut saved);
+    }
+    params.settings.remember(Change::DawSync(on));
 }
 
 /// Whether DAW SYNC is on: the saved setting, on unless it says `off`.
@@ -1462,7 +1485,7 @@ impl Monitor {
 impl Editor for Monitor {
     fn spawn(&self, parent: ParentWindowHandle, context: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
         // The window opens at the size the inner editor reads from its state, so pin that first.
-        crate::pin_editor_size(&self.params.editor_state, crate::persisted_skin(&self.params));
+        crate::pin_persisted_editor_size(&self.params);
         let window = self.inner.spawn(parent, context);
         self.hub.set_framebuffer_wanted(true);
         Box::new(OpenWindow { _window: window, hub: Arc::clone(&self.hub) })
@@ -1474,7 +1497,7 @@ impl Editor for Monitor {
     /// the size is the open window's, and is left alone.
     fn size(&self) -> (u32, u32) {
         if !self.params.editor_state.is_open() {
-            crate::pin_editor_size(&self.params.editor_state, crate::persisted_skin(&self.params));
+            crate::pin_persisted_editor_size(&self.params);
         }
         self.inner.size()
     }
@@ -1561,6 +1584,7 @@ mod tests {
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            settings: crate::settings::Global::default(),
         };
         State::new(hub, Arc::new(params))
     }
@@ -1693,6 +1717,7 @@ mod tests {
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            settings: crate::settings::Global::default(),
         });
         let inner = ReportsState(Arc::clone(&params.editor_state));
         Monitor::new(Box::new(inner), hub, params)
@@ -1799,6 +1824,7 @@ mod tests {
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(Arc::clone(&hub)),
+            settings: crate::settings::Global::default(),
         };
         let s = State::new(hub, Arc::new(params));
         assert_eq!(s.backlight, Backlight::Green);
@@ -1807,6 +1833,41 @@ mod tests {
         assert_eq!(state().backlight, Backlight::Red);
         assert_eq!(state().skin, SkinMode::Hd);
         assert_eq!(state().card, CardMode::VSynth);
+    }
+
+    /// A setting the user changes in SETUP is kept for new instances, key by key.
+    #[test]
+    fn a_user_change_writes_the_global_settings() {
+        use crate::settings::{Global, Settings};
+        let dir = crate::settings::tests::TempDir::new("user-change");
+        let plugin = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
+        let mut s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
+        let other = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
+
+        set_skin_mode(&mut s, SkinMode::Lcd);
+        assert_eq!(Settings::load(Some(&dir.0)).skin, SkinMode::Lcd);
+        choose_backlight(&mut s, Backlight::Amber);
+        assert_eq!(s.params.backlight.lock().expect("not poisoned").as_str(), "amber");
+        choose_daw_sync(&s.params, false);
+        assert!(!daw_sync_on(&s.params));
+        choose_buffer(&s.params, Buffer::Lowest);
+        s.params.settings.remember(Change::Scale(SkinMode::Lcd, 1.25));
+
+        let saved = Settings::load(Some(&dir.0));
+        assert_eq!(saved.skin, SkinMode::Lcd);
+        assert_eq!(saved.backlight, Backlight::Amber);
+        assert!(!saved.daw_sync);
+        assert_eq!(saved.buffer, Buffer::Lowest);
+        assert!((saved.scale_lcd - 1.25).abs() < 1e-3);
+
+        // The next instance starts from them; one already open keeps its own.
+        let next = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
+        assert_eq!(crate::persisted_skin(&next.params), SkinMode::Lcd);
+        assert_eq!(next.params.buffer.get(), Buffer::Lowest);
+        assert_eq!(next.params.editor_state.size(), crate::window_scale::scaled_size(crate::editor_size(SkinMode::Lcd), 1.25));
+        assert_eq!(crate::persisted_skin(&other.params), SkinMode::Hd);
+        assert_eq!(other.params.buffer.get(), Buffer::DEFAULT);
+        assert!(daw_sync_on(&other.params));
     }
 
     /// The editor is made with the plugin, before the host restores a project: opening the window

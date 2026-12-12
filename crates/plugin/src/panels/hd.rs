@@ -83,6 +83,7 @@ mod tests {
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),
             work_copy: crate::work_copy::WorkCopyField::new(std::sync::Arc::clone(&hub)),
+            settings: crate::settings::Global::default(),
         };
         let mut state = State::new(hub, std::sync::Arc::new(params));
         let snap = state.hub.snapshot();

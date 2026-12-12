@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Folder name under the platform's application support directory.
 const APP_DIR: &str = "VXT Emulator";
@@ -57,8 +58,6 @@ pub fn read_config_package(path: &Path) -> Option<PathBuf> {
 
 /// `text` with the active `package` line set to `path`, or `None` when `path` can't be read back.
 ///
-/// The first uncommented `package` line is replaced in place; with none, a line is appended.
-/// Everything else (comments, other keys, blank lines, order, line endings) stays as it was.
 /// The parser cuts at `#` and trims, so a path with `#`, edge whitespace or a line break would be
 /// read back as a different path; the caller then keeps the path in the instance only.
 #[must_use]
@@ -67,15 +66,24 @@ pub fn with_package_line(text: &str, path: &Path) -> Option<String> {
     if path.is_empty() || path.trim() != path || path.contains(['#', '\n', '\r']) {
         return None;
     }
+    Some(with_line(text, "package", path))
+}
+
+/// `text` with the active `key` line set to `key = value`.
+///
+/// The first uncommented `key` line is replaced in place; with none, a line is appended.
+/// Everything else (comments, other keys, blank lines, order, line endings) stays as it was.
+#[must_use]
+pub fn with_line(text: &str, key: &str, value: &str) -> String {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let new_line = format!("package = {path}");
+    let new_line = format!("{key} = {value}");
     let mut out = String::with_capacity(text.len() + new_line.len() + 2);
     let mut replaced = false;
     for raw in text.split_inclusive('\n') {
         let body = raw.trim_end_matches(['\n', '\r']);
-        let active_package = !replaced
-            && body.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(k, _)| k.trim() == "package");
-        if active_package {
+        let active = !replaced
+            && body.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(k, _)| k.trim() == key);
+        if active {
             out.push_str(&new_line);
             out.push_str(&raw[body.len()..]);
             replaced = true;
@@ -90,39 +98,55 @@ pub fn with_package_line(text: &str, path: &Path) -> Option<String> {
         out.push_str(&new_line);
         out.push_str(eol);
     }
-    Some(out)
+    out
+}
+
+/// The value of the first `key = value` line in `text` with a non-empty value, trimmed. `#`
+/// starts a comment; other lines are ignored.
+#[must_use]
+pub fn line_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        let (k, value) = line.split('#').next()?.split_once('=')?;
+        let value = value.trim();
+        (k.trim() == key && !value.is_empty()).then_some(value)
+    })
+}
+
+/// Write `text` to `dir/name`, creating `dir` when it is missing. The text goes to a temporary
+/// neighbour that is renamed over the file, so a crash or another instance writing at the same
+/// time never leaves a half-written file.
+///
+/// # Errors
+/// Any I/O error from creating the folder or writing the file.
+pub fn write_atomic(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{name}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let result = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, dir.join(name)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Make `path` the default package for new instances: set the `package` line of `dir/config.txt`.
 ///
 /// Returns `Ok(false)` when the path can't round-trip through the file (nothing is written).
-/// The file is written to a temporary neighbour and renamed over `config.txt`, so a crash or a
-/// second instance writing at the same time never leaves a half-written file.
+/// The file is replaced atomically (see [`write_atomic`]).
 ///
 /// # Errors
 /// Any I/O error from creating the folder or writing the file.
 pub fn save_package(dir: &Path, path: &Path) -> std::io::Result<bool> {
-    let file = dir.join("config.txt");
     // A missing or unreadable file is treated as empty; the write below reports real problems.
-    let old = fs::read_to_string(&file).unwrap_or_default();
+    let old = fs::read_to_string(dir.join("config.txt")).unwrap_or_default();
     let Some(new) = with_package_line(&old, path) else {
         return Ok(false);
     };
-    fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("config.txt.{}.tmp", std::process::id()));
-    let result = fs::write(&tmp, new).and_then(|()| fs::rename(&tmp, &file));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map(|()| true)
+    write_atomic(dir, "config.txt", &new).map(|()| true)
 }
 
 fn parse_config_package(text: &str) -> Option<PathBuf> {
-    text.lines().find_map(|line| {
-        let line = line.split('#').next()?.trim();
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "package" && !value.trim().is_empty()).then(|| PathBuf::from(value.trim()))
-    })
+    line_value(text, "package").map(PathBuf::from)
 }
 
 #[cfg(test)]
