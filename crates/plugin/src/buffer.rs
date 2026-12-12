@@ -35,7 +35,9 @@ pub enum Buffer {
 impl Buffer {
     pub const ALL: [Self; 3] = [Self::Normal, Self::Low, Self::Lowest];
 
-    /// What a new instance, or a project saved before the setting existed, uses.
+    /// The built-in choice: what a new instance uses when the global settings name none (see
+    /// `settings`). A project saved before the setting existed keeps the instance's choice, the
+    /// global one.
     pub const DEFAULT: Self = Self::Normal;
 
     /// Engine frames (44.1 kHz) kept queued.
@@ -143,7 +145,9 @@ impl Default for Setting {
 }
 
 /// The persisted `buffer` field: the choice's name (`normal`, `low` or `lowest`). Setting it, as the
-/// host does when it loads a project, tells the hub, so the engine starts with it.
+/// host does when it loads a project, tells the hub, so the engine starts with it. A new instance
+/// starts with the global choice (see `settings`), and a project without the key, like one
+/// without a `daw-sync` key, keeps it.
 pub struct BufferField {
     text: Mutex<String>,
     hub: Arc<Hub>,

@@ -9,8 +9,8 @@
 //! backlight = amber
 //! buffer = low
 //! daw-sync = off
-//! scale-hd = 1.500
-//! scale-lcd = 0.667
+//! scale-hd = 1.5
+//! scale-lcd = 0.6666667
 //! ```
 //!
 //! A missing key, or a value that can't be read, falls back to the built-in default for that key
@@ -133,8 +133,10 @@ impl Change {
             Self::Backlight(backlight) => ("backlight", backlight.name().to_owned()),
             Self::Buffer(buffer) => ("buffer", buffer.name().to_owned()),
             Self::DawSync(on) => ("daw-sync", (if on { "on" } else { "off" }).to_owned()),
-            Self::Scale(SkinMode::Hd, scale) => ("scale-hd", format!("{scale:.3}")),
-            Self::Scale(SkinMode::Lcd, scale) => ("scale-lcd", format!("{scale:.3}")),
+            // The shortest text that reads back as the same `f32`, so the window opens at the
+            // very size it had.
+            Self::Scale(SkinMode::Hd, scale) => ("scale-hd", format!("{scale}")),
+            Self::Scale(SkinMode::Lcd, scale) => ("scale-lcd", format!("{scale}")),
         }
     }
 }
@@ -249,6 +251,27 @@ pub(crate) mod tests {
             1,
             "no temporary file is left behind"
         );
+    }
+
+    /// A saved scale opens the window at the very size it was saved at: the defaults, and every
+    /// scale the grip can reach.
+    #[test]
+    fn a_saved_scale_reopens_at_the_same_size() {
+        let dir = TempDir::new("scale-size");
+        for skin in SkinMode::ALL {
+            let design = crate::editor_size(skin);
+            let steps = (0..=190_u8).map(|i| window_scale::MIN_SCALE + f32::from(i) * 0.01);
+            for scale in std::iter::once(window_scale::default_scale(skin)).chain(steps) {
+                let scale = scale.min(window_scale::MAX_SCALE);
+                save(&dir.0, Change::Scale(skin, scale)).expect("written");
+                let loaded = Settings::load(Some(&dir.0)).scale(skin);
+                assert_eq!(
+                    window_scale::scaled_size(design, loaded),
+                    window_scale::scaled_size(design, scale),
+                    "{skin:?} at {scale}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -155,9 +155,9 @@ pub fn resize_grip(ui: &mut Ui, editor_state: &Arc<EguiState>, skin: SkinMode) -
     let settled = if response.double_clicked() {
         wanted
     } else if response.drag_stopped() {
-        // The scale of the drag's last frame: the pointer may be gone on the release frame.
-        let last = ui.ctx().data_mut(|data| data.remove_temp::<f32>(id));
-        Some(last.unwrap_or_else(|| current_scale(editor_state, skin)))
+        // The scale of the drag's last frame (the pointer may be gone on the release frame); none
+        // when the drag asked for no size.
+        ui.ctx().data_mut(|data| data.remove_temp::<f32>(id))
     } else {
         None
     };

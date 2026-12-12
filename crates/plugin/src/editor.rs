@@ -146,6 +146,9 @@ pub struct State {
     pub(crate) pending_pick: Arc<Mutex<Option<PickFuture>>>,
     /// The SOUNDS tab's samples, presets, projects, PC card and reset.
     sounds: sounds::Sounds,
+    /// A window scale the user settled on (by the grip or a skin switch) and asked the host for,
+    /// kept for new instances once the window has it (see [`keep_settled_scale`]).
+    pub(crate) settled_scale: Option<(SkinMode, f32)>,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
@@ -187,6 +190,7 @@ impl State {
             cpu_load: None,
             pending_pick: Arc::new(Mutex::new(None)),
             sounds: sounds::Sounds::default(),
+            settled_scale: None,
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
         }
@@ -277,6 +281,7 @@ pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
 
 /// Draw one frame. Public so a test can run it without a window.
 pub fn draw(ctx: &egui::Context, state: &mut State) {
+    keep_settled_scale(state);
     resend_panel_state(state);
     poll_choose_package(ctx, state);
     sounds::poll(ctx, state);
@@ -293,7 +298,7 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
         panel_ui.set_clip_rect(area);
         panel(&mut panel_ui, state, &snap);
         if let Some(scale) = crate::window_scale::resize_grip(ui, &state.params.editor_state, state.skin) {
-            state.params.settings.remember(Change::Scale(state.skin, scale));
+            state.settled_scale = Some((state.skin, scale));
         }
     });
     setup_window(ctx, state, &snap);
@@ -584,7 +589,22 @@ pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
     if mode == SkinMode::Lcd {
         state.lcd_shown.clear();
     }
+    let scale = scale.clamp(crate::window_scale::MIN_SCALE, crate::window_scale::MAX_SCALE);
     state.params.editor_state.set_requested_size(crate::window_scale::scaled_size(crate::editor_size(mode), scale));
+    state.settled_scale = Some((mode, scale));
+}
+
+/// Keep the scale the user last settled on for new instances, if the window has it now. The host
+/// answers a size request before the editor draws again (the editor loop in `nih_plug_egui` asks
+/// it first thing in each pass, and keeps the new size only when the host agrees), so at the next
+/// draw the window is at the asked size or the host refused it; then nothing is kept. A host that
+/// agrees but makes the window another size can't be told apart.
+fn keep_settled_scale(state: &mut State) {
+    if let Some((skin, scale)) = state.settled_scale.take()
+        && state.params.editor_state.size() == crate::window_scale::scaled_size(crate::editor_size(skin), scale)
+    {
+        state.params.settings.remember(Change::Scale(skin, scale));
+    }
 }
 
 /// The status strip's readouts for a snapshot.
@@ -1868,6 +1888,41 @@ mod tests {
         assert_eq!(crate::persisted_skin(&other.params), SkinMode::Hd);
         assert_eq!(other.params.buffer.get(), Buffer::DEFAULT);
         assert!(daw_sync_on(&other.params));
+    }
+
+    /// A skin switch keeps the new skin's scale for new instances once the host has made the
+    /// window that size, and nothing when the host refuses it.
+    #[test]
+    fn a_skin_switch_keeps_the_scale_the_window_reaches() {
+        use crate::settings::{Global, Settings};
+        use crate::window_scale::{default_scale, scaled_size};
+        use nih_plug::params::persist::PersistentField;
+        let dir = crate::settings::tests::TempDir::new("switch-scale");
+        let plugin = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
+        let mut s = State::new(Arc::clone(&plugin.hub), Arc::clone(&plugin.params));
+        let host_accepts = |s: &State, size: (u32, u32)| {
+            let state = Arc::into_inner(nih_plug_egui::EguiState::from_size(size.0, size.1)).expect("unshared");
+            <Arc<nih_plug_egui::EguiState> as PersistentField<'_, _>>::set(&s.params.editor_state, state);
+        };
+
+        // HD at 150 %, then LCD: the window goes to LCD at 150 % of HD's default zoom.
+        host_accepts(&s, scaled_size(crate::EDITOR_SIZE, 1.5));
+        set_skin_mode(&mut s, SkinMode::Lcd);
+        let lcd = 1.5 / default_scale(SkinMode::Hd) * default_scale(SkinMode::Lcd);
+        let lcd_size = scaled_size(crate::editor_size(SkinMode::Lcd), lcd);
+        host_accepts(&s, lcd_size);
+        keep_settled_scale(&mut s);
+        let saved = Settings::load(Some(&dir.0));
+        assert_eq!(saved.skin, SkinMode::Lcd);
+        assert_eq!(scaled_size(crate::editor_size(SkinMode::Lcd), saved.scale_lcd), lcd_size);
+        let next = crate::VxtEmulator::with_settings(Global::load(Some(dir.0.clone())));
+        assert_eq!(next.params.editor_state.size(), lcd_size, "a new instance opens at that size");
+
+        // The host refuses the switch back to HD: no HD scale is kept.
+        set_skin_mode(&mut s, SkinMode::Hd);
+        keep_settled_scale(&mut s);
+        assert!((Settings::load(Some(&dir.0)).scale_hd - Settings::default().scale_hd).abs() < 1e-6);
+        assert!(s.settled_scale.is_none());
     }
 
     /// The editor is made with the plugin, before the host restores a project: opening the window
