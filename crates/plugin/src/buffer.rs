@@ -243,6 +243,8 @@ impl VxtEmulator {
     /// CLAP host restart the plugin, and starting again from the guess would report the low latency,
     /// then the high one on the next big block, and restart again, in a loop (issue #4).
     pub(crate) fn start_floor(&mut self, max_block: usize) {
+        self.max_block = max_block;
+        self.block_since_init = false;
         self.largest_block = self.largest_block.min(max_block);
         let block = if self.largest_block == 0 {
             max_block.min(FIRST_BLOCK_GUESS)
@@ -253,18 +255,28 @@ impl VxtEmulator {
         self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
     }
 
-    /// The most engine frames one callback takes from the ring, for a state capture to keep queued:
-    /// the floor of the largest block the host has sent (`floor_frames`: the block, the
-    /// converter's pull and a margin), zero before any. Not the host's declared maximum: a host
-    /// that declares 8192 and sends 512 would then need more queued for a capture than the most a
-    /// capture may add (`vxt_engine::PREBUFFER`), and no capture could run. A larger block than
-    /// any before raises it with that block (the capture then gives way at its next look).
+    /// The most engine frames one callback takes from the ring, for a state capture to keep queued
+    /// (the engine's floor is this or its fill target, whichever is more): `floor_frames` of the
+    /// largest block the host has sent, at least `FIRST_BLOCK_GUESS` (as the fill floor, so tiny
+    /// first blocks do not leave a capture too little for a normal one). Before the first block
+    /// since `initialize`, the declared maximum block: the host may send any block up to it, and
+    /// nobody pulls meanwhile, so a capture is safe once that much is queued. A maximum far above
+    /// what the fill and `vxt_engine::PREBUFFER` can queue (8192 frames at BUFFER 4096) then gets
+    /// no capture until the first block; that block sets the real pull and the plugin asks again
+    /// at once (see `apply_buffer`). Zero before `initialize`: no capture.
     pub(crate) fn host_pull(&self) -> usize {
-        if self.largest_block == 0 { 0 } else { floor_frames(self.largest_block, self.sample_rate) }
+        if self.block_since_init {
+            floor_frames(self.largest_block.max(FIRST_BLOCK_GUESS), self.sample_rate)
+        } else if self.max_block == 0 {
+            0
+        } else {
+            floor_frames(self.max_block, self.sample_rate)
+        }
     }
 
     /// Raise the BUFFER floor when `block` is larger than any block seen before.
     fn note_block(&mut self, block: usize) {
+        self.block_since_init = true;
         if block > self.largest_block {
             self.largest_block = block;
             self.hub.set_fill_floor(floor_frames(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
@@ -282,12 +294,11 @@ impl VxtEmulator {
                 port.set_target_fill(want);
             }
             if port.host_pull() != pull {
-                if port.host_pull() == 0 {
-                    // The engine waited for this block to know how much a capture needs queued:
-                    // one held back meanwhile is asked for again at once.
-                    self.hub.saved.forget_behind();
-                }
                 port.set_host_pull(pull);
+                self.hub.set_host_pull(pull);
+                // A capture that could not get far enough ahead for the old pull (the declared
+                // maximum before this first block, or none) may now: asked for again at once.
+                self.hub.saved.forget_behind();
             }
         }
         if want != self.reported_fill {
@@ -392,21 +403,29 @@ mod tests {
         assert_eq!(plugin.largest_block, 256);
     }
 
-    /// A capture keeps queued what the largest block the host has sent takes, not its declared
-    /// maximum (8192 here, while it sends 512): nothing before the first block, so no capture
-    /// pauses the machine until the host's block size is known.
+    /// The pull a capture keeps queued: nothing before `initialize`; the declared maximum block
+    /// until the first block (nobody pulls meanwhile, so a capture is safe if that much fits); then
+    /// the largest block sent, at least `FIRST_BLOCK_GUESS` (tiny first blocks), and the declared
+    /// maximum again after a new `initialize` until its first block.
     #[test]
-    fn a_capture_covers_the_blocks_the_host_sends_not_its_maximum() {
+    fn a_capture_covers_the_blocks_the_host_sends_and_its_maximum_before_any() {
         let mut plugin = VxtEmulator::default();
+        assert_eq!(plugin.host_pull(), 0, "not initialized");
         plugin.sample_rate = 44_100.0;
         plugin.start_floor(8192);
-        assert_eq!(plugin.host_pull(), 0, "no block yet");
+        assert_eq!(plugin.host_pull(), floor_frames(8192, 44_100.0), "before the first block");
+        plugin.note_block(64);
+        assert_eq!(plugin.host_pull(), floor_frames(FIRST_BLOCK_GUESS, 44_100.0), "tiny blocks: the guess");
         plugin.note_block(512);
         assert_eq!(plugin.host_pull(), floor_frames(512, 44_100.0));
         plugin.note_block(128);
         assert_eq!(plugin.host_pull(), floor_frames(512, 44_100.0), "the largest sent");
         plugin.note_block(2048);
         assert_eq!(plugin.host_pull(), floor_frames(2048, 44_100.0), "a larger block raises it");
+        plugin.start_floor(1024);
+        assert_eq!(plugin.host_pull(), floor_frames(1024, 44_100.0), "a new initialize: its maximum until a block");
+        plugin.note_block(256);
+        assert_eq!(plugin.host_pull(), floor_frames(1024, 44_100.0), "the largest kept (clamped to the maximum)");
     }
 
     /// A new instance starts from `max_block.min(FIRST_BLOCK_GUESS)`, as before the fix.

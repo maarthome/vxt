@@ -23,7 +23,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -221,6 +221,9 @@ pub struct Hub {
     latency_ms: AtomicU32,
     /// The BUFFER choice and the host block's floor under it (see `buffer`).
     buffer: crate::buffer::Setting,
+    /// The most engine frames one host callback takes, as the audio side last said (see
+    /// `VxtEmulator::host_pull`): an engine started later begins with it. Zero before `initialize`.
+    host_pull: AtomicUsize,
     /// Set by the editor's PANIC key; the audio thread sends all-notes-off and clears it.
     all_notes_off: AtomicBool,
     /// The value last sent on each analog panel channel, plus one; zero for none yet. The editor
@@ -291,6 +294,7 @@ impl Hub {
             reset_replaces: AtomicU64::new(NO_RESET),
             latency_ms: AtomicU32::new(0),
             buffer: crate::buffer::Setting::new(),
+            host_pull: AtomicUsize::new(0),
             all_notes_off: AtomicBool::new(false),
             analog_sent: std::array::from_fn(|_| AtomicU32::new(0)),
             saved: {
@@ -461,7 +465,8 @@ impl Hub {
 
         let pending = self.saved.take_pending();
         let restore = if matches!(why, Start::Card | Start::Reset) { None } else { pending };
-        match Self::start(package, card, restore, self.fill_frames(), pc_card, self.load_mute.clone()) {
+        let host_pull = self.host_pull.load(Ordering::Relaxed);
+        match Self::start(package, card, restore, (self.fill_frames(), host_pull), pc_card, self.load_mute.clone()) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -555,14 +560,14 @@ impl Hub {
         package: &Path,
         card: CardMode,
         restore: Option<Vec<u8>>,
-        fill: usize,
+        (fill, host_pull_frames): (usize, usize),
         pc_card: Option<PathBuf>,
         load_mute: LoadMute,
     ) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
-        // The host's block size is told by the audio thread with its first block (see
-        // `apply_buffer`): no capture pauses the new engine before.
-        let options = Options { target_fill_frames: fill, host_pull_frames: 0, ..Options::default() };
+        // `host_pull_frames`: the host's pull as last said (zero before `initialize`: no capture
+        // pauses the new engine until the audio side says it).
+        let options = Options { target_fill_frames: fill, host_pull_frames, ..Options::default() };
         let config = Config { card, options, restore, pc_card, load_mute, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }
@@ -1165,6 +1170,12 @@ impl Hub {
 
     pub fn buffer(&self) -> crate::buffer::Buffer {
         self.buffer.buffer()
+    }
+
+    /// The host's pull for a capture (see `VxtEmulator::host_pull`), for engines started later.
+    /// Lock-free: the audio thread says it.
+    pub fn set_host_pull(&self, frames: usize) {
+        self.host_pull.store(frames, Ordering::Relaxed);
     }
 
     /// Record the host's block size as a floor under the BUFFER choice (see `buffer::floor_frames`).

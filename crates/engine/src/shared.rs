@@ -107,8 +107,8 @@ pub(crate) struct Shared {
     /// but for about a second around a capture that needed it.
     pub fill_boost: AtomicUsize,
     /// The most engine frames the audio side takes in one host callback (a block, converted, and
-    /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this
-    /// queued throughout its pause.
+    /// what the rate converter pulls ahead), as the plugin knows it. A capture keeps at least this,
+    /// and at least the fill target, queued throughout its pause.
     pub host_pull: AtomicUsize,
     /// The buffer the worker encodes a state payload into: filled once before the engine reports
     /// ready (so its pages are resident), and handed back after every request. Kept here, not in
@@ -135,6 +135,9 @@ pub(crate) struct Shared {
     pub flow_busy: AtomicBool,
     /// The `vxt-delta` threads of state requests, joined when the engine handle is dropped.
     pub delta_threads: DeltaThreads,
+    /// Payload buffers the worker had no helper thread to free on (the engine was stopping): kept
+    /// here and freed with the engine, never on the worker.
+    pub parked_buffers: Mutex<Vec<Vec<u8>>>,
     /// The PC card slot as the worker last published it.
     pub card_status: Mutex<CardStatus>,
     /// Outcomes of finished card operations, oldest first, taken by the handle.
@@ -194,6 +197,7 @@ impl Shared {
             host_pull: AtomicUsize::new(DEFAULT_HOST_PULL),
             state_buffer: Mutex::new(None),
             delta_threads: DeltaThreads::default(),
+            parked_buffers: Mutex::new(Vec::new()),
             card_status: Mutex::new(CardStatus::default()),
             card_results: Mutex::new(VecDeque::new()),
             card_pending_in: AtomicU64::new(0),

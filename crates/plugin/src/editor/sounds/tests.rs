@@ -802,6 +802,16 @@ fn save_project(s: &mut State, ctx: &egui::Context, dir: &Path, name: &str) -> P
     dir.join(format!("{name}.prj"))
 }
 
+/// For the tests against the real OS: no info lines from the engine's JIT. Cranelift
+/// (`cranelift_jit::backend` and the other `cranelift_*` targets) logs every function it compiles at
+/// info level, from the engine's threads, which the test harness does not capture: gigabytes per
+/// run. The global logger (nih-plug's, installed before any test runs) cannot filter by target
+/// once installed, so this caps the level at warnings as the plugin does in a host
+/// (`quiet_logging`, which `VXT_LOG_INFO` turns off). Tests only: nothing in the plugin calls it.
+fn quiet_jit_logs() {
+    crate::quiet_logging();
+}
+
 /// The SOUNDS operations against the real OS, through the hub as the editor drives them: disk
 /// info, LOAD SAMPLES…, SAVE TO DISK, SAVE PRESET…, LOAD PRESET…, SAVE PROJECT… and LOAD PROJECT…
 /// of that folder, NEW CARD…, RESET TO FACTORY… with the card in, a card project (saved there by
@@ -822,6 +832,7 @@ fn sounds_against_the_os() {
         eprintln!("skipped: set VSYNTH_XT_ZIP");
         return;
     };
+    quiet_jit_logs();
     let ctx = egui::Context::default();
     let mut s = state();
     let before = s.hub.generation();
@@ -1227,6 +1238,7 @@ fn work_survives_a_rejected_state() {
         eprintln!("skipped: set VSYNTH_XT_ZIP");
         return;
     };
+    quiet_jit_logs();
     let ctx = egui::Context::default();
     let mut s = state();
     let before = s.hub.generation();

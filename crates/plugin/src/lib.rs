@@ -133,6 +133,10 @@ pub struct VxtEmulator {
     /// The largest block the host has sent to this instance (clamped to the current maximum block);
     /// the BUFFER floor follows it. Kept across `initialize` (see `start_floor`).
     largest_block: usize,
+    /// The largest block the host said at `initialize` it may send.
+    max_block: usize,
+    /// A block has come since `initialize` (see `host_pull`).
+    block_since_init: bool,
     /// Mutes the output with click-free ramps while the editor writes a random patch or anything
     /// loads (see `mute` and `Hub::mute_wanted`).
     mute: OutputMute,
@@ -257,6 +261,8 @@ impl Default for VxtEmulator {
             sample_rate: ENGINE_RATE,
             reported_fill: 0,
             largest_block: 0,
+            max_block: 0,
+            block_since_init: false,
             mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }
@@ -443,10 +449,11 @@ impl Plugin for VxtEmulator {
             }
         };
         self.start_floor(max_block);
-        // The host's block size counts from its first block after this (see `apply_buffer`): no
-        // capture pauses a running engine before.
+        // Until its first block the host may send any block up to the maximum (see `host_pull`).
+        let pull = self.host_pull();
+        self.hub.set_host_pull(pull);
         if let Some(port) = self.audio.as_ref() {
-            port.set_host_pull(0);
+            port.set_host_pull(pull);
         }
         self.start_engine();
         self.hub.start_refresher();
