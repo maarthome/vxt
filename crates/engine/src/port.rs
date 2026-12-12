@@ -123,12 +123,13 @@ impl AudioPort {
 
     /// Tell the worker the most engine frames one host callback takes from the ring (a block,
     /// converted to the engine rate, and what the rate converter pulls ahead). A state capture
-    /// keeps that much queued throughout its pause. Lock-free.
+    /// keeps that much queued throughout its pause. Zero says it is not known (the host has not
+    /// processed a block yet): no capture pauses the machine until it is. Lock-free.
     pub fn set_host_pull(&self, frames: usize) {
         self.shared.host_pull.store(frames, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The last [`set_host_pull`](Self::set_host_pull), or the engine's guess before any.
+    /// The last [`set_host_pull`](Self::set_host_pull), or `Options::host_pull_frames` before any.
     #[must_use]
     pub fn host_pull(&self) -> usize {
         self.shared.host_pull.load(std::sync::atomic::Ordering::Relaxed)

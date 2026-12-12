@@ -560,7 +560,9 @@ impl Hub {
         load_mute: LoadMute,
     ) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
-        let options = Options { target_fill_frames: fill, ..Options::default() };
+        // The host's block size is told by the audio thread with its first block (see
+        // `apply_buffer`): no capture pauses the new engine before.
+        let options = Options { target_fill_frames: fill, host_pull_frames: 0, ..Options::default() };
         let config = Config { card, options, restore, pc_card, load_mute, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }

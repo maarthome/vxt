@@ -381,6 +381,10 @@ pub struct SavedState {
     /// [`SavedState::forget_behind`]): a wait or count from before is void. An atomic, so the
     /// audio thread can count a new floor.
     behind_resets: AtomicU64,
+    /// `behind_resets` when the running refresh began: an engine behind is recorded against what
+    /// held when it was asked, so a reset during the refresh (the host's first block, a BUFFER
+    /// choice) makes the next refresh come at once.
+    refresh_resets: AtomicU64,
     /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`).
     yield_logged: Mutex<Option<Instant>>,
     /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
@@ -789,6 +793,7 @@ impl SavedState {
     /// during the refresh is logged again, so the next refresh saves it.
     pub(crate) fn begin_refresh(&self) -> u8 {
         self.refresh_epoch.store(self.load_epoch.load(Ordering::Acquire), Ordering::Relaxed);
+        self.refresh_resets.store(self.behind_resets.load(Ordering::Relaxed), Ordering::Relaxed);
         self.changes.swap(0, Ordering::Relaxed)
     }
 
@@ -828,7 +833,7 @@ impl SavedState {
                 self.keep_changes(taken);
             }
             Refresh::Behind => {
-                let resets = self.behind_resets.load(Ordering::Relaxed);
+                let resets = self.refresh_resets.load(Ordering::Relaxed);
                 let mut behind = Self::lock(&self.behind);
                 let times = behind.filter(|&(_, _, since)| since == resets).map_or(1, |(_, times, _)| times + 1);
                 *behind = Some((now, times, resets));
@@ -1759,6 +1764,12 @@ mod tests {
             assert!(hub.saved.behind_holds(now + BEHIND_RETRY[0] / 2), "{what}: behind again waits");
             assert!(!hub.saved.behind_holds(now + BEHIND_RETRY[0]), "{what}: the first wait again");
         }
+        // A reset while a refresh runs: its engine-behind answer holds nothing back.
+        let now = Instant::now();
+        let taken = hub.saved.begin_refresh();
+        hub.saved.forget_behind();
+        hub.saved.refresh_ended(Refresh::Behind, taken, now);
+        assert!(!hub.saved.behind_holds(now), "reset during the refresh: no wait");
     }
 
     /// A capture that gave way is logged once a minute at most.

@@ -1138,6 +1138,12 @@ impl Puller {
                     if let Some(port) = port.as_mut()
                         && port.is_ready()
                     {
+                        // As the plugin's audio thread: the most one callback takes, so captures
+                        // may run.
+                        let pull = crate::buffer::floor_frames(block.len(), vxt_engine::ENGINE_RATE);
+                        if port.host_pull() != pull {
+                            port.set_host_pull(pull);
+                        }
                         let n = port.pop_frames(&mut block[..due]);
                         short.fetch_add((due - n) as u64, Ordering::Relaxed);
                         let loudest = block[..n].iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));

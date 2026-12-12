@@ -61,6 +61,11 @@ pub struct Options {
     /// With `jit_async` they are installed by the workers while audio plays; without it they are
     /// compiled on the calling thread before the engine reports ready.
     pub warm_jit: bool,
+    /// The most engine frames the host takes in one callback, as far as known at the start (see
+    /// `AudioPort::set_host_pull`); zero for not known yet: no state capture pauses the machine
+    /// until the host has said, since one could not tell how much audio the pause needs queued.
+    /// The default assumes a 512-frame block.
+    pub host_pull_frames: usize,
     /// Largest fill (stereo frames) the worker may grow to after underruns. Growth is not reported
     /// to the host as latency; the default latency is `target_fill_frames`.
     pub max_fill_frames: usize,
@@ -98,6 +103,7 @@ impl Default for Options {
             worker_qos: true,
             warm_jit: true,
             max_fill_frames: 22_050,
+            host_pull_frames: crate::shared::DEFAULT_HOST_PULL,
             jit_hot_after: 1,
             jit_async: true,
             jit_block_timing: true,
@@ -318,6 +324,7 @@ impl Engine {
     pub fn start(config: Config) -> io::Result<EngineHandle> {
         let pixels = config.framebuffer.pixels();
         let shared = Arc::new(Shared::new(pixels, config.options.target_fill_frames));
+        shared.host_pull.store(config.options.host_pull_frames, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let target = config.options.target_fill_frames;
         let bound = (config.options.chunk_cycles * machine::dsp::SAMPLE_RATE / machine::dsp::CPU_HZ) as usize

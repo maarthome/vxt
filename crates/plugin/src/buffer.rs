@@ -242,10 +242,7 @@ impl VxtEmulator {
     /// already seen (clamped to the new `max_block`): the latency change that raised the floor makes a
     /// CLAP host restart the plugin, and starting again from the guess would report the low latency,
     /// then the high one on the next big block, and restart again, in a loop (issue #4).
-    ///
-    /// The host's pull for a capture (`host_pull`) is set from `max_block` itself.
     pub(crate) fn start_floor(&mut self, max_block: usize) {
-        self.host_pull = floor_frames(max_block, self.sample_rate);
         self.largest_block = self.largest_block.min(max_block);
         let block = if self.largest_block == 0 {
             max_block.min(FIRST_BLOCK_GUESS)
@@ -254,6 +251,16 @@ impl VxtEmulator {
             self.largest_block.max(FIRST_BLOCK_GUESS)
         };
         self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
+    }
+
+    /// The most engine frames one callback takes from the ring, for a state capture to keep queued:
+    /// the floor of the largest block the host has sent (`floor_frames`: the block, the
+    /// converter's pull and a margin), zero before any. Not the host's declared maximum: a host
+    /// that declares 8192 and sends 512 would then need more queued for a capture than the most a
+    /// capture may add (`vxt_engine::PREBUFFER`), and no capture could run. A larger block than
+    /// any before raises it with that block (the capture then gives way at its next look).
+    pub(crate) fn host_pull(&self) -> usize {
+        if self.largest_block == 0 { 0 } else { floor_frames(self.largest_block, self.sample_rate) }
     }
 
     /// Raise the BUFFER floor when `block` is larger than any block seen before.
@@ -269,13 +276,17 @@ impl VxtEmulator {
     pub(crate) fn apply_buffer(&mut self, block: usize, context: &mut impl ProcessContext<Self>) {
         self.note_block(block);
         let want = self.hub.fill_frames();
-        // The most one callback can take from the engine's ring: a state capture keeps that queued.
-        let pull = self.host_pull;
+        let pull = self.host_pull();
         if let Some(port) = self.audio.as_ref() {
             if port.fill_setting() != want {
                 port.set_target_fill(want);
             }
             if port.host_pull() != pull {
+                if port.host_pull() == 0 {
+                    // The engine waited for this block to know how much a capture needs queued:
+                    // one held back meanwhile is asked for again at once.
+                    self.hub.saved.forget_behind();
+                }
                 port.set_host_pull(pull);
             }
         }
@@ -381,18 +392,21 @@ mod tests {
         assert_eq!(plugin.largest_block, 256);
     }
 
-    /// A capture keeps queued what the host's largest block could take, from the start and before
-    /// any such block arrives, while the latency still follows the blocks the host sends.
+    /// A capture keeps queued what the largest block the host has sent takes, not its declared
+    /// maximum (8192 here, while it sends 512): nothing before the first block, so no capture
+    /// pauses the machine until the host's block size is known.
     #[test]
-    fn a_capture_covers_the_hosts_largest_block_from_the_start() {
+    fn a_capture_covers_the_blocks_the_host_sends_not_its_maximum() {
         let mut plugin = VxtEmulator::default();
-        assert_eq!(plugin.host_pull, floor_frames(FIRST_BLOCK_GUESS, ENGINE_RATE), "before initialize");
-        plugin.sample_rate = 48_000.0;
-        plugin.start_floor(4096);
-        assert_eq!(plugin.host_pull, floor_frames(4096, 48_000.0));
-        assert_eq!(plugin.hub.fill_frames(), Buffer::DEFAULT.frames(), "no latency from it");
-        plugin.start_floor(256);
-        assert_eq!(plugin.host_pull, floor_frames(256, 48_000.0), "a restart with a smaller maximum");
+        plugin.sample_rate = 44_100.0;
+        plugin.start_floor(8192);
+        assert_eq!(plugin.host_pull(), 0, "no block yet");
+        plugin.note_block(512);
+        assert_eq!(plugin.host_pull(), floor_frames(512, 44_100.0));
+        plugin.note_block(128);
+        assert_eq!(plugin.host_pull(), floor_frames(512, 44_100.0), "the largest sent");
+        plugin.note_block(2048);
+        assert_eq!(plugin.host_pull(), floor_frames(2048, 44_100.0), "a larger block raises it");
     }
 
     /// A new instance starts from `max_block.min(FIRST_BLOCK_GUESS)`, as before the fix.
