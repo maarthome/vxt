@@ -19,8 +19,8 @@
 //!   first queues enough audio for the pause it expects (up to [`vxt_engine::PREBUFFER`] frames
 //!   more than its fill, none at a large BUFFER setting), so a note sent in that short window is
 //!   heard up to about 100 ms late, never cut; and if the audio queued still runs low, the capture
-//!   gives way (`vxt_engine::StateError::Behind`) and is tried again only after a growing wait
-//!   ([`BEHIND_RETRY`]), since the machine is too busy. A capture also gives way to any MIDI or
+//!   gives way (`vxt_engine::StateError::Behind`) and is tried again after a short wait, longer
+//!   each time in a row up to 30 s ([`BEHIND_RETRY`]); a new change starts the waits over. A capture also gives way to any MIDI or
 //!   panel input that comes while it runs (`vxt_engine::StateError::Yielded`): it is tried again
 //!   after [`YIELD_RETRY`], once nothing holds it back. The playing windows are measured in processed audio, not in wall
 //!   time ([`SavedState::note_block`]): an offline render, however fast or slow, reads as real time
@@ -87,13 +87,16 @@ pub const FAILED_RETRY: Duration = Duration::from_secs(30);
 pub const BUSY_RETRY: Duration = Duration::from_secs(2);
 /// After a capture gave way to MIDI or panel input, the refresh is tried again after this long,
 /// once nothing holds it back.
-pub const YIELD_RETRY: Duration = Duration::from_secs(2);
-/// After the engine could not get far enough ahead for a capture's pause
-/// (`vxt_engine::StateError::Behind`), the refresh waits this long, longer each time in a row
-/// (the last repeats), until a capture succeeds. A machine too busy for the pause is not asked
-/// every few seconds, each time raising the latency for a moment and saving nothing.
+pub const YIELD_RETRY: Duration = Duration::from_secs(1);
+/// After the engine could not get far enough ahead for a capture's pause, or a capture gave way
+/// to the audio queued falling to its floor (`vxt_engine::StateError::Behind`), the refresh waits
+/// this long, longer each time in a row (the last repeats), until a capture succeeds. The first
+/// waits are short: one such answer under a moment's load must not leave the saved state stale
+/// for long (a host saving the project then would save an old patch). A machine too busy for any
+/// capture is asked every 30 s at most, each time raising the latency for at most a second and
+/// saving nothing. A change to the state starts the waits over (see `SavedState::note_change`).
 pub const BEHIND_RETRY: [Duration; 5] =
-    [Duration::from_secs(10), Duration::from_secs(30), Duration::from_mins(1), Duration::from_mins(2), Duration::from_mins(5)];
+    [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(30)];
 /// A capture that gave way is logged at most this often.
 const YIELD_LOG_EVERY: Duration = Duration::from_mins(1);
 
@@ -491,11 +494,14 @@ impl SavedState {
     }
 
     /// The machine's state changed by a `change`: logged, and captured once the changes have
-    /// settled and the synth is not playing. Atomics only, safe on the audio thread.
+    /// settled and the synth is not playing. A wait after the engine was behind ([`BEHIND_RETRY`])
+    /// starts over, so the newest change is captured as soon as the machine is idle and able.
+    /// Atomics only, safe on the audio thread.
     pub fn note_change(&self, change: Change) {
         self.engine_changed.store(true, Ordering::Relaxed);
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
         self.last_change.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
+        self.forget_behind();
     }
 
     /// A MIDI message from the host: its change to the saved state, if any ([`midi_change`]), and
@@ -594,7 +600,7 @@ impl SavedState {
     }
 
     /// What made the engine behind may have changed (a new engine, a BUFFER choice or floor, a
-    /// host load): the next capture is asked for without the wait [`BEHIND_RETRY`] set, and
+    /// host load), or a new change waits to be captured: the next capture is asked for without the wait [`BEHIND_RETRY`] set, and
     /// counts from the first wait again. Lock-free: the audio thread calls it for a new floor.
     pub(crate) fn forget_behind(&self) {
         self.behind_resets.fetch_add(1, Ordering::Relaxed);
@@ -1712,10 +1718,13 @@ mod tests {
         assert_eq!(saved.capture_waits_for(settled()), Some("transport"));
     }
 
-    /// An engine behind for a capture keeps the changes and waits longer each time in a row: 10 s,
-    /// 30 s, ... A capture taken ends the run; a capture that gave way to input does not count.
+    /// An engine behind for a capture keeps the changes and waits longer each time in a row: 1 s,
+    /// 2 s, 5 s, 10 s, then 30 s at most. A capture taken ends the run; a capture that gave way to
+    /// input does not count.
     #[test]
     fn an_engine_behind_is_asked_again_later_each_time() {
+        let secs = |s| Duration::from_secs(s);
+        assert_eq!(BEHIND_RETRY, [secs(1), secs(2), secs(5), secs(10), secs(30)]);
         let saved = SavedState::default();
         saved.note_change(Change::Patch);
         let mut now = Instant::now() + SETTLE;
@@ -1735,6 +1744,41 @@ mod tests {
         let taken = saved.begin_refresh();
         saved.refresh_ended(Refresh::Behind, taken, now);
         assert!(saved.refresh_due(now + BEHIND_RETRY[0]), "a capture taken started the run over");
+    }
+
+    /// A capture that gave way (the audio queued fell to its floor, or input for the synth came)
+    /// is asked again within about a second, once nothing holds it back.
+    #[test]
+    fn a_capture_that_gave_way_is_asked_again_within_a_second() {
+        for outcome in [Refresh::Behind, Refresh::Yielded] {
+            let saved = SavedState::default();
+            saved.note_change(Change::Patch);
+            let now = Instant::now() + SETTLE;
+            let taken = saved.begin_refresh();
+            saved.refresh_ended(outcome, taken, now);
+            assert!(saved.refresh_due(now + Duration::from_secs(1)), "{outcome:?}: asked again");
+        }
+    }
+
+    /// A change while the engine is behind starts the waits over: the newest change is captured as
+    /// soon as it has settled and nothing is played, not after the long wait the run had reached.
+    #[test]
+    fn a_change_while_behind_starts_the_waits_over() {
+        let saved = SavedState::default();
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            let taken = saved.begin_refresh();
+            saved.refresh_ended(Refresh::Behind, taken, t0);
+        }
+        assert!(saved.behind_holds(t0 + BEHIND_RETRY[3] / 2), "the fourth wait runs");
+        saved.note_change(Change::Patch);
+        let settled = Instant::now() + SETTLE;
+        assert!(settled < t0 + BEHIND_RETRY[3], "within that wait");
+        assert!(saved.refresh_due(settled), "asked once the change has settled");
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Behind, taken, settled);
+        assert!(saved.behind_holds(settled + BEHIND_RETRY[0] / 2) && !saved.behind_holds(settled + BEHIND_RETRY[0]), "the first wait again");
     }
 
     /// A new engine, a BUFFER choice or floor and a host load each void the wait an engine behind

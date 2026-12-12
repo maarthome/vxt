@@ -239,19 +239,24 @@ impl Captures {
         self.pauses[0] = pause.clamp(Duration::from_micros(1), MAX_PAUSE);
     }
 
-    /// A capture gave way after `so_far` with `encoded` bytes of the payload: the pause ran longer
-    /// than the queued audio covered, which was sized for the expected one. Notes what the whole
-    /// one would have taken, from the share of the last payload encoded so far (twice the time so
-    /// far without one), and at least half again the expected; never more than [`MAX_PAUSE`], so a
-    /// long run of these neither overflows nor grows the expectation past what it can change.
+    /// A capture gave way to the audio queued falling to its floor after `so_far`, with `encoded`
+    /// bytes of the payload. Only a pause measured longer than the expected one says the next will
+    /// be longer: then this notes what the whole one would have taken, from the share of the last
+    /// payload encoded so far (twice the time so far without one), never more than [`MAX_PAUSE`],
+    /// so a long run of these neither overflows nor grows the expectation past what it can change.
+    /// One that gave way sooner measured nothing about the pause (the worker stalled before or
+    /// early in the encode, under load, or the host took more than it had): the expectation stays.
     fn note_behind(&mut self, so_far: Duration, encoded: usize) {
         let so_far = so_far.min(MAX_PAUSE);
+        if so_far <= self.expected_pause() {
+            return;
+        }
         let whole = if self.last_len > encoded && encoded > 0 {
             scaled(so_far, share(self.last_len, encoded))
         } else {
             so_far * 2
         };
-        self.note_pause(whole.max(scaled(self.expected_pause(), 1.5)));
+        self.note_pause(whole.max(so_far));
     }
 
     /// Whether a capture paused the machine since the last call.
@@ -972,10 +977,29 @@ mod tests {
         assert!(looks >= 3, "looked between pieces ({looks})");
         assert!(matches!(reply, Some(Reply::Behind(_))), "gave way");
         assert!(captures.take_paused(), "it had paused");
-        assert!(captures.expected_pause() >= FIRST_PAUSE.mul_f64(1.5), "{:?}", captures.expected_pause());
+        assert_eq!(captures.expected_pause(), FIRST_PAUSE, "gave way within the expected pause: nothing measured");
         let (reply, _) = serve_one(soon, &mut captures, &mut |_| Some(GiveWay::Behind));
         assert!(matches!(reply, Some(Reply::Behind(_))));
         assert!(!captures.take_paused(), "low before it began: no pause");
+    }
+
+    /// A capture that gave way after running longer than its expected pause measured a longer one:
+    /// the next is expected longer.
+    #[test]
+    fn a_capture_past_its_expected_pause_expects_the_next_longer() {
+        let mut captures = Captures::default();
+        captures.note_pause(Duration::from_micros(1));
+        let soon = Instant::now() + Duration::from_secs(5);
+        let mut looks = 0;
+        let (reply, _) = serve_one(soon, &mut captures, &mut |_| {
+            looks += 1;
+            if looks == 3 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            (looks >= 3).then_some(GiveWay::Behind)
+        });
+        assert!(matches!(reply, Some(Reply::Behind(_))));
+        assert!(captures.expected_pause() >= Duration::from_millis(2), "{:?}", captures.expected_pause());
     }
 
     /// A request whose caller has stopped waiting is dropped unanswered: no pause for nobody, and
