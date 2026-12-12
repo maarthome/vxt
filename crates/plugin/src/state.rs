@@ -388,6 +388,13 @@ pub struct SavedState {
     /// held when it was asked, so a reset during the refresh (the host's first block, a BUFFER
     /// choice) makes the next refresh come at once.
     refresh_resets: AtomicU64,
+    /// The run of engine-behind answers in progress (numbered from 1 by `behind_runs`), zero for
+    /// none: from the first such answer until a capture is taken.
+    behind_run: AtomicU64,
+    /// How many runs of engine-behind answers there have been.
+    behind_runs: AtomicU64,
+    /// The run whose waits a change has started over already (see [`SavedState::note_change`]).
+    change_reset_run: AtomicU64,
     /// When a capture that gave way was last logged (see `YIELD_LOG_EVERY`).
     yield_logged: Mutex<Option<Instant>>,
     /// The change log: one bit per [`Change`] kind made since the newest delta was taken.
@@ -494,14 +501,20 @@ impl SavedState {
     }
 
     /// The machine's state changed by a `change`: logged, and captured once the changes have
-    /// settled and the synth is not playing. A wait after the engine was behind ([`BEHIND_RETRY`])
-    /// starts over, so the newest change is captured as soon as the machine is idle and able.
-    /// Atomics only, safe on the audio thread.
+    /// settled and the synth is not playing. The first change in a run of engine-behind answers
+    /// starts the waits ([`BEHIND_RETRY`]) over, so the newest change is captured as soon as the
+    /// machine is idle and able; later changes in the same run do not, so changes that keep
+    /// coming (a controller, a user tweaking) on a machine that cannot get ahead still let the
+    /// waits grow to their 30 s, instead of a capture tried every couple of seconds. Atomics
+    /// only, safe on the audio thread.
     pub fn note_change(&self, change: Change) {
         self.engine_changed.store(true, Ordering::Relaxed);
         self.changes.fetch_or(change.bit(), Ordering::Relaxed);
         self.last_change.store(ns_since_epoch(Instant::now()).saturating_add(1), Ordering::Relaxed);
-        self.forget_behind();
+        let run = self.behind_run.load(Ordering::Relaxed);
+        if run != 0 && self.change_reset_run.swap(run, Ordering::Relaxed) != run {
+            self.forget_behind();
+        }
     }
 
     /// A MIDI message from the host: its change to the saved state, if any ([`midi_change`]), and
@@ -823,9 +836,13 @@ impl SavedState {
             // changes stay logged, and the refresher takes them again once they have settled.
             Refresh::Taken(_) if Self::within(&self.last_change, now, SETTLE) => {
                 *Self::lock(&self.behind) = None;
+                self.behind_run.store(0, Ordering::Relaxed);
                 self.keep_changes(taken);
             }
-            Refresh::Taken(_) => *Self::lock(&self.behind) = None,
+            Refresh::Taken(_) => {
+                *Self::lock(&self.behind) = None;
+                self.behind_run.store(0, Ordering::Relaxed);
+            }
             Refresh::Failed => {
                 *Self::lock(&self.last_failed) = Some(now);
                 self.keep_changes(taken);
@@ -844,6 +861,9 @@ impl SavedState {
                 let times = behind.filter(|&(_, _, since)| since == resets).map_or(1, |(_, times, _)| times + 1);
                 *behind = Some((now, times, resets));
                 drop(behind);
+                if self.behind_run.load(Ordering::Relaxed) == 0 {
+                    self.behind_run.store(self.behind_runs.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                }
                 self.keep_changes(taken);
             }
             Refresh::NotReady => self.keep_changes(taken),
@@ -1758,6 +1778,37 @@ mod tests {
             saved.refresh_ended(outcome, taken, now);
             assert!(saved.refresh_due(now + Duration::from_secs(1)), "{outcome:?}: asked again");
         }
+    }
+
+    /// Changes coming on and on while the engine is behind (a controller's CCs, a user tweaking)
+    /// start the waits over once, for the first of them; then the waits grow as before, to 30 s,
+    /// so a machine that cannot get ahead is not asked every couple of seconds. A capture taken
+    /// ends the run: the first change after the next behind starts it over again.
+    #[test]
+    fn a_stream_of_changes_while_behind_starts_the_waits_over_once() {
+        let saved = SavedState::default();
+        let behind = |at: Instant| {
+            let taken = saved.begin_refresh();
+            saved.refresh_ended(Refresh::Behind, taken, at);
+        };
+        saved.note_change(Change::Patch);
+        let t0 = Instant::now();
+        behind(t0);
+        behind(t0);
+        saved.note_change(Change::Edit);
+        assert!(!saved.behind_holds(t0), "the first change starts the waits over");
+        for (k, wait) in BEHIND_RETRY.iter().chain(&[BEHIND_RETRY[4]]).enumerate() {
+            behind(t0);
+            saved.note_change(Change::Edit);
+            assert!(saved.behind_holds(t0 + wait.saturating_sub(Duration::from_millis(1))), "time {k}: a later change keeps the {wait:?} wait");
+            assert!(!saved.behind_holds(t0 + *wait), "time {k}: never longer");
+        }
+        let taken = saved.begin_refresh();
+        saved.refresh_ended(Refresh::Taken(StateTiming::default()), taken, t0);
+        behind(t0);
+        behind(t0);
+        saved.note_change(Change::Edit);
+        assert!(!saved.behind_holds(t0), "after a capture taken, the first change starts them over again");
     }
 
     /// A change while the engine is behind starts the waits over: the newest change is captured as
