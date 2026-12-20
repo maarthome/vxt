@@ -1,0 +1,750 @@
+//! ARP page: the arpeggio pattern (16 lines × 32 steps) and its settings. Each line is a note or a
+//! controller line; each step is empty, a tie, a velocity or a controller value. Every edit is
+//! written to the synth as `SysEx` `DT1` (the same way the FX page writes), and the page keeps the
+//! local copy in step.
+//!
+//! The grid shows line 16 on top and line 1 at the bottom, step 1 on the left. A press or a drag
+//! paints the brush; double-click types a step's value; Alt-click resets a step to the loaded patch.
+//!
+//! Addresses: common settings at `10 00 08 dd` (MOTIF `05` through END POINT `0C`), lines at
+//! `10 00 (70+line) dd` with the control flag at `00`, the number at `01` and the 32 steps as two
+//! nibbles each from `02`.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "pattern indices and 0..=127 values are small"
+)]
+
+use nih_plug_egui::egui::{self, Align2, Id, Pos2, Rect, Vec2};
+use vxt_engine::synth_state::{
+    ARP_LINES, ARP_STEPS, ArpStep, SynthCatalog, addr_arp_common, addr_arp_line, addr_arp_step, dt1_biased, dt1_nib2, dt1_u7,
+    sysex_dt1,
+};
+use zerosize_ui::{Cell as StepCell, GridEvent, NumberField, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
+
+use super::kit::{self, RingSize, RingSpec};
+use super::theme;
+use super::{NativeAction, NativeUiState};
+
+/// One editable field of the ARP page. Line and step indices are `0`-based (line 1 is `0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArpField {
+    Motif,
+    Duration,
+    ShuffleRate,
+    ShuffleRes,
+    KbdVelo,
+    /// Octave range, `-3..=3`.
+    Octave,
+    /// Grid resolution, `0..=5`.
+    Grid,
+    /// End point as steps, `1..=32` (sent as `0..=31`).
+    EndPoint,
+    LineCtrl(usize),
+    LineNumber(usize),
+    Step(usize, usize),
+}
+
+/// What the brush paints: a raw velocity (`0` is an empty step on a note line) or a tie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Brush {
+    Value(u8),
+    Tie,
+}
+
+/// The last press on the grid: where it was, the step's byte before it, and when (seconds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LastPress {
+    line: usize,
+    step: usize,
+    before: u8,
+    time: f64,
+}
+
+/// A paint stroke: `Some(brush)` places the brush on empty steps, `None` clears filled steps. The
+/// patch it was started on stops it from painting after a patch change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Stroke {
+    place: Option<Brush>,
+    patch: u16,
+}
+
+/// Two presses on one step this close (seconds) are a double-click.
+const DOUBLE_CLICK: f64 = 0.3;
+/// The brush values the brush row offers, then TIE.
+const BRUSH_VALUES: [u8; 5] = [0, 32, 64, 96, 127];
+const BRUSH_LABELS: [&str; 6] = ["0", "32", "64", "96", "127", "TIE"];
+const MOTIFS: [&str; 8] = ["UP", "DOWN", "UP&DOWN", "RANDOM", "NOTE-ORDER", "RHYTHM", "PHRASE", "AUTO"];
+const GRID_LABELS: [&str; 6] = ["1/4", "1/8", "1/8.", "1/16", "1/16.", "1/32"];
+const OCTAVE_LABELS: [&str; 7] = ["-3", "-2", "-1", "0", "+1", "+2", "+3"];
+
+/// Write one ARP field into the local state and return its `SysEx` `DT1` bytes.
+pub(super) fn write_arp(state: &mut NativeUiState, field: ArpField, v: i32) -> Vec<u8> {
+    let a = &mut state.local.arp;
+    let v8 = v as u8;
+    match field {
+        ArpField::Motif => {
+            a.motif = v8;
+            dt1_u7(addr_arp_common(0x05), v8)
+        }
+        ArpField::Duration => {
+            a.duration = v8;
+            dt1_u7(addr_arp_common(0x06), v8)
+        }
+        ArpField::ShuffleRate => {
+            a.shuffle_rate = v8;
+            dt1_u7(addr_arp_common(0x07), v8)
+        }
+        ArpField::ShuffleRes => {
+            a.shuffle_res = v8;
+            dt1_u7(addr_arp_common(0x08), v8)
+        }
+        ArpField::KbdVelo => {
+            a.kbd_velo = v8;
+            dt1_u7(addr_arp_common(0x09), v8)
+        }
+        ArpField::Octave => {
+            a.octave_range = v as i8;
+            dt1_biased(addr_arp_common(0x0A), v, 64)
+        }
+        ArpField::Grid => {
+            a.grid = v8;
+            dt1_u7(addr_arp_common(0x0B), v8)
+        }
+        ArpField::EndPoint => {
+            let end = (v - 1).clamp(0, 31) as u8;
+            a.end_point = end;
+            dt1_u7(addr_arp_common(0x0C), end)
+        }
+        ArpField::LineCtrl(line) => {
+            a.lines[line].ctrl = v != 0;
+            dt1_u7(addr_arp_line(line as u8, 0x00), u8::from(v != 0))
+        }
+        ArpField::LineNumber(line) => {
+            a.lines[line].number = v8 & 0x7F;
+            dt1_u7(addr_arp_line(line as u8, 0x01), v8)
+        }
+        ArpField::Step(line, step) => {
+            a.lines[line].steps[step] = v8;
+            dt1_nib2(addr_arp_step(line as u8, step as u8), v8)
+        }
+    }
+}
+
+/// Write one ARP field and send its bytes to the engine.
+fn apply_arp(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, field: ArpField, v: i32) {
+    let bytes = write_arp(state, field, v);
+    state.emit(actions, bytes);
+}
+
+/// Empty one line's steps; the line's control flag and number stay. One `DT1` message.
+pub(super) fn clear_line(state: &mut NativeUiState, line: usize) -> Vec<u8> {
+    state.local.arp.lines[line].steps = [0; ARP_STEPS];
+    sysex_dt1(addr_arp_line(line as u8, 0x02), &[0; 2 * ARP_STEPS])
+}
+
+/// Empty every line's steps: one message per line, control flags and numbers unchanged.
+pub(super) fn clear_all(state: &mut NativeUiState) -> Vec<Vec<u8>> {
+    (0..ARP_LINES).map(|line| clear_line(state, line)).collect()
+}
+
+/// The raw byte a brush writes: on a note line `Value(v)` is `v + 1` (and `Value(0)` is empty) and
+/// a tie is `1`; on a control line `Value(v)` is `v + 1` and a tie is `0`.
+pub(super) fn brush_byte(brush: Brush, ctrl: bool) -> u8 {
+    match (brush, ctrl) {
+        (Brush::Tie, true) | (Brush::Value(0), false) => 0,
+        (Brush::Value(v), _) => v + 1,
+        (Brush::Tie, false) => 1,
+    }
+}
+
+/// A press on a step: an empty step takes the brush, a filled one is emptied.
+pub(super) fn press_byte(current: u8, brush: Brush, ctrl: bool) -> u8 {
+    if current == 0 { brush_byte(brush, ctrl) } else { 0 }
+}
+
+/// The byte a press writes, with the double-click rule: a press on the same step within 0.3 s of the
+/// last one puts back that press's `before` byte instead of toggling again. Returns the byte and the
+/// press to remember.
+pub(super) fn press_result(last: Option<LastPress>, line: usize, step: usize, current: u8, brush: Brush, ctrl: bool, now: f64) -> (u8, LastPress) {
+    let double = last.is_some_and(|p| p.line == line && p.step == step && now - p.time < DOUBLE_CLICK);
+    let byte = match last {
+        Some(p) if double => p.before,
+        _ => press_byte(current, brush, ctrl),
+    };
+    (byte, LastPress { line, step, before: current, time: now })
+}
+
+/// A wheel notch on a step: velocities move within `1..=127`, controller values within `0..=127`;
+/// empty steps and ties stay.
+pub(super) fn scroll_byte(current: u8, ctrl: bool, delta: i32) -> u8 {
+    let (lo, hi) = if ctrl {
+        if current == 0 {
+            return current;
+        }
+        (1, 128)
+    } else {
+        if current < 2 {
+            return current;
+        }
+        (2, 128)
+    };
+    (i32::from(current) + delta).clamp(lo, hi) as u8
+}
+
+/// The raw byte typed text stands for, or `None`. Note lines take `""`/`0` (empty), `t`/`T` (tie) or a
+/// velocity `1..=127`; control lines take `""` (empty) or a value `0..=127`.
+pub(super) fn parse_step(text: &str, ctrl: bool) -> Option<i32> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    if !ctrl && (text == "t" || text == "T") {
+        return Some(1);
+    }
+    let v: i32 = text.parse().ok()?;
+    if !(0..=127).contains(&v) {
+        return None;
+    }
+    if !ctrl && v == 0 {
+        return Some(0);
+    }
+    Some(v + 1)
+}
+
+/// The text of a raw step byte, the inverse of [`parse_step`].
+pub(super) fn step_text(byte: u8, ctrl: bool) -> String {
+    match ArpStep::decode(ctrl, byte) {
+        ArpStep::Empty => String::new(),
+        ArpStep::Tie => "T".to_owned(),
+        ArpStep::Velocity(v) | ArpStep::Cc(v) => v.to_string(),
+    }
+}
+
+/// The name of MIDI note `n`, as `C4` for 60.
+pub(super) fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[usize::from(n % 12)], i32::from(n / 12) - 1)
+}
+
+/// The MIDI note a name (`C4`, `f#3`, `Bb2`) or a number `0..=127` stands for.
+pub(super) fn parse_note(text: &str) -> Option<i32> {
+    let text = text.trim();
+    if let Ok(n) = text.parse::<i32>() {
+        return (0..=127).contains(&n).then_some(n);
+    }
+    let mut chars = text.chars().peekable();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let semitone = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let accidental = match chars.peek() {
+        Some('#') => {
+            chars.next();
+            1
+        }
+        Some('b') => {
+            chars.next();
+            -1
+        }
+        _ => 0,
+    };
+    let octave: i32 = chars.collect::<String>().parse().ok()?;
+    let n = (octave + 1) * 12 + semitone + accidental;
+    (0..=127).contains(&n).then_some(n)
+}
+
+/// The `DT1` bytes of painting `stroke` on step `step` of `line`, with the local copy updated. `None`
+/// when the stroke belongs to another patch or the step would not change.
+pub(super) fn paint_bytes(state: &mut NativeUiState, stroke: Stroke, line: usize, step: usize) -> Option<Vec<u8>> {
+    if stroke.patch != state.local.patch_num {
+        return None;
+    }
+    let ctrl = state.local.arp.lines[line].ctrl;
+    let current = state.local.arp.lines[line].steps[step];
+    let next = match stroke.place {
+        Some(brush) if current == 0 => brush_byte(brush, ctrl),
+        None if current != 0 => 0,
+        _ => return None,
+    };
+    (next != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(next)))
+}
+
+/// What a step looks like on the grid.
+fn step_cell(ctrl: bool, byte: u8) -> StepCell {
+    match ArpStep::decode(ctrl, byte) {
+        ArpStep::Empty => StepCell::Empty,
+        ArpStep::Tie => StepCell::Tie,
+        ArpStep::Velocity(v) => StepCell::Fill(f32::from(v) / 127.0),
+        ArpStep::Cc(c) => StepCell::Bar(f32::from(c) / 127.0),
+    }
+}
+
+/// Row centres and frame of the page, relative to the top (see the approved layout).
+const ROW1_Y: f32 = 18.0;
+const ROW2_Y: f32 = 78.0;
+const BRUSH_Y: f32 = 138.0;
+const GRID_TOP: f32 = 196.0;
+const HEADER_W: f32 = 176.0;
+const RING_GAP: f32 = 40.0;
+/// Width of the CLEAR LINE and CLEAR ALL buttons.
+const CLEAR_W: f32 = 150.0;
+
+const LAST_PRESS: &str = "arp_last_press";
+const STROKE: &str = "arp_stroke";
+const BRUSH: &str = "arp_brush";
+const CONFIRM: &str = "arp_confirm_clear";
+
+/// Draw the ARP page inside `rect`: the settings in two rows with the three rings on the right, the
+/// brush row, and the pattern grid with a header per line.
+#[allow(clippy::too_many_lines, reason = "one page: the settings, the brush row and the grid laid out in order")]
+pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    let x0 = rect.left();
+    let top = rect.top();
+    let stored = state.stored().arp.clone();
+    let caption = |x: f32, y: f32, t: &str| paint_tracked(&painter, Pos2::new(x, y), Align2::LEFT_CENTER, t, Type::CAPTION, theme::INK_SEC).width();
+
+    // Row 1: ARP and HOLD, MOTIF, END POINT.
+    let arp_on = state.local.arp_sw;
+    if kit::toggle(ui, "arp_sw", Rect::from_min_size(Pos2::new(x0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)), "ARP", arp_on) {
+        state.local.arp_sw = !arp_on;
+        state.emit(actions, dt1_u7([0x10, 0x00, 0x08, 0x03], u8::from(!arp_on)));
+    }
+    let hold_on = state.local.arp_hold;
+    if kit::toggle(ui, "arp_hold", Rect::from_min_size(Pos2::new(x0 + 136.0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)), "HOLD", hold_on) {
+        state.local.arp_hold = !hold_on;
+        state.emit(actions, dt1_u7([0x10, 0x00, 0x08, 0x04], u8::from(!hold_on)));
+    }
+    let mx = x0 + 300.0;
+    let w = caption(mx, top + ROW1_Y, "MOTIF");
+    let motif_rect = Rect::from_min_size(Pos2::new(mx + w + 28.0, top + ROW1_Y - 18.0), Vec2::new(230.0, 36.0));
+    let mut motif = i32::from(state.local.arp.motif.min(7));
+    let before = motif;
+    let motif_label = |v: i32| MOTIFS.get(v.clamp(0, 7) as usize).copied().unwrap_or("").to_owned();
+    let _ = ui.put(motif_rect, Stepper::new(&mut motif, 0..=7).caption("").format(&motif_label).default(i32::from(stored.motif)).id_salt("arp_motif"));
+    if motif != before {
+        apply_arp(state, actions, ArpField::Motif, motif);
+    }
+    let ex = motif_rect.right() + 36.0;
+    let w = caption(ex, top + ROW1_Y, "END POINT");
+    let mut end = i32::from(state.local.arp.end_point) + 1;
+    let before = end;
+    let end_rect = Rect::from_min_size(Pos2::new(ex + w + 20.0, top + ROW1_Y - 18.0), Vec2::new(88.0, metrics::BUTTON_H));
+    let _ = ui.put(
+        end_rect,
+        NumberField::new(&mut end, 1..=32, "arp_end").default(i32::from(stored.end_point) + 1).size(88.0, metrics::BUTTON_H),
+    );
+    if end != before {
+        apply_arp(state, actions, ArpField::EndPoint, end);
+    }
+
+    // Row 2: GRID and OCTAVE segments.
+    let mut rx = x0;
+    let w = caption(rx, top + ROW2_Y, "GRID");
+    let grid_sel = usize::from(state.local.arp.grid.min(5));
+    if let Some(i) = kit::segment(ui, "arp_grid", Pos2::new(rx + w + 16.0, top + ROW2_Y), &GRID_LABELS, grid_sel, Type::SEGMENT) {
+        apply_arp(state, actions, ArpField::Grid, i as i32);
+    }
+    rx += w + 16.0 + kit::segment_width(&painter, &GRID_LABELS, Type::SEGMENT) + 44.0;
+    let w = caption(rx, top + ROW2_Y, "OCTAVE");
+    let oct_sel = (i32::from(state.local.arp.octave_range) + 3).clamp(0, 6) as usize;
+    if let Some(i) = kit::segment(ui, "arp_oct", Pos2::new(rx + w + 16.0, top + ROW2_Y), &OCTAVE_LABELS, oct_sel, Type::SEGMENT) {
+        apply_arp(state, actions, ArpField::Octave, i as i32 - 3);
+    }
+
+    // The rings on the right: KBD VELO (0 is REAL), DURATION, SHUFFLE.
+    let ring_d = RingSize::Dense.diameter();
+    let mut kx = rect.right() - 3.0 * ring_d - 2.0 * RING_GAP;
+    let velo = i32::from(state.local.arp.kbd_velo);
+    let velo_spec = RingSpec { label: "KBD VELO", value: velo, min: 0, max: 127, default: i32::from(stored.kbd_velo), signed: false, entry_at: None };
+    let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
+    if let Some(v) = kit::value_ring_with(ui, "arp_velo", slot, RingSize::Dense, &velo_spec, &|v| if v == 0 { "REAL".to_owned() } else { v.to_string() }) {
+        apply_arp(state, actions, ArpField::KbdVelo, v);
+    }
+    kx += ring_d + RING_GAP;
+    let dur = i32::from(state.local.arp.duration);
+    let dur_spec = RingSpec { label: "DURATION", value: dur, min: 0, max: 100, default: i32::from(stored.duration), signed: false, entry_at: None };
+    let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
+    if let Some(v) = kit::value_ring(ui, "arp_dur", slot, RingSize::Dense, &dur_spec) {
+        apply_arp(state, actions, ArpField::Duration, v);
+    }
+    kx += ring_d + RING_GAP;
+    let shuffle = i32::from(state.local.arp.shuffle_rate);
+    let shuffle_spec = RingSpec { label: "SHUFFLE", value: shuffle, min: 0, max: 100, default: i32::from(stored.shuffle_rate), signed: false, entry_at: None };
+    let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
+    if let Some(v) = kit::value_ring(ui, "arp_shuffle", slot, RingSize::Dense, &shuffle_spec) {
+        apply_arp(state, actions, ArpField::ShuffleRate, v);
+    }
+    let res_labels = ["16TH", "8TH"];
+    let res_w = kit::segment_width(&painter, &res_labels, Type::SEGMENT);
+    let res_origin = Pos2::new(rect.right() - res_w - 12.0, top + BRUSH_Y);
+    let res_sel = usize::from(state.local.arp.shuffle_res.min(1));
+    if let Some(i) = kit::segment(ui, "arp_res", res_origin, &res_labels, res_sel, Type::SEGMENT) {
+        apply_arp(state, actions, ArpField::ShuffleRes, i as i32);
+    }
+
+    // Brush row: the brush, the hover readout, CLEAR LINE and CLEAR ALL.
+    let brush: Brush = ctx.data(|d| d.get_temp(Id::new(BRUSH))).unwrap_or(Brush::Value(127));
+    let brush_sel = match brush {
+        Brush::Tie => 5,
+        Brush::Value(v) => BRUSH_VALUES.iter().position(|&b| b == v).unwrap_or(4),
+    };
+    let w = caption(x0, top + BRUSH_Y, "BRUSH");
+    if let Some(i) = kit::segment(ui, "arp_brush", Pos2::new(x0 + w + 20.0, top + BRUSH_Y), &BRUSH_LABELS, brush_sel, Type::SEGMENT) {
+        let new = if i == 5 { Brush::Tie } else { Brush::Value(BRUSH_VALUES[i]) };
+        ctx.data_mut(|d| d.insert_temp(Id::new(BRUSH), new));
+    }
+    let clr_right = res_origin.x - 48.0;
+    let line_rect = Rect::from_min_size(Pos2::new(clr_right - 2.0 * CLEAR_W - 16.0, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
+    let all_rect = Rect::from_min_size(Pos2::new(clr_right - CLEAR_W, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
+    // CLEAR LINE clears the line of the last step pressed on the grid.
+    let clear_line_hit = kit::outline_button(ui, "arp_clr_line", line_rect, "CLEAR LINE", true);
+    if clear_line_hit && let Some(press) = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS))) {
+        let bytes = clear_line(state, press.line);
+        state.emit(actions, bytes);
+    }
+    if kit::outline_button(ui, "arp_clr_all", all_rect, "CLEAR ALL", true) {
+        ctx.data_mut(|d| d.insert_temp(Id::new(CONFIRM), true));
+    }
+    confirm_clear(&ctx, all_rect, state, actions);
+    painter.line_segment([Pos2::new(x0, top + BRUSH_Y + 30.0), Pos2::new(rect.right(), top + BRUSH_Y + 30.0)], egui::Stroke::new(1.0_f32, theme::HAIRLINE));
+
+    // The grid: a header per line (number, NOTE/CTRL, note or CC number) and the 16 × 32 steps.
+    let grid_rect = Rect::from_min_max(Pos2::new(x0 + HEADER_W, top + GRID_TOP + 20.0), Pos2::new(rect.right(), rect.bottom() - 8.0));
+    let row_h = grid_rect.height() / ARP_LINES as f32;
+    let arp = state.local.arp.clone();
+    for row in 0..ARP_LINES {
+        let line = ARP_LINES - 1 - row;
+        draw_header(ui, state, actions, &painter, x0, grid_rect.top() + row as f32 * row_h + row_h * 0.5, row_h, line, &arp, &stored);
+    }
+    let cell_of = |row: usize, col: usize| {
+        let l = &arp.lines[ARP_LINES - 1 - row];
+        step_cell(l.ctrl, l.steps[col])
+    };
+    let text_of = |row: usize, col: usize| {
+        let l = &arp.lines[ARP_LINES - 1 - row];
+        step_text(l.steps[col], l.ctrl)
+    };
+    let parse_of = |row: usize, text: &str| parse_step(text, arp.lines[ARP_LINES - 1 - row].ctrl);
+    let out = StepGrid::new(ARP_LINES, ARP_STEPS, &cell_of)
+        .end(Some(usize::from(arp.end_point) + 1))
+        .text(&text_of)
+        .parse(&parse_of)
+        .id_salt("arp_grid")
+        .show_at(ui, grid_rect);
+    let now = ui.input(|i| i.time);
+    for event in out.events {
+        grid_event(state, &ctx, brush, event, now, actions);
+    }
+    let cw = grid_rect.width() / ARP_STEPS as f32;
+    for s in (1..=ARP_STEPS).step_by(4) {
+        let x = grid_rect.left() + (s as f32 - 0.5) * cw;
+        let _ = paint_tracked(&painter, Pos2::new(x, grid_rect.top() - 12.0), Align2::CENTER_CENTER, &s.to_string(), Type::SUBLABEL, theme::INK_MUTED);
+    }
+    let end_x = grid_rect.left() + (f32::from(arp.end_point) + 1.0) * cw;
+    let _ = paint_tracked(&painter, Pos2::new(end_x + 6.0, grid_rect.top() - 12.0), Align2::LEFT_CENTER, "END", Type::SUBLABEL, theme::INK_SEC);
+    if let Some((row, col)) = out.hovered {
+        let line = ARP_LINES - 1 - row;
+        let l = &arp.lines[line];
+        let what = if l.ctrl { format!("CC {}", l.number) } else { note_name(l.number) };
+        let value = match ArpStep::decode(l.ctrl, l.steps[col]) {
+            ArpStep::Empty => "EMPTY".to_owned(),
+            ArpStep::Tie => "TIE".to_owned(),
+            ArpStep::Velocity(v) => format!("VELO {v}"),
+            ArpStep::Cc(c) => format!("VALUE {c}"),
+        };
+        let text = format!("LINE {}  {}  STEP {}  {}", line + 1, what, col + 1, value);
+        let _ = paint_tracked(&painter, Pos2::new(clr_right - 2.0 * CLEAR_W - 48.0, top + BRUSH_Y), Align2::RIGHT_CENTER, &text, Type::SUBLABEL, theme::INK_SEC);
+    }
+}
+
+/// The header of one grid row: the line number, the NOTE/CTRL choice and the note or CC number.
+#[allow(clippy::too_many_arguments, reason = "one row's header: its place, the line and the stored copy")]
+fn draw_header(
+    ui: &mut egui::Ui,
+    state: &mut NativeUiState,
+    actions: &mut Vec<NativeAction>,
+    painter: &egui::Painter,
+    x0: f32,
+    cy: f32,
+    row_h: f32,
+    line: usize,
+    arp: &vxt_engine::synth_state::ArpState,
+    stored: &vxt_engine::synth_state::ArpState,
+) {
+    let l = &arp.lines[line];
+    let _ = paint_tracked(painter, Pos2::new(x0, cy), Align2::LEFT_CENTER, &format!("{:>2}", line + 1), Type::VALUE_SM, theme::INK_MUTED);
+    let kinds = ["NOTE", "CTRL"];
+    let kind_w = kit::segment_width(painter, &kinds, Type::SUBLABEL);
+    if let Some(i) = kit::segment(ui, &format!("arp_kind{line}"), Pos2::new(x0 + 28.0, cy), &kinds, usize::from(l.ctrl), Type::SUBLABEL) {
+        let ctrl = i == 1;
+        if ctrl != l.ctrl {
+            apply_arp(state, actions, ArpField::LineCtrl(line), i32::from(ctrl));
+        }
+    }
+    let field_x = x0 + 28.0 + kind_w + 10.0;
+    let field = Rect::from_min_max(Pos2::new(field_x, cy - row_h * 0.4), Pos2::new(x0 + HEADER_W - 8.0, cy + row_h * 0.4));
+    let fmt_note = |n: i32| note_name(n as u8);
+    let fmt_cc = |n: i32| format!("CC {n}");
+    let parse_note_field = |t: &str| parse_note(t);
+    let parse_cc_field = |t: &str| t.trim().trim_start_matches("CC").trim().parse::<i32>().ok().filter(|n| (0..=127).contains(n));
+    let format: &dyn Fn(i32) -> String = if l.ctrl { &fmt_cc } else { &fmt_note };
+    let parse: &dyn Fn(&str) -> Option<i32> = if l.ctrl { &parse_cc_field } else { &parse_note_field };
+    let mut number = i32::from(l.number);
+    let before = number;
+    let default = i32::from(stored.lines[line].number);
+    let _ = ui.put(
+        field,
+        NumberField::new(&mut number, 0..=127, ("arp_number", line)).format(format).parse(parse).default(default).size(field.width(), field.height()),
+    );
+    if number != before {
+        apply_arp(state, actions, ArpField::LineNumber(line), number);
+    }
+}
+
+/// The CLEAR ALL confirmation: a popover under the button, with CLEAR ALL to go ahead and CANCEL or
+/// Escape to back out.
+fn confirm_clear(ctx: &egui::Context, button: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
+    let key = Id::new(CONFIRM);
+    if !ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+        return;
+    }
+    let at = button.left_bottom() + Vec2::new(0.0, 8.0);
+    let mut confirmed = false;
+    let popover = Popover::new("CLEAR ALL").width(CONFIRM_W).id_salt("arp_clear_all").show(ctx, at, |ui| {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), egui::Sense::hover());
+        let _ = paint_tracked(ui.painter(), row.left_center(), Align2::LEFT_CENTER, "CLEAR ALL 16 LINES? THIS CANNOT BE UNDONE.", Type::CAPTION, theme::INK_SEC);
+        ui.add_space(metrics::SPACE_3);
+        let (buttons, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), metrics::BUTTON_H), egui::Sense::hover());
+        let half = (buttons.width() - metrics::SPACE_3) / 2.0;
+        let yes = Rect::from_min_size(buttons.left_top(), Vec2::new(half, metrics::BUTTON_H));
+        let no = Rect::from_min_size(Pos2::new(buttons.left() + half + metrics::SPACE_3, buttons.top()), Vec2::new(half, metrics::BUTTON_H));
+        confirmed = kit::outline_button(ui, "arp_clear_yes", yes, "CLEAR ALL", true);
+        if kit::outline_button(ui, "arp_clear_no", no, "CANCEL", true) {
+            ctx.data_mut(|d| d.insert_temp(key, false));
+        }
+    });
+    if confirmed {
+        for bytes in clear_all(state) {
+            state.emit(actions, bytes);
+        }
+    }
+    if confirmed || popover.close {
+        ctx.data_mut(|d| d.insert_temp(key, false));
+    }
+}
+
+/// The width of the CLEAR ALL confirmation.
+const CONFIRM_W: f32 = 380.0;
+
+/// Apply one grid event: a press paints the brush (or clears), a drag paints the same, a wheel steps
+/// the value, Alt-click resets to the loaded patch and a typed value is written as it is.
+fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, event: GridEvent, now: f64, actions: &mut Vec<NativeAction>) {
+    let (row, col) = match event {
+        GridEvent::Press { row, col } | GridEvent::Paint { row, col } | GridEvent::Scroll { row, col, .. } | GridEvent::Reset { row, col } | GridEvent::Typed { row, col, .. } => (row, col),
+    };
+    let (line, step) = (ARP_LINES - 1 - row, col);
+    let ctrl = state.local.arp.lines[line].ctrl;
+    let current = state.local.arp.lines[line].steps[step];
+    let bytes = match event {
+        GridEvent::Press { .. } => {
+            let last = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS)));
+            let (byte, press) = press_result(last, line, step, current, brush, ctrl, now);
+            ctx.data_mut(|d| d.insert_temp(Id::new(LAST_PRESS), press));
+            let stroke = Stroke { place: (byte != 0).then_some(brush), patch: state.local.patch_num };
+            ctx.data_mut(|d| d.insert_temp(Id::new(STROKE), stroke));
+            Some(write_arp(state, ArpField::Step(line, step), i32::from(byte)))
+        }
+        GridEvent::Paint { .. } => {
+            let stroke = ctx.data(|d| d.get_temp::<Stroke>(Id::new(STROKE)));
+            stroke.and_then(|s| paint_bytes(state, s, line, step))
+        }
+        GridEvent::Scroll { delta, .. } => {
+            let byte = scroll_byte(current, ctrl, delta);
+            (byte != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(byte)))
+        }
+        GridEvent::Reset { .. } => {
+            let byte = state.stored().arp.lines[line].steps[step];
+            Some(write_arp(state, ArpField::Step(line, step), i32::from(byte)))
+        }
+        GridEvent::Typed { value, .. } => Some(write_arp(state, ArpField::Step(line, step), value)),
+    };
+    if let Some(bytes) = bytes {
+        state.emit(actions, bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vxt_engine::synth_state::{addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1};
+
+    #[test]
+    fn write_arp_sends_the_spec_addresses() {
+        let mut st = NativeUiState::default();
+        assert_eq!(write_arp(&mut st, ArpField::Motif, 2), dt1_u7([0x10, 0, 0x08, 0x05], 2));
+        assert_eq!(st.local.arp.motif, 2);
+        assert_eq!(write_arp(&mut st, ArpField::Octave, -3), dt1_biased([0x10, 0, 0x08, 0x0A], -3, 64));
+            assert_eq!(st.local.arp.octave_range, -3);
+        assert_eq!(write_arp(&mut st, ArpField::EndPoint, 16), dt1_u7([0x10, 0, 0x08, 0x0C], 15));
+        assert_eq!(st.local.arp.end_point, 15);
+        assert_eq!(write_arp(&mut st, ArpField::Step(4, 2), 64), dt1_nib2([0x10, 0, 0x74, 0x06], 64));
+        assert_eq!(st.local.arp.lines[4].steps[2], 64);
+        assert_eq!(write_arp(&mut st, ArpField::LineCtrl(5), 1), dt1_u7([0x10, 0, 0x75, 0], 1));
+        assert!(st.local.arp.lines[5].ctrl);
+        assert_eq!(write_arp(&mut st, ArpField::LineNumber(0), 74), dt1_u7([0x10, 0, 0x70, 1], 74));
+        assert_eq!(st.local.arp.lines[0].number, 74);
+    }
+
+    #[test]
+    fn clear_line_zeroes_one_line() {
+        let mut st = NativeUiState::default();
+        st.local.arp.lines[3].steps = [9; 32];
+        st.local.arp.lines[3].number = 50;
+        let msgs = clear_line(&mut st, 3);
+        assert_eq!(msgs, sysex_dt1([0x10, 0, 0x73, 0x02], &[0; 64]));
+        assert_eq!(st.local.arp.lines[3].steps, [0; 32]);
+        assert_eq!(st.local.arp.lines[3].number, 50);
+    }
+
+    #[test]
+    fn clear_all_keeps_kinds_and_numbers() {
+        let mut st = NativeUiState::default();
+        for (line, l) in st.local.arp.lines.iter_mut().enumerate() {
+            l.steps = [7; 32];
+            l.number = line as u8;
+            l.ctrl = line % 2 == 0;
+        }
+        let msgs = clear_all(&mut st);
+        assert_eq!(msgs.len(), 16);
+        for (line, l) in st.local.arp.lines.iter().enumerate() {
+            assert_eq!(l.steps, [0; 32]);
+            assert_eq!(l.number, line as u8);
+            assert_eq!(l.ctrl, line % 2 == 0);
+        }
+    }
+
+    #[test]
+    fn brush_and_press_bytes() {
+        assert_eq!(brush_byte(Brush::Value(0), false), 0);
+        assert_eq!(brush_byte(Brush::Value(127), false), 128);
+        assert_eq!(brush_byte(Brush::Tie, false), 1);
+        assert_eq!(brush_byte(Brush::Value(0), true), 1);
+        assert_eq!(brush_byte(Brush::Value(50), true), 51);
+        assert_eq!(brush_byte(Brush::Tie, true), 0);
+        assert_eq!(press_byte(0, Brush::Value(0), false), 0);
+        assert_eq!(press_byte(0, Brush::Value(64), false), 65);
+        assert_eq!(press_byte(65, Brush::Value(64), false), 0);
+        assert_eq!(press_byte(1, Brush::Tie, false), 0);
+        assert_eq!(press_byte(0, Brush::Tie, false), 1);
+        assert_eq!(press_byte(0, Brush::Tie, true), 0);
+        assert_eq!(press_byte(1, Brush::Value(3), true), 0);
+    }
+
+    #[test]
+    fn double_click_restores_the_cell() {
+        let brush = Brush::Value(127);
+        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
+        assert_eq!(first, 128);
+        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.1);
+        assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn double_click_on_a_filled_cell_puts_the_value_back() {
+        let brush = Brush::Value(127);
+        let (first, last) = press_result(None, 2, 5, 51, brush, true, 2.0);
+        assert_eq!(first, 0);
+        let (second, _) = press_result(Some(last), 2, 5, first, brush, true, 2.1);
+        assert_eq!(second, 51);
+    }
+
+    #[test]
+    fn presses_apart_in_time_toggle_twice() {
+        let brush = Brush::Value(127);
+        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
+        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.5);
+        assert_eq!(first, 128);
+        assert_eq!(second, 0);
+    }
+
+    #[test]
+    fn presses_on_another_step_do_not_restore() {
+        let brush = Brush::Value(127);
+        let (_, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
+        let (other, _) = press_result(Some(last), 0, 1, 0, brush, false, 1.1);
+        assert_eq!(other, 128);
+    }
+
+    #[test]
+    fn scroll_stops_at_the_range_ends() {
+        assert_eq!(scroll_byte(128, false, 1), 128);
+        assert_eq!(scroll_byte(2, false, -1), 2);
+        assert_eq!(scroll_byte(100, false, 1), 101);
+        assert_eq!(scroll_byte(1, true, -1), 1);
+        assert_eq!(scroll_byte(1, false, 1), 1);
+        assert_eq!(scroll_byte(0, false, 1), 0);
+        assert_eq!(scroll_byte(0, true, 1), 0);
+    }
+
+    #[test]
+    fn parse_and_text_round_trip() {
+        for b in 0..=128u8 {
+            for ctrl in [false, true] {
+                let text = step_text(b, ctrl);
+                assert_eq!(parse_step(&text, ctrl), Some(i32::from(b)), "ctrl={ctrl} byte={b} text={text:?}");
+            }
+        }
+        assert_eq!(parse_step("x", false), None);
+        assert_eq!(parse_step("128", true), None);
+        assert_eq!(parse_step("t", true), None);
+    }
+
+    #[test]
+    fn note_names() {
+        assert_eq!(note_name(60), "C4");
+        assert_eq!(note_name(54), "F#3");
+        assert_eq!(parse_note("c4"), Some(60));
+        assert_eq!(parse_note("F#3"), Some(54));
+        assert_eq!(parse_note("127"), Some(127));
+        assert_eq!(parse_note("H9"), None);
+        assert_eq!(parse_note("G#9"), None);
+        assert_eq!(parse_note("G9"), Some(127));
+    }
+
+    #[test]
+    fn stroke_ends_when_the_patch_changes() {
+        let mut st = NativeUiState::default();
+        st.local.patch_num = 5;
+        let stale = Stroke { place: Some(Brush::Value(127)), patch: 4 };
+        assert_eq!(paint_bytes(&mut st, stale, 1, 1), None);
+        assert_eq!(st.local.arp.lines[1].steps[1], 0);
+        let current = Stroke { place: Some(Brush::Value(127)), patch: 5 };
+        assert_eq!(paint_bytes(&mut st, current, 1, 1), Some(dt1_nib2(addr_arp_step(1, 1), 128)));
+        assert_eq!(st.local.arp.lines[1].steps[1], 128);
+    }
+
+    #[test]
+    fn paint_places_only_on_empty_steps_and_clears_only_filled_ones() {
+        let mut st = NativeUiState::default();
+        let place = Stroke { place: Some(Brush::Value(127)), patch: 0 };
+        assert!(paint_bytes(&mut st, place, 0, 3).is_some());
+        assert_eq!(st.local.arp.lines[0].steps[3], 128);
+        assert_eq!(paint_bytes(&mut st, place, 0, 3), None);
+        let clear = Stroke { place: None, patch: 0 };
+        assert_eq!(paint_bytes(&mut st, clear, 0, 4), None);
+        assert!(paint_bytes(&mut st, clear, 0, 3).is_some());
+        assert_eq!(st.local.arp.lines[0].steps[3], 0);
+    }
+}

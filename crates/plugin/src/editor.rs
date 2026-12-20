@@ -735,7 +735,7 @@ fn bg_view(state: &State) -> BgView {
         native_ui::Page::Filter => BgView::Filter,
         native_ui::Page::Amp => BgView::Amp,
         native_ui::Page::Fx => BgView::Fx,
-        native_ui::Page::Matrix => BgView::Matrix,
+        native_ui::Page::Matrix | native_ui::Page::Arp => BgView::Matrix,
     }
 }
 

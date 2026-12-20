@@ -24,6 +24,7 @@ pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
 mod page_matrix;
+mod page_arp;
 mod page_osc;
 mod page_patches;
 mod picker;
@@ -57,11 +58,12 @@ pub enum Page {
     Amp,
     Fx,
     Matrix,
+    Arp,
     Analyzer,
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Analyzer];
+    pub const ALL: [Self; 9] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Arp, Self::Analyzer];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -73,6 +75,7 @@ impl Page {
             Self::Amp => "AMP",
             Self::Fx => "FX",
             Self::Matrix => "MATRIX",
+            Self::Arp => "ARP",
             Self::Analyzer => "ANALYZER",
         }
     }
@@ -481,15 +484,15 @@ pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 3] = [56.0, 40.0, 40.0];
 pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1] + SYSTEM_KEY_WIDTHS[2];
 
 /// The navigation item of SETUP: the ninth, after the editor's eight pages.
-pub(crate) const SETUP_ITEM: usize = 8;
+pub(crate) const SETUP_ITEM: usize = Page::ALL.len();
 /// The label of SETUP in a navigation line.
 pub(crate) const SETUP_LABEL: &str = "SETUP";
 
 /// The labels of a navigation line: the editor's eight pages, then SETUP.
 #[must_use]
-pub(crate) fn nav_labels(pages: &[&'static str; 8]) -> [&'static str; 9] {
-    let mut labels = [SETUP_LABEL; 9];
-    labels[..8].copy_from_slice(pages);
+pub(crate) fn nav_labels(pages: &[&'static str]) -> Vec<&'static str> {
+    let mut labels = pages.to_vec();
+    labels.push(SETUP_LABEL);
     labels
 }
 
@@ -511,7 +514,7 @@ pub(crate) fn nav_line_with_setup(
     ui: &mut egui::Ui,
     id: &str,
     rect: Rect,
-    pages: &[&'static str; 8],
+    pages: &[&'static str],
     page: usize,
     setup: bool,
     actions: &mut Vec<NativeAction>,
@@ -570,6 +573,7 @@ pub fn draw(
             Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
             Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Arp => page_arp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Analyzer => page_analyzer::draw(&mut child, content, &mut state.analyzer, &mut state.analyzer_page),
         }
 
@@ -1191,7 +1195,7 @@ pub(crate) mod tests {
     }
 
     /// Every page and sub-selection the editor can show: (name, page, OSC selection, COSM selection).
-    const VIEWS: [(&str, Page, OscSel, CosmSel); 11] = [
+    const VIEWS: [(&str, Page, OscSel, CosmSel); 12] = [
         ("home", Page::Home, OscSel::One, CosmSel::One),
         ("patches", Page::Patches, OscSel::One, CosmSel::One),
         ("osc1", Page::Osc, OscSel::One, CosmSel::One),
@@ -1202,6 +1206,7 @@ pub(crate) mod tests {
         ("amp", Page::Amp, OscSel::One, CosmSel::One),
         ("fx", Page::Fx, OscSel::One, CosmSel::One),
         ("matrix", Page::Matrix, OscSel::One, CosmSel::One),
+        ("arp", Page::Arp, OscSel::One, CosmSel::One),
         ("analyzer", Page::Analyzer, OscSel::One, CosmSel::One),
     ];
 
@@ -1694,11 +1699,11 @@ pub(crate) mod tests {
         assert_eq!(compiling_label(99.6), "COMPILING 100%");
     }
 
-    /// The V-Synth navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
+    /// The V-Synth navigation line: its nine pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
-        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ANALYZER", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ARP", "ANALYZER", "SETUP"]);
         assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 
@@ -1714,12 +1719,12 @@ pub(crate) mod tests {
         assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
     }
 
-    /// SETUP is the ninth item: the click that opens it is the one after the analyzer's.
+    /// SETUP is the tenth item: the click that opens it is the one after the analyzer's.
     #[test]
-    fn setup_is_the_ninth_item() {
-        assert_eq!(SETUP_ITEM, 8);
-        assert!(matches!(nav_click(8, false), (None, Some(NativeAction::SetSetup(true)))));
-        assert!(matches!(nav_click(7, true), (Some(7), Some(NativeAction::SetSetup(false)))));
+    fn setup_is_the_tenth_item() {
+        assert_eq!(SETUP_ITEM, 9);
+        assert!(matches!(nav_click(9, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(8, true), (Some(8), Some(NativeAction::SetSetup(false)))));
     }
 
     /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation
