@@ -39,7 +39,7 @@ nih_plug = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41
 vxt-engine = { path = "../engine" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 # The Zerosize Audio UI kit: every control the editors draw. Pinned to a commit of its main.
-zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "f9729bd45a2bd95d7370adbe79418308bae86364" }
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "7830921601ef23b291c0f17363e426e7bd57277a" }
 rfd = "0.15"
 rubato = "5.1"
 audioadapter-buffers = "5.2"
