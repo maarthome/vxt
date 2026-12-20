@@ -5047,7 +5047,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?rev=7830921601ef23b291c0f17363e426e7bd57277a#7830921601ef23b291c0f17363e426e7bd57277a"
+source = "git+https://github.com/zerosize-audio/ui?rev=d27d52ff00e3948141d6aad88f84d4035c59b1b5#d27d52ff00e3948141d6aad88f84d4035c59b1b5"
 dependencies = [
  "egui",
 ]
