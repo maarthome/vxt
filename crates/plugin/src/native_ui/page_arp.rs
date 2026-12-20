@@ -23,6 +23,7 @@ use vxt_engine::synth_state::{
 };
 use zerosize_ui::{Cell as StepCell, GridEvent, NumberField, Numeral, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
 
+use super::card::note_name;
 use super::kit::{self, RingSize, RingSpec};
 use super::theme;
 use super::{NativeAction, NativeUiState};
@@ -53,13 +54,15 @@ pub(super) enum Brush {
     Tie,
 }
 
-/// The last press on the grid: where it was, the step's byte before it, and when (seconds).
+/// The last press on the grid: where it was, the step's byte before it, when (seconds) and on which
+/// patch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct LastPress {
     line: usize,
     step: usize,
     before: u8,
     time: f64,
+    patch: u16,
 }
 
 /// A paint stroke: `Some(brush)` places the brush on empty steps, `None` clears filled steps. The
@@ -168,7 +171,7 @@ pub(super) fn press_byte(current: u8, brush: Brush, ctrl: bool) -> u8 {
 /// The byte a press writes, with the double-click rule: a press on the same step within 0.3 s of the
 /// last one puts back that press's `before` byte instead of toggling again. Returns the byte and the
 /// press to remember.
-pub(super) fn press_result(last: Option<LastPress>, line: usize, step: usize, current: u8, brush: Brush, ctrl: bool, now: f64) -> (u8, LastPress) {
+pub(super) fn press_result(last: Option<LastPress>, line: usize, step: usize, current: u8, brush: Brush, ctrl: bool, now: f64, patch: u16) -> (u8, LastPress) {
     let double = last.is_some_and(|p| p.line == line && p.step == step && now - p.time < DOUBLE_CLICK);
     let byte = match last {
         Some(p) if double => p.before,
@@ -181,6 +184,7 @@ pub(super) fn press_result(last: Option<LastPress>, line: usize, step: usize, cu
             step,
             before: current,
             time: now,
+            patch,
         },
     )
 }
@@ -231,10 +235,43 @@ pub(super) fn step_text(byte: u8, ctrl: bool) -> String {
     }
 }
 
-/// The name of MIDI note `n`, as `C4` for 60.
-pub(super) fn note_name(n: u8) -> String {
-    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-    format!("{}{}", NAMES[usize::from(n % 12)], i32::from(n / 12) - 1)
+/// The note typed text stands for: a name (`C4`, `c#4`) or a plain number `0..=127`; `None` for
+/// anything else or a note out of range.
+pub(super) fn parse_note(text: &str) -> Option<i32> {
+    let text = text.trim();
+    if let Ok(n) = text.parse::<i32>() {
+        return (0..=127).contains(&n).then_some(n);
+    }
+    let mut chars = text.chars();
+    let base = match chars.next()?.to_ascii_uppercase() {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (shift, octave) = match rest.strip_prefix('#') {
+        Some(octave) => (1, octave),
+        None => (0, rest),
+    };
+    let note = (octave.parse::<i32>().ok()? + 1) * 12 + base + shift;
+    (0..=127).contains(&note).then_some(note)
+}
+
+/// The controller number typed text stands for: `74` or `CC 74`.
+fn parse_cc(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let digits = text.get(..2).filter(|p| p.eq_ignore_ascii_case("cc")).map_or(text, |_| &text[2..]);
+    digits.trim().parse().ok().filter(|n| (0..=127).contains(n))
+}
+
+/// The line CLEAR LINE clears: the line of the last press, unless the patch changed since.
+pub(super) fn clear_line_target(last: Option<LastPress>, patch: u16) -> Option<usize> {
+    last.filter(|p| p.patch == patch).map(|p| p.line)
 }
 
 /// The `DT1` bytes of painting `stroke` on step `step` of `line`, with the local copy updated. `None`
@@ -462,10 +499,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let clr_right = res_origin.x - 48.0;
     let line_rect = Rect::from_min_size(Pos2::new(clr_right - 2.0 * CLEAR_W - 16.0, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
     let all_rect = Rect::from_min_size(Pos2::new(clr_right - CLEAR_W, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
-    // CLEAR LINE clears the line of the last step pressed on the grid.
-    let clear_line_hit = kit::outline_button(ui, "arp_clr_line", line_rect, "CLEAR LINE", true);
-    if clear_line_hit && let Some(press) = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS))) {
-        let bytes = clear_line(state, press.line);
+    // CLEAR LINE clears the line of the last step pressed on the grid (of this patch); with none
+    // pressed it is muted and inert.
+    let target = clear_line_target(ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS))), state.local.patch_num);
+    let line_label = target.map_or_else(|| "CLEAR LINE".to_owned(), |l| format!("CLEAR LINE {}", l + 1));
+    if kit::outline_button(ui, "arp_clr_line", line_rect, &line_label, target.is_some())
+        && let Some(line) = target
+    {
+        let bytes = clear_line(state, line);
         state.emit(actions, bytes);
     }
     if kit::outline_button(ui, "arp_clr_all", all_rect, "CLEAR ALL", true) {
@@ -540,7 +581,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     if let Some((row, col)) = out.hovered {
         let line = ARP_LINES - 1 - row;
         let l = &arp.lines[line];
-        let what = if l.ctrl { format!("CC {}", l.number) } else { note_name(l.number) };
+        let what = if l.ctrl { format!("CC {}", l.number) } else { note_name(i32::from(l.number)) };
         let value = match ArpStep::decode(l.ctrl, l.steps[col]) {
             ArpStep::Empty => "EMPTY".to_owned(),
             ArpStep::Tie => "TIE".to_owned(),
@@ -593,19 +634,21 @@ fn draw_header(
     }
 
     // The note or CC number: unboxed, typed as the label reads ("C4" or "74" for CC 74).
-    let fmt_note = |n: i32| note_name(n as u8);
+    let fmt_note = |n: i32| note_name(n);
     let fmt_cc = |n: i32| format!("CC {n}");
     let format: &dyn Fn(i32) -> String = if l.ctrl { &fmt_cc } else { &fmt_note };
     let mut number = i32::from(l.number);
     let before = number;
     let default = i32::from(stored.lines[line].number);
     let at = Rect::from_min_size(Pos2::new(x0 + 80.0, cy - 7.0), Vec2::new(64.0, 14.0));
-    let _ = ui.put(
-        at,
+    let parse: &dyn Fn(&str) -> Option<i32> = if l.ctrl { &parse_cc } else { &parse_note };
+    let mut ui_at = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let _ = ui_at.add(
         Numeral::new(&mut number, 0..=127)
             .style(Type::VALUE_SM)
             .default(default)
             .format(format)
+            .parse(parse)
             .id_salt(("arp_number", line)),
     );
     if number != before {
@@ -674,7 +717,7 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
     let bytes = match event {
         GridEvent::Press { .. } => {
             let last = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS)));
-            let (byte, press) = press_result(last, line, step, current, brush, ctrl, now);
+            let (byte, press) = press_result(last, line, step, current, brush, ctrl, now, state.local.patch_num);
             ctx.data_mut(|d| d.insert_temp(Id::new(LAST_PRESS), press));
             let stroke = Stroke {
                 place: stroke_for_press(current, brush),
@@ -798,26 +841,26 @@ mod tests {
     #[test]
     fn double_click_restores_the_cell() {
         let brush = Brush::Value(127);
-        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
+        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0, 0);
         assert_eq!(first, 128);
-        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.1);
+        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.1, 0);
         assert_eq!(second, 0);
     }
 
     #[test]
     fn double_click_on_a_filled_cell_puts_the_value_back() {
         let brush = Brush::Value(127);
-        let (first, last) = press_result(None, 2, 5, 51, brush, true, 2.0);
+        let (first, last) = press_result(None, 2, 5, 51, brush, true, 2.0, 0);
         assert_eq!(first, 0);
-        let (second, _) = press_result(Some(last), 2, 5, first, brush, true, 2.1);
+        let (second, _) = press_result(Some(last), 2, 5, first, brush, true, 2.1, 0);
         assert_eq!(second, 51);
     }
 
     #[test]
     fn presses_apart_in_time_toggle_twice() {
         let brush = Brush::Value(127);
-        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
-        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.5);
+        let (first, last) = press_result(None, 0, 0, 0, brush, false, 1.0, 0);
+        let (second, _) = press_result(Some(last), 0, 0, first, brush, false, 1.5, 0);
         assert_eq!(first, 128);
         assert_eq!(second, 0);
     }
@@ -825,8 +868,8 @@ mod tests {
     #[test]
     fn presses_on_another_step_do_not_restore() {
         let brush = Brush::Value(127);
-        let (_, last) = press_result(None, 0, 0, 0, brush, false, 1.0);
-        let (other, _) = press_result(Some(last), 0, 1, 0, brush, false, 1.1);
+        let (_, last) = press_result(None, 0, 0, 0, brush, false, 1.0, 0);
+        let (other, _) = press_result(Some(last), 0, 1, 0, brush, false, 1.1, 0);
         assert_eq!(other, 128);
     }
 
@@ -859,6 +902,30 @@ mod tests {
         assert_eq!(note_name(60), "C4");
         assert_eq!(note_name(54), "F#3");
         assert_eq!(note_name(127), "G9");
+    }
+
+    #[test]
+    fn typed_notes_read_as_names_or_numbers() {
+        assert_eq!(parse_note("c4"), Some(60));
+        assert_eq!(parse_note("C#4"), Some(61));
+        assert_eq!(parse_note("127"), Some(127));
+        assert_eq!(parse_note("60"), Some(60));
+        assert_eq!(parse_note("H9"), None);
+        assert_eq!(parse_note("G#9"), None);
+        assert_eq!(parse_note("128"), None);
+        assert_eq!(parse_note("-1"), None);
+        assert_eq!(parse_cc("CC 74"), Some(74));
+        assert_eq!(parse_cc("74"), Some(74));
+        assert_eq!(parse_cc("128"), None);
+    }
+
+    /// CLEAR LINE has a line only after a press on the current patch.
+    #[test]
+    fn clear_line_follows_the_last_press_until_the_patch_changes() {
+        let (_, press) = press_result(None, 4, 2, 0, Brush::Value(127), false, 1.0, 7);
+        assert_eq!(clear_line_target(None, 7), None);
+        assert_eq!(clear_line_target(Some(press), 7), Some(4));
+        assert_eq!(clear_line_target(Some(press), 8), None);
     }
 
     /// A press on an empty step starts a Place stroke, even when the brush writes nothing (NOTE

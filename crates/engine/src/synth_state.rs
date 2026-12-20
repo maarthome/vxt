@@ -436,7 +436,7 @@ pub struct ArpState {
 pub enum ArpStep {
     Empty,
     Tie,
-    /// A note with this velocity, `0..=127`.
+    /// A note with this velocity, `1..=127` (byte 1 is the tie).
     Velocity(u8),
     /// A controller event with this value, `0..=127`.
     Cc(u8),

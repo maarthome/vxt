@@ -20,11 +20,11 @@ pub mod kit;
 mod matrix_labels;
 mod page_amp;
 pub(crate) mod page_analyzer;
+mod page_arp;
 pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
 mod page_matrix;
-mod page_arp;
 mod page_osc;
 mod page_patches;
 mod picker;
@@ -483,12 +483,10 @@ pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEV
 pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 3] = [56.0, 40.0, 40.0];
 pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1] + SYSTEM_KEY_WIDTHS[2];
 
-/// The navigation item of SETUP: the ninth, after the editor's eight pages.
-pub(crate) const SETUP_ITEM: usize = Page::ALL.len();
 /// The label of SETUP in a navigation line.
 pub(crate) const SETUP_LABEL: &str = "SETUP";
 
-/// The labels of a navigation line: the editor's eight pages, then SETUP.
+/// The labels of a navigation line: the editor's pages, then SETUP.
 #[must_use]
 pub(crate) fn nav_labels(pages: &[&'static str]) -> Vec<&'static str> {
     let mut labels = pages.to_vec();
@@ -496,11 +494,12 @@ pub(crate) fn nav_labels(pages: &[&'static str]) -> Vec<&'static str> {
     labels
 }
 
-/// What a click on navigation item `item` does while SETUP is `setup` open: the page it selects (none
-/// for SETUP) and the SETUP action it sends. A page leaves SETUP when it is open; SETUP opens it.
+/// What a click on navigation item `item` of a line of `pages` pages (SETUP is the item after them)
+/// does while SETUP is `setup` open: the page it selects (none for SETUP) and the SETUP action it
+/// sends. A page leaves SETUP when it is open; SETUP opens it.
 #[must_use]
-pub(crate) fn nav_click(item: usize, setup: bool) -> (Option<usize>, Option<NativeAction>) {
-    if item == SETUP_ITEM {
+pub(crate) fn nav_click(item: usize, pages: usize, setup: bool) -> (Option<usize>, Option<NativeAction>) {
+    if item == pages {
         (None, Some(NativeAction::SetSetup(true)))
     } else {
         (Some(item), setup.then_some(NativeAction::SetSetup(false)))
@@ -520,9 +519,9 @@ pub(crate) fn nav_line_with_setup(
     actions: &mut Vec<NativeAction>,
 ) -> Option<usize> {
     let labels = nav_labels(pages);
-    let active = if setup { SETUP_ITEM } else { page };
+    let active = if setup { pages.len() } else { page };
     let item = kit::nav_line(ui, id, rect, &labels, active)?;
-    let (page, action) = nav_click(item, setup);
+    let (page, action) = nav_click(item, pages.len(), setup);
     actions.extend(action);
     page
 }
@@ -1004,7 +1003,7 @@ fn set_tempo(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, raw: i3
     }
 }
 
-/// Navigation line: the eight pages and SETUP spread across the bottom at the body margins (see
+/// Navigation line: the pages and SETUP spread across the bottom at the body margins (see
 /// `kit::nav_line`).
 fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: bool, actions: &mut Vec<NativeAction>) {
     let pages = Page::ALL.map(Page::label);
@@ -1775,12 +1774,16 @@ pub(crate) mod tests {
         assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
     }
 
-    /// SETUP is the tenth item: the click that opens it is the one after the analyzer's.
+    /// SETUP is the item after the line's pages, whatever their number: the tenth on the HD editor's
+    /// nine, the ninth on a card editor's eight.
     #[test]
-    fn setup_is_the_tenth_item() {
-        assert_eq!(SETUP_ITEM, 9);
-        assert!(matches!(nav_click(9, false), (None, Some(NativeAction::SetSetup(true)))));
-        assert!(matches!(nav_click(8, true), (Some(8), Some(NativeAction::SetSetup(false)))));
+    fn setup_is_the_item_after_the_pages() {
+        let hd = Page::ALL.len();
+        assert_eq!(hd, 9);
+        assert!(matches!(nav_click(hd, hd, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(hd - 1, hd, true), (Some(8), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(8, 8, false), (None, Some(NativeAction::SetSetup(true)))), "an 8-page nav opens SETUP on item 8");
+        assert!(matches!(nav_click(7, 8, true), (Some(7), Some(NativeAction::SetSetup(false)))));
     }
 
     /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation
@@ -1814,9 +1817,9 @@ pub(crate) mod tests {
     /// the one it selects.
     #[test]
     fn a_nav_click_selects_its_page_and_sets_setup() {
-        assert!(matches!(nav_click(2, true), (Some(2), Some(NativeAction::SetSetup(false)))));
-        assert!(matches!(nav_click(2, false), (Some(2), None)));
-        assert!(matches!(nav_click(SETUP_ITEM, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(2, 9, true), (Some(2), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(2, 9, false), (Some(2), None)));
+        assert!(matches!(nav_click(9, 9, false), (None, Some(NativeAction::SetSetup(true)))));
     }
 
     /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`

@@ -2077,7 +2077,7 @@ mod tests {
         assert!(!s.setup_open);
 
         dispatch(&mut s, vec![NativeAction::SetSetup(true)]);
-        let (page, action) = native_ui::nav_click(2, true);
+        let (page, action) = native_ui::nav_click(2, 9, true);
         assert_eq!(page, Some(2), "the page clicked is selected");
         dispatch(&mut s, action.into_iter().collect());
         assert!(!s.setup_open, "the page click closed SETUP");

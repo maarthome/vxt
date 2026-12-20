@@ -481,6 +481,6 @@ mod tests {
         });
         assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
         assert_eq!(PAGES[ANALYZER_PAGE], "ANALYZER");
-        assert_eq!(crate::native_ui::nav_click(ANALYZER_PAGE, false).0, Some(ANALYZER_PAGE));
+        assert_eq!(crate::native_ui::nav_click(ANALYZER_PAGE, PAGES.len(), false).0, Some(ANALYZER_PAGE));
     }
 }
