@@ -259,6 +259,26 @@ pub(super) fn stroke_for_press(current: u8, brush: Brush) -> Option<Brush> {
     if current == 0 { Some(brush) } else { None }
 }
 
+/// Gap between the END marker's column line and its label.
+const END_GAP: f32 = 6.0;
+
+/// The step numbers shown above the grid (every fourth, from 1) that the END label does not cover.
+/// The label starts `END_GAP` right of the end column's line and is `end_w` wide; a number is
+/// centred on its step and is `number_w(step)` wide. A number whose text reaches into the label is
+/// dropped.
+pub(super) fn visible_step_numbers(end_point: u8, cell_w: f32, end_w: f32, number_w: &dyn Fn(usize) -> f32) -> Vec<usize> {
+    let label_left = (f32::from(end_point) + 1.0) * cell_w + END_GAP;
+    let label_right = label_left + end_w;
+    (1..=ARP_STEPS)
+        .step_by(4)
+        .filter(|&s| {
+            let centre = (s as f32 - 0.5) * cell_w;
+            let half = number_w(s) / 2.0;
+            centre + half <= label_left || centre - half >= label_right
+        })
+        .collect()
+}
+
 /// What a step looks like on the grid.
 fn step_cell(ctrl: bool, byte: u8) -> StepCell {
     match ArpStep::decode(ctrl, byte) {
@@ -495,7 +515,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         grid_event(state, &ctx, brush, event, now, actions);
     }
     let cw = grid_rect.width() / ARP_STEPS as f32;
-    for s in (1..=ARP_STEPS).step_by(4) {
+    let end_w = zerosize_ui::tracked_width(&painter, Type::SUBLABEL, "END");
+    let number_w = |s: usize| zerosize_ui::tracked_width(&painter, Type::SUBLABEL, &s.to_string());
+    for s in visible_step_numbers(arp.end_point, cw, end_w, &number_w) {
         let x = grid_rect.left() + (s as f32 - 0.5) * cw;
         let _ = paint_tracked(
             &painter,
@@ -577,11 +599,11 @@ fn draw_header(
     let mut number = i32::from(l.number);
     let before = number;
     let default = i32::from(stored.lines[line].number);
-    let at = Rect::from_min_size(Pos2::new(x0 + 80.0, cy - 8.0), Vec2::new(64.0, 16.0));
+    let at = Rect::from_min_size(Pos2::new(x0 + 80.0, cy - 7.0), Vec2::new(64.0, 14.0));
     let _ = ui.put(
         at,
         Numeral::new(&mut number, 0..=127)
-            .size(13.0)
+            .style(Type::VALUE_SM)
             .default(default)
             .format(format)
             .id_salt(("arp_number", line)),
@@ -684,6 +706,32 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
 mod tests {
     use super::*;
     use vxt_engine::synth_state::{addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1};
+
+    /// END 16 hides the number 17 (its text reaches into the END label); the numbers that do not
+    /// meet the label stay, and END 1 hides none.
+    #[test]
+    fn the_end_label_hides_only_the_step_numbers_it_covers() {
+        let cell = 20.0;
+        let digits = |s: usize| 6.0 * s.to_string().len() as f32;
+        assert_eq!(visible_step_numbers(15, cell, 20.0, &digits), vec![1, 5, 9, 13, 21, 25, 29]);
+        assert_eq!(visible_step_numbers(0, cell, 20.0, &digits), vec![1, 5, 9, 13, 17, 21, 25, 29]);
+    }
+
+    /// For every END POINT the shown numbers never reach into the label.
+    #[test]
+    fn no_shown_step_number_meets_the_end_label() {
+        let cell = 20.0;
+        let end_w = 20.0;
+        let digits = |s: usize| 6.0 * s.to_string().len() as f32;
+        for end in 0..32u8 {
+            let label_left = (f32::from(end) + 1.0) * cell + END_GAP;
+            for s in visible_step_numbers(end, cell, end_w, &digits) {
+                let centre = (s as f32 - 0.5) * cell;
+                let half = digits(s) / 2.0;
+                assert!(centre + half <= label_left || centre - half >= label_left + end_w, "end {end} step {s}");
+            }
+        }
+    }
 
     #[test]
     fn write_arp_sends_the_spec_addresses() {
