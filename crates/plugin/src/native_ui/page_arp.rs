@@ -19,10 +19,9 @@
 
 use nih_plug_egui::egui::{self, Align2, Id, Pos2, Rect, Vec2};
 use vxt_engine::synth_state::{
-    ARP_LINES, ARP_STEPS, ArpStep, SynthCatalog, addr_arp_common, addr_arp_line, addr_arp_step, dt1_biased, dt1_nib2, dt1_u7,
-    sysex_dt1,
+    ARP_LINES, ARP_STEPS, ArpStep, SynthCatalog, addr_arp_common, addr_arp_line, addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1,
 };
-use zerosize_ui::{Cell as StepCell, GridEvent, NumberField, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
+use zerosize_ui::{Cell as StepCell, GridEvent, NumberField, Numeral, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
 
 use super::kit::{self, RingSize, RingSpec};
 use super::theme;
@@ -123,8 +122,9 @@ pub(super) fn write_arp(state: &mut NativeUiState, field: ArpField, v: i32) -> V
             dt1_u7(addr_arp_line(line as u8, 0x00), u8::from(v != 0))
         }
         ArpField::LineNumber(line) => {
-            a.lines[line].number = v8 & 0x7F;
-            dt1_u7(addr_arp_line(line as u8, 0x01), v8)
+            let number = v8 & 0x7F;
+            a.lines[line].number = number;
+            dt1_u7(addr_arp_line(line as u8, 0x01), number)
         }
         ArpField::Step(line, step) => {
             a.lines[line].steps[step] = v8;
@@ -174,7 +174,15 @@ pub(super) fn press_result(last: Option<LastPress>, line: usize, step: usize, cu
         Some(p) if double => p.before,
         _ => press_byte(current, brush, ctrl),
     };
-    (byte, LastPress { line, step, before: current, time: now })
+    (
+        byte,
+        LastPress {
+            line,
+            step,
+            before: current,
+            time: now,
+        },
+    )
 }
 
 /// A wheel notch on a step: velocities move within `1..=127`, controller values within `0..=127`;
@@ -229,40 +237,6 @@ pub(super) fn note_name(n: u8) -> String {
     format!("{}{}", NAMES[usize::from(n % 12)], i32::from(n / 12) - 1)
 }
 
-/// The MIDI note a name (`C4`, `f#3`, `Bb2`) or a number `0..=127` stands for.
-pub(super) fn parse_note(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if let Ok(n) = text.parse::<i32>() {
-        return (0..=127).contains(&n).then_some(n);
-    }
-    let mut chars = text.chars().peekable();
-    let letter = chars.next()?.to_ascii_uppercase();
-    let semitone = match letter {
-        'C' => 0,
-        'D' => 2,
-        'E' => 4,
-        'F' => 5,
-        'G' => 7,
-        'A' => 9,
-        'B' => 11,
-        _ => return None,
-    };
-    let accidental = match chars.peek() {
-        Some('#') => {
-            chars.next();
-            1
-        }
-        Some('b') => {
-            chars.next();
-            -1
-        }
-        _ => 0,
-    };
-    let octave: i32 = chars.collect::<String>().parse().ok()?;
-    let n = (octave + 1) * 12 + semitone + accidental;
-    (0..=127).contains(&n).then_some(n)
-}
-
 /// The `DT1` bytes of painting `stroke` on step `step` of `line`, with the local copy updated. `None`
 /// when the stroke belongs to another patch or the step would not change.
 pub(super) fn paint_bytes(state: &mut NativeUiState, stroke: Stroke, line: usize, step: usize) -> Option<Vec<u8>> {
@@ -277,6 +251,12 @@ pub(super) fn paint_bytes(state: &mut NativeUiState, stroke: Stroke, line: usize
         _ => return None,
     };
     (next != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(next)))
+}
+
+/// The stroke a press starts: a press on an empty step places the brush, on a filled step it clears.
+/// Decided from the step before the press, so a brush that writes nothing still places.
+pub(super) fn stroke_for_press(current: u8, brush: Brush) -> Option<Brush> {
+    if current == 0 { Some(brush) } else { None }
 }
 
 /// What a step looks like on the grid.
@@ -317,12 +297,24 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     // Row 1: ARP and HOLD, MOTIF, END POINT.
     let arp_on = state.local.arp_sw;
-    if kit::toggle(ui, "arp_sw", Rect::from_min_size(Pos2::new(x0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)), "ARP", arp_on) {
+    if kit::toggle(
+        ui,
+        "arp_sw",
+        Rect::from_min_size(Pos2::new(x0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)),
+        "ARP",
+        arp_on,
+    ) {
         state.local.arp_sw = !arp_on;
         state.emit(actions, dt1_u7([0x10, 0x00, 0x08, 0x03], u8::from(!arp_on)));
     }
     let hold_on = state.local.arp_hold;
-    if kit::toggle(ui, "arp_hold", Rect::from_min_size(Pos2::new(x0 + 136.0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)), "HOLD", hold_on) {
+    if kit::toggle(
+        ui,
+        "arp_hold",
+        Rect::from_min_size(Pos2::new(x0 + 136.0, top + ROW1_Y - 18.0), Vec2::new(120.0, 36.0)),
+        "HOLD",
+        hold_on,
+    ) {
         state.local.arp_hold = !hold_on;
         state.emit(actions, dt1_u7([0x10, 0x00, 0x08, 0x04], u8::from(!hold_on)));
     }
@@ -332,7 +324,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let mut motif = i32::from(state.local.arp.motif.min(7));
     let before = motif;
     let motif_label = |v: i32| MOTIFS.get(v.clamp(0, 7) as usize).copied().unwrap_or("").to_owned();
-    let _ = ui.put(motif_rect, Stepper::new(&mut motif, 0..=7).caption("").format(&motif_label).default(i32::from(stored.motif)).id_salt("arp_motif"));
+    let _ = ui.put(
+        motif_rect,
+        Stepper::new(&mut motif, 0..=7)
+            .caption("")
+            .format(&motif_label)
+            .default(i32::from(stored.motif))
+            .id_salt("arp_motif"),
+    );
     if motif != before {
         apply_arp(state, actions, ArpField::Motif, motif);
     }
@@ -343,7 +342,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let end_rect = Rect::from_min_size(Pos2::new(ex + w + 20.0, top + ROW1_Y - 18.0), Vec2::new(88.0, metrics::BUTTON_H));
     let _ = ui.put(
         end_rect,
-        NumberField::new(&mut end, 1..=32, "arp_end").default(i32::from(stored.end_point) + 1).size(88.0, metrics::BUTTON_H),
+        NumberField::new(&mut end, 1..=32, "arp_end")
+            .default(i32::from(stored.end_point) + 1)
+            .size(88.0, metrics::BUTTON_H),
     );
     if end != before {
         apply_arp(state, actions, ArpField::EndPoint, end);
@@ -367,21 +368,47 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let ring_d = RingSize::Dense.diameter();
     let mut kx = rect.right() - 3.0 * ring_d - 2.0 * RING_GAP;
     let velo = i32::from(state.local.arp.kbd_velo);
-    let velo_spec = RingSpec { label: "KBD VELO", value: velo, min: 0, max: 127, default: i32::from(stored.kbd_velo), signed: false, entry_at: None };
+    let velo_spec = RingSpec {
+        label: "KBD VELO",
+        value: velo,
+        min: 0,
+        max: 127,
+        default: i32::from(stored.kbd_velo),
+        signed: false,
+        entry_at: None,
+    };
     let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
-    if let Some(v) = kit::value_ring_with(ui, "arp_velo", slot, RingSize::Dense, &velo_spec, &|v| if v == 0 { "REAL".to_owned() } else { v.to_string() }) {
+    if let Some(v) = kit::value_ring_with(ui, "arp_velo", slot, RingSize::Dense, &velo_spec, &|v| {
+        if v == 0 { "REAL".to_owned() } else { v.to_string() }
+    }) {
         apply_arp(state, actions, ArpField::KbdVelo, v);
     }
     kx += ring_d + RING_GAP;
     let dur = i32::from(state.local.arp.duration);
-    let dur_spec = RingSpec { label: "DURATION", value: dur, min: 0, max: 100, default: i32::from(stored.duration), signed: false, entry_at: None };
+    let dur_spec = RingSpec {
+        label: "DURATION",
+        value: dur,
+        min: 0,
+        max: 100,
+        default: i32::from(stored.duration),
+        signed: false,
+        entry_at: None,
+    };
     let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
     if let Some(v) = kit::value_ring(ui, "arp_dur", slot, RingSize::Dense, &dur_spec) {
         apply_arp(state, actions, ArpField::Duration, v);
     }
     kx += ring_d + RING_GAP;
     let shuffle = i32::from(state.local.arp.shuffle_rate);
-    let shuffle_spec = RingSpec { label: "SHUFFLE", value: shuffle, min: 0, max: 100, default: i32::from(stored.shuffle_rate), signed: false, entry_at: None };
+    let shuffle_spec = RingSpec {
+        label: "SHUFFLE",
+        value: shuffle,
+        min: 0,
+        max: 100,
+        default: i32::from(stored.shuffle_rate),
+        signed: false,
+        entry_at: None,
+    };
     let slot = Rect::from_min_size(Pos2::new(kx, top), Vec2::new(ring_d, RingSize::Dense.slot_height()));
     if let Some(v) = kit::value_ring(ui, "arp_shuffle", slot, RingSize::Dense, &shuffle_spec) {
         apply_arp(state, actions, ArpField::ShuffleRate, v);
@@ -401,7 +428,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Brush::Value(v) => BRUSH_VALUES.iter().position(|&b| b == v).unwrap_or(4),
     };
     let w = caption(x0, top + BRUSH_Y, "BRUSH");
-    if let Some(i) = kit::segment(ui, "arp_brush", Pos2::new(x0 + w + 20.0, top + BRUSH_Y), &BRUSH_LABELS, brush_sel, Type::SEGMENT) {
+    if let Some(i) = kit::segment(
+        ui,
+        "arp_brush",
+        Pos2::new(x0 + w + 20.0, top + BRUSH_Y),
+        &BRUSH_LABELS,
+        brush_sel,
+        Type::SEGMENT,
+    ) {
         let new = if i == 5 { Brush::Tie } else { Brush::Value(BRUSH_VALUES[i]) };
         ctx.data_mut(|d| d.insert_temp(Id::new(BRUSH), new));
     }
@@ -418,7 +452,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         ctx.data_mut(|d| d.insert_temp(Id::new(CONFIRM), true));
     }
     confirm_clear(&ctx, all_rect, state, actions);
-    painter.line_segment([Pos2::new(x0, top + BRUSH_Y + 30.0), Pos2::new(rect.right(), top + BRUSH_Y + 30.0)], egui::Stroke::new(1.0_f32, theme::HAIRLINE));
+    painter.line_segment(
+        [Pos2::new(x0, top + BRUSH_Y + 30.0), Pos2::new(rect.right(), top + BRUSH_Y + 30.0)],
+        egui::Stroke::new(1.0_f32, theme::HAIRLINE),
+    );
 
     // The grid: a header per line (number, NOTE/CTRL, note or CC number) and the 16 × 32 steps.
     let grid_rect = Rect::from_min_max(Pos2::new(x0 + HEADER_W, top + GRID_TOP + 20.0), Pos2::new(rect.right(), rect.bottom() - 8.0));
@@ -426,7 +463,17 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let arp = state.local.arp.clone();
     for row in 0..ARP_LINES {
         let line = ARP_LINES - 1 - row;
-        draw_header(ui, state, actions, &painter, x0, grid_rect.top() + row as f32 * row_h + row_h * 0.5, row_h, line, &arp, &stored);
+        draw_header(
+            ui,
+            state,
+            actions,
+            &painter,
+            x0,
+            grid_rect.top() + row as f32 * row_h + row_h * 0.5,
+            line,
+            &arp,
+            &stored,
+        );
     }
     let cell_of = |row: usize, col: usize| {
         let l = &arp.lines[ARP_LINES - 1 - row];
@@ -450,10 +497,24 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let cw = grid_rect.width() / ARP_STEPS as f32;
     for s in (1..=ARP_STEPS).step_by(4) {
         let x = grid_rect.left() + (s as f32 - 0.5) * cw;
-        let _ = paint_tracked(&painter, Pos2::new(x, grid_rect.top() - 12.0), Align2::CENTER_CENTER, &s.to_string(), Type::SUBLABEL, theme::INK_MUTED);
+        let _ = paint_tracked(
+            &painter,
+            Pos2::new(x, grid_rect.top() - 12.0),
+            Align2::CENTER_CENTER,
+            &s.to_string(),
+            Type::SUBLABEL,
+            theme::INK_MUTED,
+        );
     }
     let end_x = grid_rect.left() + (f32::from(arp.end_point) + 1.0) * cw;
-    let _ = paint_tracked(&painter, Pos2::new(end_x + 6.0, grid_rect.top() - 12.0), Align2::LEFT_CENTER, "END", Type::SUBLABEL, theme::INK_SEC);
+    let _ = paint_tracked(
+        &painter,
+        Pos2::new(end_x + 6.0, grid_rect.top() - 12.0),
+        Align2::LEFT_CENTER,
+        "END",
+        Type::SUBLABEL,
+        theme::INK_SEC,
+    );
     if let Some((row, col)) = out.hovered {
         let line = ARP_LINES - 1 - row;
         let l = &arp.lines[line];
@@ -465,7 +526,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             ArpStep::Cc(c) => format!("VALUE {c}"),
         };
         let text = format!("LINE {}  {}  STEP {}  {}", line + 1, what, col + 1, value);
-        let _ = paint_tracked(&painter, Pos2::new(clr_right - 2.0 * CLEAR_W - 48.0, top + BRUSH_Y), Align2::RIGHT_CENTER, &text, Type::SUBLABEL, theme::INK_SEC);
+        let _ = paint_tracked(
+            &painter,
+            Pos2::new(clr_right - 2.0 * CLEAR_W - 48.0, top + BRUSH_Y),
+            Align2::RIGHT_CENTER,
+            &text,
+            Type::SUBLABEL,
+            theme::INK_SEC,
+        );
     }
 }
 
@@ -478,35 +546,45 @@ fn draw_header(
     painter: &egui::Painter,
     x0: f32,
     cy: f32,
-    row_h: f32,
     line: usize,
     arp: &vxt_engine::synth_state::ArpState,
     stored: &vxt_engine::synth_state::ArpState,
 ) {
     let l = &arp.lines[line];
-    let _ = paint_tracked(painter, Pos2::new(x0, cy), Align2::LEFT_CENTER, &format!("{:>2}", line + 1), Type::VALUE_SM, theme::INK_MUTED);
-    let kinds = ["NOTE", "CTRL"];
-    let kind_w = kit::segment_width(painter, &kinds, Type::SUBLABEL);
-    if let Some(i) = kit::segment(ui, &format!("arp_kind{line}"), Pos2::new(x0 + 28.0, cy), &kinds, usize::from(l.ctrl), Type::SUBLABEL) {
-        let ctrl = i == 1;
-        if ctrl != l.ctrl {
-            apply_arp(state, actions, ArpField::LineCtrl(line), i32::from(ctrl));
-        }
+    let _ = paint_tracked(
+        painter,
+        Pos2::new(x0, cy),
+        Align2::LEFT_CENTER,
+        &format!("{:>2}", line + 1),
+        Type::VALUE_SM,
+        theme::INK_MUTED,
+    );
+
+    // NOTE or CTRL: one plain word, clicked to switch the line's kind.
+    let word = if l.ctrl { "CTRL" } else { "NOTE" };
+    let word_rect = Rect::from_min_size(Pos2::new(x0 + 40.0, cy - 8.0), Vec2::new(40.0, 16.0));
+    let resp = ui.interact(word_rect, Id::new(("arp_kind", line)), egui::Sense::click());
+    let color = if resp.hovered() || l.ctrl { theme::INK } else { theme::INK_SEC };
+    let _ = paint_tracked(painter, word_rect.left_center(), Align2::LEFT_CENTER, word, Type::SUBLABEL, color);
+    if resp.clicked() {
+        apply_arp(state, actions, ArpField::LineCtrl(line), i32::from(!l.ctrl));
     }
-    let field_x = x0 + 28.0 + kind_w + 10.0;
-    let field = Rect::from_min_max(Pos2::new(field_x, cy - row_h * 0.4), Pos2::new(x0 + HEADER_W - 8.0, cy + row_h * 0.4));
+
+    // The note or CC number: unboxed, typed as the label reads ("C4" or "74" for CC 74).
     let fmt_note = |n: i32| note_name(n as u8);
     let fmt_cc = |n: i32| format!("CC {n}");
-    let parse_note_field = |t: &str| parse_note(t);
-    let parse_cc_field = |t: &str| t.trim().trim_start_matches("CC").trim().parse::<i32>().ok().filter(|n| (0..=127).contains(n));
     let format: &dyn Fn(i32) -> String = if l.ctrl { &fmt_cc } else { &fmt_note };
-    let parse: &dyn Fn(&str) -> Option<i32> = if l.ctrl { &parse_cc_field } else { &parse_note_field };
     let mut number = i32::from(l.number);
     let before = number;
     let default = i32::from(stored.lines[line].number);
+    let at = Rect::from_min_size(Pos2::new(x0 + 80.0, cy - 8.0), Vec2::new(64.0, 16.0));
     let _ = ui.put(
-        field,
-        NumberField::new(&mut number, 0..=127, ("arp_number", line)).format(format).parse(parse).default(default).size(field.width(), field.height()),
+        at,
+        Numeral::new(&mut number, 0..=127)
+            .size(13.0)
+            .default(default)
+            .format(format)
+            .id_salt(("arp_number", line)),
     );
     if number != before {
         apply_arp(state, actions, ArpField::LineNumber(line), number);
@@ -524,12 +602,22 @@ fn confirm_clear(ctx: &egui::Context, button: Rect, state: &mut NativeUiState, a
     let mut confirmed = false;
     let popover = Popover::new("CLEAR ALL").width(CONFIRM_W).id_salt("arp_clear_all").show(ctx, at, |ui| {
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), egui::Sense::hover());
-        let _ = paint_tracked(ui.painter(), row.left_center(), Align2::LEFT_CENTER, "CLEAR ALL 16 LINES? THIS CANNOT BE UNDONE.", Type::CAPTION, theme::INK_SEC);
+        let _ = paint_tracked(
+            ui.painter(),
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            "CLEAR ALL 16 LINES? THIS CANNOT BE UNDONE.",
+            Type::CAPTION,
+            theme::INK_SEC,
+        );
         ui.add_space(metrics::SPACE_3);
         let (buttons, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), metrics::BUTTON_H), egui::Sense::hover());
         let half = (buttons.width() - metrics::SPACE_3) / 2.0;
         let yes = Rect::from_min_size(buttons.left_top(), Vec2::new(half, metrics::BUTTON_H));
-        let no = Rect::from_min_size(Pos2::new(buttons.left() + half + metrics::SPACE_3, buttons.top()), Vec2::new(half, metrics::BUTTON_H));
+        let no = Rect::from_min_size(
+            Pos2::new(buttons.left() + half + metrics::SPACE_3, buttons.top()),
+            Vec2::new(half, metrics::BUTTON_H),
+        );
         confirmed = kit::outline_button(ui, "arp_clear_yes", yes, "CLEAR ALL", true);
         if kit::outline_button(ui, "arp_clear_no", no, "CANCEL", true) {
             ctx.data_mut(|d| d.insert_temp(key, false));
@@ -552,7 +640,11 @@ const CONFIRM_W: f32 = 380.0;
 /// the value, Alt-click resets to the loaded patch and a typed value is written as it is.
 fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, event: GridEvent, now: f64, actions: &mut Vec<NativeAction>) {
     let (row, col) = match event {
-        GridEvent::Press { row, col } | GridEvent::Paint { row, col } | GridEvent::Scroll { row, col, .. } | GridEvent::Reset { row, col } | GridEvent::Typed { row, col, .. } => (row, col),
+        GridEvent::Press { row, col }
+        | GridEvent::Paint { row, col }
+        | GridEvent::Scroll { row, col, .. }
+        | GridEvent::Reset { row, col }
+        | GridEvent::Typed { row, col, .. } => (row, col),
     };
     let (line, step) = (ARP_LINES - 1 - row, col);
     let ctrl = state.local.arp.lines[line].ctrl;
@@ -562,9 +654,12 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
             let last = ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS)));
             let (byte, press) = press_result(last, line, step, current, brush, ctrl, now);
             ctx.data_mut(|d| d.insert_temp(Id::new(LAST_PRESS), press));
-            let stroke = Stroke { place: (byte != 0).then_some(brush), patch: state.local.patch_num };
+            let stroke = Stroke {
+                place: stroke_for_press(current, brush),
+                patch: state.local.patch_num,
+            };
             ctx.data_mut(|d| d.insert_temp(Id::new(STROKE), stroke));
-            Some(write_arp(state, ArpField::Step(line, step), i32::from(byte)))
+            (byte != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(byte)))
         }
         GridEvent::Paint { .. } => {
             let stroke = ctx.data(|d| d.get_temp::<Stroke>(Id::new(STROKE)));
@@ -576,9 +671,9 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
         }
         GridEvent::Reset { .. } => {
             let byte = state.stored().arp.lines[line].steps[step];
-            Some(write_arp(state, ArpField::Step(line, step), i32::from(byte)))
+            (byte != current).then(|| write_arp(state, ArpField::Step(line, step), i32::from(byte)))
         }
-        GridEvent::Typed { value, .. } => Some(write_arp(state, ArpField::Step(line, step), value)),
+        GridEvent::Typed { value, .. } => (value != i32::from(current)).then(|| write_arp(state, ArpField::Step(line, step), value)),
     };
     if let Some(bytes) = bytes {
         state.emit(actions, bytes);
@@ -596,7 +691,7 @@ mod tests {
         assert_eq!(write_arp(&mut st, ArpField::Motif, 2), dt1_u7([0x10, 0, 0x08, 0x05], 2));
         assert_eq!(st.local.arp.motif, 2);
         assert_eq!(write_arp(&mut st, ArpField::Octave, -3), dt1_biased([0x10, 0, 0x08, 0x0A], -3, 64));
-            assert_eq!(st.local.arp.octave_range, -3);
+        assert_eq!(st.local.arp.octave_range, -3);
         assert_eq!(write_arp(&mut st, ArpField::EndPoint, 16), dt1_u7([0x10, 0, 0x08, 0x0C], 15));
         assert_eq!(st.local.arp.end_point, 15);
         assert_eq!(write_arp(&mut st, ArpField::Step(4, 2), 64), dt1_nib2([0x10, 0, 0x74, 0x06], 64));
@@ -715,22 +810,33 @@ mod tests {
     fn note_names() {
         assert_eq!(note_name(60), "C4");
         assert_eq!(note_name(54), "F#3");
-        assert_eq!(parse_note("c4"), Some(60));
-        assert_eq!(parse_note("F#3"), Some(54));
-        assert_eq!(parse_note("127"), Some(127));
-        assert_eq!(parse_note("H9"), None);
-        assert_eq!(parse_note("G#9"), None);
-        assert_eq!(parse_note("G9"), Some(127));
+        assert_eq!(note_name(127), "G9");
+    }
+
+    /// A press on an empty step starts a Place stroke, even when the brush writes nothing (NOTE
+    /// velocity 0, CTRL tie); a press on a filled step starts a Clear stroke.
+    #[test]
+    fn a_press_on_an_empty_step_places_and_on_a_filled_one_clears() {
+        assert_eq!(stroke_for_press(0, Brush::Value(0)), Some(Brush::Value(0)));
+        assert_eq!(stroke_for_press(0, Brush::Tie), Some(Brush::Tie));
+        assert_eq!(stroke_for_press(128, Brush::Value(127)), None);
+        assert_eq!(stroke_for_press(1, Brush::Tie), None);
     }
 
     #[test]
     fn stroke_ends_when_the_patch_changes() {
         let mut st = NativeUiState::default();
         st.local.patch_num = 5;
-        let stale = Stroke { place: Some(Brush::Value(127)), patch: 4 };
+        let stale = Stroke {
+            place: Some(Brush::Value(127)),
+            patch: 4,
+        };
         assert_eq!(paint_bytes(&mut st, stale, 1, 1), None);
         assert_eq!(st.local.arp.lines[1].steps[1], 0);
-        let current = Stroke { place: Some(Brush::Value(127)), patch: 5 };
+        let current = Stroke {
+            place: Some(Brush::Value(127)),
+            patch: 5,
+        };
         assert_eq!(paint_bytes(&mut st, current, 1, 1), Some(dt1_nib2(addr_arp_step(1, 1), 128)));
         assert_eq!(st.local.arp.lines[1].steps[1], 128);
     }
@@ -738,7 +844,10 @@ mod tests {
     #[test]
     fn paint_places_only_on_empty_steps_and_clears_only_filled_ones() {
         let mut st = NativeUiState::default();
-        let place = Stroke { place: Some(Brush::Value(127)), patch: 0 };
+        let place = Stroke {
+            place: Some(Brush::Value(127)),
+            patch: 0,
+        };
         assert!(paint_bytes(&mut st, place, 0, 3).is_some());
         assert_eq!(st.local.arp.lines[0].steps[3], 128);
         assert_eq!(paint_bytes(&mut st, place, 0, 3), None);
