@@ -1023,6 +1023,60 @@ pub(crate) mod tests {
     use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
+    /// The ARP page's sample pattern: 16 steps, UP&DOWN motif, with notes, ties and a CC 74 ramp.
+    fn sample_arp() -> vxt_engine::synth_state::ArpState {
+        use vxt_engine::synth_state::{ARP_LINES, ARP_STEPS, ArpLine, ArpState, ArpStep};
+        let mut lines: [ArpLine; ARP_LINES] =
+            std::array::from_fn(|_| ArpLine { ctrl: false, number: 60, steps: [0; ARP_STEPS] });
+        let mut put = |l: usize, s: usize, step: ArpStep| lines[l].steps[s - 1] = step.encode();
+        // Line 1: C3 on the beats, and past the end point.
+        for s in [1, 5, 9, 13, 17, 21, 25, 29] {
+            put(0, s, ArpStep::Velocity(120));
+        }
+        // Line 2: E3 off-beats with a tie.
+        for (s, v) in [(3, 88), (7, 96), (11, 84), (15, 100)] {
+            put(1, s, ArpStep::Velocity(v));
+        }
+        put(1, 8, ArpStep::Tie);
+        // Line 3: G3 sixteenths.
+        for (s, v) in [(2, 70), (4, 104), (6, 64), (10, 112), (12, 76), (14, 92), (19, 80), (23, 80)] {
+            put(2, s, ArpStep::Velocity(v));
+        }
+        // Line 4: C4 held over three steps, and two.
+        put(3, 1, ArpStep::Velocity(110));
+        put(3, 2, ArpStep::Tie);
+        put(3, 3, ArpStep::Tie);
+        put(3, 9, ArpStep::Velocity(100));
+        put(3, 10, ArpStep::Tie);
+        // Line 5: D#4 accents.
+        put(4, 6, ArpStep::Velocity(127));
+        put(4, 14, ArpStep::Velocity(90));
+        // Line 6: CTRL CC 74 ramp, starting at CC 0.
+        for s in 1..=16 {
+            put(5, s, ArpStep::Cc(((s - 1) * 8).min(127) as u8));
+        }
+        // Line 7: G4 quarter pulses, quiet.
+        for s in [4, 8, 12, 16] {
+            put(6, s, ArpStep::Velocity(48));
+        }
+        let numbers = [48, 52, 55, 60, 63, 74, 67];
+        for (line, number) in lines.iter_mut().zip(numbers) {
+            line.number = number;
+        }
+        lines[5].ctrl = true;
+        ArpState {
+            motif: 2,
+            duration: 100,
+            shuffle_rate: 50,
+            shuffle_res: 0,
+            kbd_velo: 0,
+            octave_range: 0,
+            grid: 3,
+            end_point: 15,
+            lines,
+        }
+    }
+
     pub(crate) fn sample_state() -> (NativeUiState, SynthCatalog) {
         let mut st = NativeUiState { has_state: true, ..NativeUiState::default() };
         st.local.patch_num = 0;
@@ -1072,6 +1126,8 @@ pub(crate) mod tests {
         z.tva_env = vxt_engine::synth_state::EnvState { attack: 14, decay: 62, sustain: 94, release: 52 };
         st.local.matrix = sample_matrix();
         st.engine.controllers = [64, 0, 90, 40, 0];
+        st.local.arp_sw = true;
+        st.local.arp = sample_arp();
 
         let catalog = SynthCatalog {
             patches: (0..512u16)
