@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the ARP page uses the recorder in the next step")
-)]
-
 //! Turns the notes and controllers the host plays into ARP pattern writes.
 //!
 //! [`Recorder`] is pure: it is fed [`FeedEvent`]s and reads the pattern it is given, and returns the

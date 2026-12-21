@@ -43,6 +43,7 @@ use vxt_engine::synth_state::{
 };
 
 use crate::controller::ControllerEdit;
+use crate::record_feed::FeedEvent;
 use crate::gain::{self, Gain, GainEdit};
 
 use crate::analyzer::analysis::Analyzer;
@@ -261,6 +262,33 @@ pub struct NativeUiState {
     pub(crate) analyzer: Analyzer,
     /// The HD ANALYZER page's own state: its spectrum tab and whether it follows the output.
     pub(crate) analyzer_page: PageState,
+    /// The ARP page's recording, while REAL REC or STEP REC is on.
+    arp_rec: Option<arp_record::Recorder>,
+    /// What the editor drained from the record feed this frame. See [`RecInput`].
+    pub(crate) rec_in: RecInput,
+    /// What the recording has seen so far (see [`RecTrack`]).
+    rec: RecTrack,
+}
+
+/// What the ARP recording has seen: whether the DAW was playing at the last recording frame and the
+/// last beat it reported, when the last recorded note found no free line (seconds), and whether the
+/// last playing note had no host position.
+#[derive(Debug, Default)]
+pub(crate) struct RecTrack {
+    was_playing: bool,
+    last_beat: Option<f64>,
+    full_at: Option<f64>,
+    no_position: bool,
+}
+
+/// The record feed as the editor reads it each frame: the events drained since the last frame, the
+/// DAW's playing flag and beat, and the events the feed dropped while the editor fell behind.
+#[derive(Debug, Default)]
+pub(crate) struct RecInput {
+    pub events: Vec<FeedEvent>,
+    pub playing: bool,
+    pub beat: Option<f64>,
+    pub dropped: u64,
 }
 
 impl Default for NativeUiState {
@@ -288,6 +316,9 @@ impl Default for NativeUiState {
             random: random_run::RandomRun::default(),
             analyzer: Analyzer::new(),
             analyzer_page: PageState::default(),
+            arp_rec: None,
+            rec_in: RecInput::default(),
+            rec: RecTrack::default(),
         }
     }
 }
@@ -350,6 +381,14 @@ impl NativeUiState {
         // A run or undo snapshot belongs to the engine that is going away: drop both (and release
         // the mute a run was holding).
         self.random.forget();
+        self.arp_rec = None;
+        self.rec_in = RecInput::default();
+        self.rec = RecTrack::default();
+    }
+
+    /// Whether the ARP page is recording (REAL REC or STEP REC on): the editor arms the record feed.
+    pub(crate) fn rec_armed(&self) -> bool {
+        self.arp_rec.is_some()
     }
 
     /// Pull a fresh `SynthState` from the engine unless the user just edited a control (less than
@@ -365,8 +404,9 @@ impl NativeUiState {
         };
         if st.patch_num != self.local.patch_num {
             // Another patch was loaded (by the front panel or another host): a roll or undo for the
-            // old one is void.
+            // old one is void, and a recording stops rather than write into the new patch.
             self.random.forget();
+            self.arp_rec = None;
         }
         if self.awaited_patch_at(now).is_some_and(|loading| st.patch_num != loading) {
             // The selected patch is still loading: the engine's old state is not adopted.
@@ -562,6 +602,13 @@ pub fn draw(
 ) -> (Vec<NativeAction>, Rect) {
     let mut actions = Vec::new();
     state.tick(&mut actions, Instant::now());
+    // Leaving the ARP page, or opening SETUP over it, ends the recording; events not read then go.
+    if state.page != Page::Arp {
+        state.arp_rec = None;
+    }
+    if state.page != Page::Arp || setup {
+        state.rec_in.events.clear();
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen_rect));
     child.set_clip_rect(screen_rect);
 
@@ -1612,6 +1659,34 @@ pub(crate) mod tests {
             write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
             zerosize_ui::Numeral::set_list_open(&ctx, ("arp_number", line), false);
         }
+
+        // The ARP page recording: REAL REC with the DAW at beat 2.25 after three played notes, then
+        // STEP REC with the cursor on step 5.
+        set_view(&mut ui_state, Page::Arp, OscSel::One, CosmSel::One);
+        ui_state.arp_rec = Some(arp_record::Recorder::new(arp_record::Mode::Real));
+        let played = [
+            (0.0, [0x90, 60, 100]),
+            (0.25, [0x80, 60, 0]),
+            (0.5, [0x90, 64, 100]),
+            (0.75, [0x80, 64, 0]),
+            (1.0, [0x90, 67, 100]),
+            (1.25, [0x80, 67, 0]),
+        ];
+        ui_state.rec_in.events = played
+            .iter()
+            .map(|&(beat, bytes)| crate::record_feed::FeedEvent { beat: Some(beat), playing: true, bytes })
+            .collect();
+        ui_state.rec_in.playing = true;
+        ui_state.rec_in.beat = Some(2.25);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_arp_real_rec.png"), 1280, 960, &rgba);
+        ui_state.rec_in = RecInput::default();
+        let mut step = arp_record::Recorder::new(arp_record::Mode::Step);
+        step.set_cursor(4);
+        ui_state.arp_rec = Some(step);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_arp_step_rec.png"), 1280, 960, &rgba);
+        ui_state.arp_rec = None;
 
         // The analyzer's 1/3-octave tab, on the full screen.
         set_view(&mut ui_state, Page::Analyzer, OscSel::One, CosmSel::One);

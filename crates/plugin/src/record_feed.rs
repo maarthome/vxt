@@ -5,11 +5,6 @@
 //! consumer (the editor, through [`RecordFeed::drain`]) share a fixed ring of atomics. Neither side
 //! locks or allocates. When the editor falls behind, the newest event is dropped and counted.
 
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the editor reads the feed in the next step")
-)]
-
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// A ring of this many entries; the editor drains it every frame.
@@ -57,6 +52,7 @@ impl Default for RecordFeed {
 }
 
 impl RecordFeed {
+    #[cfg(test)]
     pub const CAPACITY: usize = RING;
 
     #[must_use]

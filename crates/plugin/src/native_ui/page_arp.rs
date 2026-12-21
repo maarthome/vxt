@@ -17,12 +17,13 @@
     reason = "pattern indices and 0..=127 values are small"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Id, Pos2, Rect, Vec2};
+use nih_plug_egui::egui::{self, Align2, Id, Pos2, Rect, Sense, Vec2};
 use vxt_engine::synth_state::{
     ARP_LINES, ARP_STEPS, ArpStep, SynthCatalog, addr_arp_common, addr_arp_line, addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1,
 };
-use zerosize_ui::{Cell as StepCell, GridEvent, NumberField, Numeral, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
+use zerosize_ui::{Button, Cell as StepCell, GridEvent, NumberField, Numeral, Popover, StepGrid, Stepper, Type, metrics, paint_tracked};
 
+use super::arp_record::{Mode, Recorded, Recorder, playhead_at};
 use super::card::note_name;
 use super::kit::{self, RingSize, RingSpec};
 use super::theme;
@@ -137,7 +138,7 @@ pub(super) fn write_arp(state: &mut NativeUiState, field: ArpField, v: i32) -> V
 }
 
 /// Write one ARP field and send its bytes to the engine.
-fn apply_arp(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, field: ArpField, v: i32) {
+pub(super) fn apply_arp(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, field: ArpField, v: i32) {
     let bytes = write_arp(state, field, v);
     state.emit(actions, bytes);
 }
@@ -335,6 +336,27 @@ const HEADER_W: f32 = 176.0;
 const RING_GAP: f32 = 40.0;
 /// Width of the CLEAR LINE and CLEAR ALL buttons.
 const CLEAR_W: f32 = 150.0;
+/// Width of the REAL REC and STEP REC buttons, and the gap between the brush row's controls.
+const REC_W: f32 = 140.0;
+const REC_GAP: f32 = 16.0;
+/// Width of the TIE and REST buttons that replace the brush in STEP REC.
+const STEP_BTN_W: f32 = 84.0;
+/// How long "16 LINES USED" stays after a recorded note found no free line (seconds).
+const FULL_NOTICE: f64 = 2.0;
+/// The step-number strip above the grid: a click in it moves the STEP REC cursor.
+const STEP_ROW_H: f32 = 20.0;
+
+/// Where the brush row's record and step buttons sit this frame, for the tests to press.
+#[cfg_attr(not(test), allow(dead_code, reason = "only the tests read where the buttons were drawn"))]
+#[derive(Clone, Copy, Debug)]
+struct RecLayout {
+    real: Rect,
+    step: Rect,
+    tie: Rect,
+    rest: Rect,
+}
+
+const REC_LAYOUT: &str = "arp_rec_layout";
 
 const LAST_PRESS: &str = "arp_last_press";
 const STROKE: &str = "arp_stroke";
@@ -484,21 +506,58 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Brush::Tie => 5,
         Brush::Value(v) => BRUSH_VALUES.iter().position(|&b| b == v).unwrap_or(4),
     };
+    let now = ui.input(|i| i.time);
+    let rec_mode = state.arp_rec.as_ref().map(Recorder::mode);
     let w = caption(x0, top + BRUSH_Y, "BRUSH");
-    if let Some(i) = kit::segment(
-        ui,
-        "arp_brush",
-        Pos2::new(x0 + w + 20.0, top + BRUSH_Y),
-        &BRUSH_LABELS,
-        brush_sel,
-        Type::SEGMENT,
-    ) {
+    let brush_origin = Pos2::new(x0 + w + 20.0, top + BRUSH_Y);
+    // STEP REC puts TIE and REST where the brush values are; they step the cursor on.
+    let tie_rect = Rect::from_min_size(Pos2::new(brush_origin.x, top + BRUSH_Y - 18.0), Vec2::new(STEP_BTN_W, metrics::BUTTON_H));
+    let rest_rect = tie_rect.translate(Vec2::new(STEP_BTN_W + 8.0, 0.0));
+    if rec_mode == Some(Mode::Step) {
+        let tie_clicked = kit::outline_button(ui, "arp_tie", tie_rect, "TIE", true);
+        let rest_clicked = kit::outline_button(ui, "arp_rest", rest_rect, "REST", true);
+        if let Some(is_tie) = (tie_clicked || rest_clicked).then_some(tie_clicked)
+            && let Some(mut rec) = state.arp_rec.take()
+        {
+            let out = if is_tie { rec.tie(&state.local.arp) } else { rec.rest(&state.local.arp) };
+            state.arp_rec = Some(rec);
+            apply_recorded(state, actions, out, now);
+        }
+    } else if let Some(i) = kit::segment(ui, "arp_brush", brush_origin, &BRUSH_LABELS, brush_sel, Type::SEGMENT) {
         let new = if i == 5 { Brush::Tie } else { Brush::Value(BRUSH_VALUES[i]) };
         ctx.data_mut(|d| d.insert_temp(Id::new(BRUSH), new));
     }
     let clr_right = res_origin.x - 48.0;
     let line_rect = Rect::from_min_size(Pos2::new(clr_right - 2.0 * CLEAR_W - 16.0, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
     let all_rect = Rect::from_min_size(Pos2::new(clr_right - CLEAR_W, top + BRUSH_Y - 18.0), Vec2::new(CLEAR_W, 36.0));
+    // REAL REC and STEP REC sit left of CLEAR LINE. Turning one on makes the recorder for it; the
+    // lit one turns off.
+    let rec_size = Vec2::new(REC_W, metrics::BUTTON_H);
+    let step_rect = Rect::from_min_size(Pos2::new(line_rect.left() - REC_GAP - REC_W, top + BRUSH_Y - 18.0), rec_size);
+    let real_rect = Rect::from_min_size(Pos2::new(step_rect.left() - REC_GAP - REC_W, top + BRUSH_Y - 18.0), rec_size);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::new(REC_LAYOUT),
+            RecLayout {
+                real: real_rect,
+                step: step_rect,
+                tie: tie_rect,
+                rest: rest_rect,
+            },
+        );
+    });
+    let real_on = rec_mode == Some(Mode::Real);
+    if ui.put(real_rect, Button::new("REAL REC").width(REC_W).active(real_on)).clicked() {
+        state.arp_rec = (!real_on).then(|| Recorder::new(Mode::Real));
+        state.rec.no_position = false;
+        state.rec.full_at = None;
+    }
+    let step_on = rec_mode == Some(Mode::Step);
+    if ui.put(step_rect, Button::new("STEP REC").width(REC_W).active(step_on)).clicked() {
+        state.arp_rec = (!step_on).then(|| Recorder::new(Mode::Step));
+        state.rec.no_position = false;
+        state.rec.full_at = None;
+    }
     // CLEAR LINE clears the line of the last step pressed on the grid (of this patch); with none
     // pressed it is muted and inert.
     let target = clear_line_target(ctx.data(|d| d.get_temp::<LastPress>(Id::new(LAST_PRESS))), state.local.patch_num);
@@ -520,8 +579,30 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     // The grid: a header per line (number, NOTE/CTRL, note or CC number) and the 16 × 32 steps.
     let grid_rect = grid_of(rect);
+    // STEP REC: a click on the step-number strip above the grid moves the cursor to its column.
+    let strip_top = grid_rect.top() - STEP_ROW_H;
+    let strip = Rect::from_min_max(Pos2::new(grid_rect.left(), strip_top), Pos2::new(grid_rect.right(), grid_rect.top()));
+    let strip_resp = ui.interact(strip, Id::new("arp_step_row"), Sense::click());
+    if strip_resp.clicked()
+        && let Some(at) = strip_resp.interact_pointer_pos()
+        && let Some(rec) = state.arp_rec.as_mut()
+        && rec.mode() == Mode::Step
+    {
+        let cw = grid_rect.width() / ARP_STEPS as f32;
+        let col = ((at.x - grid_rect.left()) / cw).floor().clamp(0.0, (ARP_STEPS - 1) as f32);
+        rec.set_cursor(col as usize);
+    }
+    if state.arp_rec.is_some() {
+        ctx.request_repaint();
+        feed_recorder(state, actions, now);
+    }
     let row_h = grid_rect.height() / ARP_LINES as f32;
     let arp = state.local.arp.clone();
+    let marker = match state.arp_rec.as_ref() {
+        Some(rec) if rec.mode() == Mode::Step => Some(rec.cursor()),
+        Some(rec) if rec.mode() == Mode::Real && state.rec_in.playing => state.rec_in.beat.map(|b| playhead_at(b, arp.grid, arp.end_point)),
+        _ => None,
+    };
     for row in 0..ARP_LINES {
         let line = ARP_LINES - 1 - row;
         draw_header(
@@ -548,11 +629,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     let parse_of = |row: usize, text: &str| parse_step(text, arp.lines[ARP_LINES - 1 - row].ctrl);
     let out = StepGrid::new(ARP_LINES, ARP_STEPS, &cell_of)
         .end(Some(usize::from(arp.end_point) + 1))
+        .marker(marker)
         .text(&text_of)
         .parse(&parse_of)
         .id_salt("arp_grid")
         .show_at(ui, grid_rect);
-    let now = ui.input(|i| i.time);
     for event in out.events {
         grid_event(state, &ctx, brush, event, now, actions);
     }
@@ -579,6 +660,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         Type::SUBLABEL,
         theme::INK_SEC,
     );
+    if let Some((text, live)) = rec_status(state, now) {
+        let color = if live { theme::ACCENT } else { theme::INK };
+        let _ = paint_tracked(&painter, Pos2::new(x0, grid_rect.top() - 12.0), Align2::LEFT_CENTER, &text, Type::SUBLABEL, color);
+    }
     if let Some((row, col)) = out.hovered {
         let line = ARP_LINES - 1 - row;
         let l = &arp.lines[line];
@@ -598,6 +683,63 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             Type::SUBLABEL,
             theme::INK_SEC,
         );
+    }
+}
+
+/// Writes one recorder call's result through `apply_arp`, in order, and notes what it reports.
+fn apply_recorded(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, out: Recorded, now: f64) {
+    for (field, value) in out.writes {
+        apply_arp(state, actions, field, value);
+    }
+    if out.full {
+        state.rec.full_at = Some(now);
+    }
+    if out.no_position {
+        state.rec.no_position = true;
+    }
+}
+
+/// Feeds the recorder the notes and controllers the editor drained this frame, and ends the held
+/// Real Rec notes when the DAW stops (at its last beat).
+fn feed_recorder(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, now: f64) {
+    let Some(mut rec) = state.arp_rec.take() else {
+        return;
+    };
+    for ev in std::mem::take(&mut state.rec_in.events) {
+        if ev.beat.is_some() {
+            state.rec.no_position = false;
+        }
+        let out = rec.event(ev, &state.local.arp);
+        apply_recorded(state, actions, out, now);
+    }
+    if !state.rec_in.playing && state.rec.was_playing {
+        let out = rec.stopped(state.rec.last_beat.unwrap_or(0.0), &state.local.arp);
+        apply_recorded(state, actions, out, now);
+    }
+    state.rec.was_playing = state.rec_in.playing;
+    if let Some(beat) = state.rec_in.beat {
+        state.rec.last_beat = Some(beat);
+    }
+    state.arp_rec = Some(rec);
+}
+
+/// The line beside the step numbers while recording, and whether it is the accent (REC). A full
+/// pattern, a missing host position and dropped events show first; Step Rec shows nothing else.
+fn rec_status(state: &NativeUiState, now: f64) -> Option<(String, bool)> {
+    let rec = state.arp_rec.as_ref()?;
+    if state.rec.full_at.is_some_and(|t| now - t < FULL_NOTICE) {
+        return Some(("16 LINES USED".to_owned(), false));
+    }
+    if state.rec.no_position {
+        return Some(("NO HOST POSITION".to_owned(), false));
+    }
+    if state.rec_in.dropped > 0 {
+        return Some((format!("MISSED {} EVENTS", state.rec_in.dropped), false));
+    }
+    match rec.mode() {
+        Mode::Real if state.rec_in.playing => Some(("REC".to_owned(), true)),
+        Mode::Real => Some(("WAITING FOR PLAY".to_owned(), false)),
+        Mode::Step => None,
     }
 }
 
@@ -767,7 +909,9 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
 mod tests {
     use super::*;
     use crate::native_ui::tests::{content_rect, sample_state};
+    use crate::native_ui::Page;
     use crate::native_ui::typed::harness::{Screen, click, texts};
+    use crate::record_feed::FeedEvent;
     use vxt_engine::synth_state::{addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1};
 
     /// END 16 hides the number 17 (its text reaches into the END label); the numbers that do not
@@ -1046,8 +1190,218 @@ mod tests {
         assert!(Numeral::list_open(&s.ctx, ("arp_number", 0usize)), "a click on the CC number opens its list");
         // The list is an egui area, which sizes itself unseen on the frame it opens.
         let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
-        assert!(painted.iter().any(|t| t == "CC 0"), "the list shows CC 0: {painted:?}");
-        assert!(painted.iter().any(|t| t == "CC 127"), "the list shows CC 127: {painted:?}");
-        assert!(!painted.iter().any(|t| t == "C-1"), "a CC list shows no note names: {painted:?}");
+        assert!(painted.concat().contains("CC 0"), "the list shows CC 0: {painted:?}");
+        assert!(painted.concat().contains("CC 127"), "the list shows CC 127: {painted:?}");
+        assert!(!painted.concat().contains("C-1"), "a CC list shows no note names: {painted:?}");
+    }
+
+    /// The REC and TIE / REST buttons the last frame laid out.
+    fn rec_layout(s: &Screen) -> RecLayout {
+        s.ctx.data(|d| d.get_temp(Id::new(REC_LAYOUT))).expect("the page laid out its REC buttons")
+    }
+
+    /// The centre of step `col`'s number on the step-number row above the grid.
+    fn step_number_at(col: usize) -> Pos2 {
+        let grid = grid_of(content_rect());
+        let cw = grid.width() / ARP_STEPS as f32;
+        Pos2::new(grid.left() + (col as f32 + 0.5) * cw, grid.top() - 10.0)
+    }
+
+    fn sent_bytes(sent: &[NativeAction]) -> Vec<Vec<u8>> {
+        sent.iter()
+            .filter_map(|a| match a {
+                NativeAction::MidiRaw(bytes) => Some(bytes.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn real_rec_arms_and_waits_for_play() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::mode), Some(Mode::Real), "REAL REC arms the recorder");
+        assert!(st.rec_armed(), "the feed is armed");
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("WAITING FOR PLAY"), "stopped, it waits for play: {painted:?}");
+        assert!(painted.concat().contains("REAL REC"), "the button reads REAL REC");
+    }
+
+    #[test]
+    fn a_played_note_is_written_while_the_daw_plays() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        let ev = FeedEvent {
+            beat: Some(0.5),
+            playing: true,
+            bytes: [0x90, 62, 100],
+        };
+        // The writes a recorder makes for this note on the same pattern, sent through write_arp.
+        let writes = Recorder::new(Mode::Real).event(ev, &st.local.arp).writes;
+        let mut scratch = NativeUiState {
+            local: st.local.clone(),
+            ..NativeUiState::default()
+        };
+        let expected: Vec<Vec<u8>> = writes.iter().map(|&(field, v)| write_arp(&mut scratch, field, v)).collect();
+        assert!(!expected.is_empty(), "a note on a free pattern is written");
+        st.rec_in.events.push(ev);
+        st.rec_in.playing = true;
+        st.rec_in.beat = Some(0.5);
+        let (sent, _) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert_eq!(sent_bytes(&sent), expected, "the played note is sent as its recorded writes");
+        assert!(st.rec_in.events.is_empty(), "the events are consumed");
+        assert_eq!(st.local.arp.lines[0].steps, scratch.local.arp.lines[0].steps);
+    }
+
+    #[test]
+    fn the_two_rec_buttons_exclude_each_other() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let layout = rec_layout(&s);
+        arp_frame(&mut s, &mut st, &catalog, click(layout.step.center(), egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::mode), Some(Mode::Step));
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let layout = rec_layout(&s);
+        arp_frame(&mut s, &mut st, &catalog, click(layout.real.center(), egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::mode), Some(Mode::Real), "REAL REC turns STEP REC off");
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let layout = rec_layout(&s);
+        arp_frame(&mut s, &mut st, &catalog, click(layout.real.center(), egui::Modifiers::NONE));
+        assert!(st.arp_rec.is_none(), "a second click on the lit button turns it off");
+    }
+
+    #[test]
+    fn step_rec_shows_tie_and_rest_and_rest_moves_the_cursor() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let layout = rec_layout(&s);
+        arp_frame(&mut s, &mut st, &catalog, click(layout.step.center(), egui::Modifiers::NONE));
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("TIE") && painted.concat().contains("REST"), "TIE and REST are shown: {painted:?}");
+        assert!(!painted.concat().contains("BRUSH0"), "the brush values are replaced: {painted:?}");
+        let layout = rec_layout(&s);
+        arp_frame(&mut s, &mut st, &catalog, click(layout.rest.center(), egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::cursor), Some(1), "REST moves the cursor on");
+        arp_frame(&mut s, &mut st, &catalog, click(layout.tie.center(), egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::cursor), Some(2), "TIE moves the cursor on");
+    }
+
+    #[test]
+    fn a_click_on_a_step_number_moves_the_cursor() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let step = rec_layout(&s).step.center();
+        arp_frame(&mut s, &mut st, &catalog, click(step, egui::Modifiers::NONE));
+        arp_frame(&mut s, &mut st, &catalog, click(step_number_at(4), egui::Modifiers::NONE));
+        assert_eq!(st.arp_rec.as_ref().map(Recorder::cursor), Some(4), "step 5's number sets the cursor to step 5");
+    }
+
+    #[test]
+    fn a_patch_change_turns_recording_off() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        let mut incoming = st.local.clone();
+        incoming.patch_num = st.local.patch_num + 1;
+        st.sync_from_engine_at(Some(incoming), false, std::time::Instant::now());
+        assert!(st.arp_rec.is_none(), "the patch change turns recording off");
+        st.rec_in.events.push(FeedEvent {
+            beat: Some(0.5),
+            playing: true,
+            bytes: [0x90, 62, 100],
+        });
+        st.rec_in.playing = true;
+        let (sent, _) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(sent_bytes(&sent).is_empty(), "nothing is written into the new patch");
+    }
+
+    #[test]
+    fn leaving_the_page_turns_recording_off() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        assert!(st.arp_rec.is_some());
+        st.page = Page::Home;
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
+        let _ = s.frame_output(vec![], egui::Modifiers::NONE, |ui| {
+            let _ = crate::native_ui::draw(ui, screen, &mut st, Some(&catalog), false, false);
+        });
+        assert!(st.arp_rec.is_none(), "another page turns recording off");
+    }
+
+    #[test]
+    fn sixteen_lines_used_shows_when_full() {
+        let (mut st, catalog) = sample_state();
+        for (line, l) in st.local.arp.lines.iter_mut().enumerate() {
+            l.ctrl = false;
+            l.number = line as u8;
+            l.steps = [128; ARP_STEPS];
+        }
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        st.rec_in.events.push(FeedEvent {
+            beat: Some(0.5),
+            playing: true,
+            bytes: [0x90, 100, 100],
+        });
+        st.rec_in.playing = true;
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("16 LINES USED"), "a note with no free line says so: {painted:?}");
+        for _ in 0..50 {
+            arp_frame(&mut s, &mut st, &catalog, vec![]);
+        }
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(!painted.concat().contains("16 LINES USED"), "the notice clears after 2 s: {painted:?}");
+    }
+
+    #[test]
+    fn missed_events_show_their_count() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        st.rec_in.dropped = 3;
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("MISSED 3 EVENTS"), "the drops are counted: {painted:?}");
+    }
+
+    #[test]
+    fn no_host_position_shows_until_a_position_arrives() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        st.rec_in.events.push(FeedEvent {
+            beat: None,
+            playing: true,
+            bytes: [0x90, 62, 100],
+        });
+        st.rec_in.playing = true;
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("NO HOST POSITION"), "a playing note without a position says so: {painted:?}");
+        st.rec_in.events.push(FeedEvent {
+            beat: Some(1.0),
+            playing: true,
+            bytes: [0x80, 62, 0],
+        });
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(!painted.concat().contains("NO HOST POSITION"), "a position clears it: {painted:?}");
     }
 }
