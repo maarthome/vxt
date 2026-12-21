@@ -599,11 +599,10 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     feed_recorder(state, actions, now);
     let row_h = grid_rect.height() / ARP_LINES as f32;
     let arp = state.local.arp.clone();
-    let marker = match state.arp_rec.as_ref() {
-        Some(rec) if rec.mode() == Mode::Step => Some(rec.cursor()),
-        Some(rec) if rec.mode() == Mode::Real && state.rec_in.playing => state.rec_in.beat.map(|b| playhead_at(b, arp.grid, arp.end_point)),
-        _ => None,
-    };
+    let marker = step_marker(state);
+    if marker.is_some() && state.arp_rec.is_none() {
+        ctx.request_repaint();
+    }
     for row in 0..ARP_LINES {
         let line = ARP_LINES - 1 - row;
         draw_header(
@@ -938,6 +937,20 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
     }
 }
 
+/// The step column the grid marks: the STEP REC cursor, the REAL REC host playhead while the DAW
+/// plays, or, with no recording, the host playhead while the arp runs and DAW SYNC is on.
+fn step_marker(state: &NativeUiState) -> Option<usize> {
+    let arp = &state.local.arp;
+    match state.arp_rec.as_ref() {
+        Some(rec) if rec.mode() == Mode::Step => Some(rec.cursor()),
+        Some(rec) if rec.mode() == Mode::Real && state.rec_in.playing => state.rec_in.beat.map(|b| playhead_at(b, arp.grid, arp.end_point)),
+        None if state.local.arp_sw && state.rec_in.synced && state.rec_in.playing => {
+            state.rec_in.beat.map(|b| playhead_at(b, arp.grid, arp.end_point))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,6 +984,53 @@ mod tests {
                 assert!(centre + half <= label_left || centre - half >= label_left + end_w, "end {end} step {s}");
             }
         }
+    }
+
+    /// With the arp running and DAW SYNC on, the marker follows the host beat: grid 3 is a quarter
+    /// beat, so beat 2.6 is inside step 10 (2.6 / 0.25 = 10.4) of a 16-step arp.
+    #[test]
+    fn playback_marker_follows_the_host_when_synced() {
+        let (mut st, _) = sample_state();
+        st.local.arp_sw = true;
+        st.local.arp.grid = 3;
+        st.local.arp.end_point = 15;
+        st.rec_in.synced = true;
+        st.rec_in.playing = true;
+        st.rec_in.beat = Some(2.6);
+        let expected = playhead_at(2.6, 3, 15);
+        assert_eq!(step_marker(&st), Some(expected));
+        assert_eq!(step_marker(&st), Some(10));
+    }
+
+    #[test]
+    fn no_playback_marker_when_stopped_unsynced_or_arp_off() {
+        let (mut st, _) = sample_state();
+        st.local.arp.grid = 3;
+        st.local.arp.end_point = 15;
+        st.rec_in.beat = Some(2.6);
+        st.local.arp_sw = true;
+        st.rec_in.synced = true;
+        st.rec_in.playing = false;
+        assert_eq!(step_marker(&st), None, "stopped");
+        st.rec_in.playing = true;
+        st.rec_in.synced = false;
+        assert_eq!(step_marker(&st), None, "not synced");
+        st.rec_in.synced = true;
+        st.local.arp_sw = false;
+        assert_eq!(step_marker(&st), None, "arp off");
+    }
+
+    #[test]
+    fn step_rec_cursor_wins_over_playback() {
+        let (mut st, _) = sample_state();
+        st.local.arp_sw = true;
+        st.local.arp.grid = 3;
+        st.local.arp.end_point = 15;
+        st.rec_in.synced = true;
+        st.rec_in.playing = true;
+        st.rec_in.beat = Some(2.6);
+        st.arp_rec = Some(Recorder::new(Mode::Step));
+        assert_eq!(step_marker(&st), Some(0));
     }
 
     #[test]

@@ -291,6 +291,8 @@ pub(crate) struct RecInput {
     pub events: Vec<FeedEvent>,
     pub playing: bool,
     pub beat: Option<f64>,
+    /// DAW SYNC is on: the XT's arp follows the host position.
+    pub synced: bool,
     pub dropped: u64,
 }
 

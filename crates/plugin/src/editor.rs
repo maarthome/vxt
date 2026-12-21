@@ -393,6 +393,7 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     state.hub.record.drain(&mut state.native_ui.rec_in.events);
     state.native_ui.rec_in.playing = state.hub.record.playing();
     state.native_ui.rec_in.beat = state.hub.record.beat();
+    state.native_ui.rec_in.synced = daw_sync_on(&state.params);
     state.native_ui.rec_in.dropped = state.hub.record.dropped();
     if state.card != CardMode::VSynth {
         let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
