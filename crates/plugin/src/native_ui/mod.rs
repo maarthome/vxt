@@ -279,6 +279,9 @@ pub(crate) struct RecTrack {
     last_beat: Option<f64>,
     full_at: Option<f64>,
     no_position: bool,
+    /// The recorder wrote something since the ARP page was entered (cleared on leaving it or on a
+    /// patch change).
+    recorded: bool,
 }
 
 /// The record feed as the editor reads it each frame: the events drained since the last frame, the
@@ -407,6 +410,7 @@ impl NativeUiState {
             // old one is void, and a recording stops rather than write into the new patch.
             self.random.forget();
             self.arp_rec = None;
+            self.rec.recorded = false;
         }
         if self.awaited_patch_at(now).is_some_and(|loading| st.patch_num != loading) {
             // The selected patch is still loading: the engine's old state is not adopted.
@@ -605,6 +609,7 @@ pub fn draw(
     // Leaving the ARP page, or opening SETUP over it, ends the recording; events not read then go.
     if state.page != Page::Arp {
         state.arp_rec = None;
+        state.rec.recorded = false;
     }
     if state.page != Page::Arp || setup {
         state.rec_in.events.clear();

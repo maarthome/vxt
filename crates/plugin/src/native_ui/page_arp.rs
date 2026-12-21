@@ -665,6 +665,16 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         let color = if live { theme::ACCENT } else { theme::INK };
         let _ = paint_tracked(&painter, Pos2::new(x0, grid_rect.top() - 12.0), Align2::LEFT_CENTER, &text, Type::SUBLABEL, color);
     }
+    if let Some(text) = motif_hint(state) {
+        let _ = paint_tracked(
+            &painter,
+            Pos2::new(x0, (top + BRUSH_Y + 30.0 + grid_rect.top() - 12.0) * 0.5),
+            Align2::LEFT_CENTER,
+            &text,
+            Type::SUBLABEL,
+            theme::INK_SEC,
+        );
+    }
     if let Some((row, col)) = out.hovered {
         let line = ARP_LINES - 1 - row;
         let l = &arp.lines[line];
@@ -691,6 +701,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
 /// Writes one recorder call's result through `apply_arp`, in order, and notes what it reports.
 fn apply_recorded(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, out: Recorded, now: f64) {
+    if !out.writes.is_empty() {
+        state.rec.recorded = true;
+    }
     for (field, value) in out.writes {
         apply_arp(state, actions, field, value);
     }
@@ -700,6 +713,20 @@ fn apply_recorded(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, ou
     if out.no_position {
         state.rec.no_position = true;
     }
+}
+
+/// The hint under the brush row when the pattern will not play what was recorded: the motif is
+/// neither RHYTHM nor PHRASE, and either a recording is on or the recorder wrote something since
+/// the page was entered.
+fn motif_hint(state: &NativeUiState) -> Option<String> {
+    let m = state.local.arp.motif.min(7);
+    if m == 5 || m == 6 {
+        return None;
+    }
+    if state.arp_rec.is_none() && !state.rec.recorded {
+        return None;
+    }
+    Some(format!("MOTIF {} PLAYS THE KEYS YOU HOLD. SET RHYTHM OR PHRASE TO HEAR THE RECORDED NOTES.", MOTIFS[usize::from(m)]))
 }
 
 /// Feeds the recorder the notes and controllers the editor drained this frame, and ends the held
@@ -1421,5 +1448,90 @@ mod tests {
         });
         let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
         assert!(!painted.concat().contains("NO HOST POSITION"), "a position clears it: {painted:?}");
+    }
+
+    const MOTIF_HINT: &str = "PLAYS THE KEYS YOU HOLD";
+
+    #[test]
+    fn motif_hint_shows_while_recording_with_a_key_motif() {
+        let (mut st, catalog) = sample_state();
+        st.local.arp.motif = 0;
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains("MOTIF UP PLAYS THE KEYS YOU HOLD"), "UP plays the keys while recording: {painted:?}");
+    }
+
+    #[test]
+    fn no_motif_hint_with_rhythm_or_phrase() {
+        for motif in [5u8, 6] {
+            let (mut st, catalog) = sample_state();
+            st.local.arp.motif = motif;
+            let mut s = Screen::new();
+            arp_frame(&mut s, &mut st, &catalog, vec![]);
+            let at = rec_layout(&s).real.center();
+            arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+            let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+            assert!(!painted.concat().contains(MOTIF_HINT), "motif {motif} plays the recording: {painted:?}");
+        }
+    }
+
+    #[test]
+    fn no_motif_hint_without_recording() {
+        let (mut st, catalog) = sample_state();
+        st.local.arp.motif = 0;
+        let mut s = Screen::new();
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(!painted.concat().contains(MOTIF_HINT), "no recording, no hint: {painted:?}");
+    }
+
+    #[test]
+    fn motif_hint_stays_after_rec_off_when_something_was_recorded() {
+        let (mut st, catalog) = sample_state();
+        st.local.arp.motif = 0;
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        st.rec_in.events.push(FeedEvent {
+            beat: Some(0.5),
+            playing: true,
+            bytes: [0x90, 62, 100],
+        });
+        st.rec_in.playing = true;
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        // An idle frame between the two clicks, so the second reads as a new click on the lit button.
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        assert!(st.arp_rec.is_none(), "the second click turns REAL REC off");
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.concat().contains(MOTIF_HINT), "the recorded notes stay explained after REC is off: {painted:?}");
+
+        st.page = Page::Home;
+        let screen = Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS);
+        let _ = s.frame_output(vec![], egui::Modifiers::NONE, |ui| {
+            let _ = crate::native_ui::draw(ui, screen, &mut st, Some(&catalog), false, false);
+        });
+        st.page = Page::Arp;
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(!painted.concat().contains(MOTIF_HINT), "leaving the page clears the hint: {painted:?}");
+    }
+
+    #[test]
+    fn rec_off_with_nothing_recorded_drops_the_hint() {
+        let (mut st, catalog) = sample_state();
+        st.local.arp.motif = 0;
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = rec_layout(&s).real.center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(!painted.concat().contains(MOTIF_HINT), "nothing was recorded, so no hint: {painted:?}");
     }
 }
