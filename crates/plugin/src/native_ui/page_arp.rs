@@ -500,7 +500,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
         apply_arp(state, actions, ArpField::ShuffleRes, i as i32);
     }
 
-    // Brush row: the brush, the hover readout, CLEAR LINE and CLEAR ALL.
+    // Brush row: the brush (TIE and REST while STEP REC is on), REAL REC, STEP REC, CLEAR LINE and
+    // CLEAR ALL.
     let brush: Brush = ctx.data(|d| d.get_temp(Id::new(BRUSH))).unwrap_or(Brush::Value(127));
     let brush_sel = match brush {
         Brush::Tie => 5,
@@ -594,8 +595,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
     if state.arp_rec.is_some() {
         ctx.request_repaint();
-        feed_recorder(state, actions, now);
     }
+    feed_recorder(state, actions, now);
     let row_h = grid_rect.height() / ARP_LINES as f32;
     let arp = state.local.arp.clone();
     let marker = match state.arp_rec.as_ref() {
@@ -675,9 +676,11 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             ArpStep::Cc(c) => format!("VALUE {c}"),
         };
         let text = format!("LINE {}  {}  STEP {}  {}", line + 1, what, col + 1, value);
+        // Between the brush row's rule and the step numbers, right-aligned to the grid: the brush row
+        // holds the REC buttons.
         let _ = paint_tracked(
             &painter,
-            Pos2::new(clr_right - 2.0 * CLEAR_W - 48.0, top + BRUSH_Y),
+            Pos2::new(rect.right(), (top + BRUSH_Y + 30.0 + grid_rect.top() - 12.0) * 0.5),
             Align2::RIGHT_CENTER,
             &text,
             Type::SUBLABEL,
@@ -703,6 +706,9 @@ fn apply_recorded(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, ou
 /// Real Rec notes when the DAW stops (at its last beat).
 fn feed_recorder(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, now: f64) {
     let Some(mut rec) = state.arp_rec.take() else {
+        // Nothing records: events drained in the frame recording ended go, so arming again later
+        // cannot replay them.
+        state.rec_in.events.clear();
         return;
     };
     for ev in std::mem::take(&mut state.rec_in.events) {
@@ -1303,6 +1309,18 @@ mod tests {
         arp_frame(&mut s, &mut st, &catalog, click(step, egui::Modifiers::NONE));
         arp_frame(&mut s, &mut st, &catalog, click(step_number_at(4), egui::Modifiers::NONE));
         assert_eq!(st.arp_rec.as_ref().map(Recorder::cursor), Some(4), "step 5's number sets the cursor to step 5");
+    }
+
+    #[test]
+    fn events_left_when_recording_ends_are_not_replayed() {
+        let (mut st, catalog) = sample_state();
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        st.rec_in.events.push(FeedEvent { beat: Some(0.5), playing: true, bytes: [0x90, 62, 100] });
+        st.rec_in.playing = true;
+        let (sent, _) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(sent.is_empty(), "nothing records: {sent:?}");
+        assert!(st.rec_in.events.is_empty(), "the stale event is gone");
     }
 
     #[test]
