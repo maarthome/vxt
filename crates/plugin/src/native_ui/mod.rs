@@ -20,6 +20,7 @@ pub mod kit;
 mod matrix_labels;
 mod page_amp;
 pub(crate) mod page_analyzer;
+mod arp_record;
 mod page_arp;
 pub(crate) mod page_filter;
 mod page_fx;
