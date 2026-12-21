@@ -29,6 +29,7 @@ pub mod native_ui;
 #[cfg(feature = "profiling")]
 mod perf;
 mod preset;
+mod record_feed;
 mod settings;
 mod skin;
 mod state;
@@ -574,6 +575,12 @@ impl<K: Kind> Plugin for Vxt<K> {
         // start of this block. Nothing is dropped here: the relay keeps what the engine refuses.
         let to_engine = ENGINE_RATE / self.sample_rate;
         self.prepare_clock(context.transport(), buffer.samples(), t0);
+        // The host position and tempo at the start of the block, for the record feed's beats.
+        let (playing, pos_beats, tempo) = {
+            let transport = context.transport();
+            (transport.playing, transport.pos_beats(), transport.tempo)
+        };
+        self.hub.record.block(playing, pos_beats);
         // The pre-buffer stays back while the transport plays or external input is in use (see
         // `SavedState::boost_hold`): the engine then raises none for a capture, even one already waiting.
         let held = self.hub.saved.boost_hold().is_some();
@@ -594,6 +601,10 @@ impl<K: Kind> Plugin for Vxt<K> {
             if let Some((bytes, len)) = midi::encode(&event) {
                 let offset = (f64::from(event.timing()) * to_engine) as u64;
                 self.relay.push(offset, bytes, len);
+                if self.hub.record.armed() {
+                    let beat = crate::record_feed::event_beat(pos_beats, tempo, event.timing(), self.sample_rate);
+                    self.hub.record.push(beat, bytes);
+                }
                 // A program change, a bank select, a controller or `SysEx` is logged as a change to
                 // capture; notes only say the synth plays. Atomics only; captures run elsewhere.
                 self.hub.saved.note_midi(&bytes[..len]);
