@@ -296,6 +296,24 @@ impl Default for NativeUiState {
 /// the wait must end on its own.
 const PATCH_LOAD_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long after an edit the engine's state is kept out, so a readback that predates the edit does
+/// not move the control back.
+const EDIT_SETTLE: Duration = Duration::from_millis(350);
+
+/// How long a held pointer button extends that wait. Bounded: a host that never reports the release
+/// must not freeze the page.
+const HELD_EDIT_GUARD: Duration = Duration::from_secs(3);
+
+/// Whether the engine's state may replace the page: no edit since `last_edit`'s time is fresh enough
+/// to keep. A held pointer guards only an edit it made recently, since a host that loses the
+/// button's release (VCV Rack does) would otherwise keep every later state out.
+pub(crate) fn edit_settled(last_edit: Option<Instant>, pointer_down: bool, now: Instant) -> bool {
+    last_edit.is_none_or(|t| {
+        let age = now.saturating_duration_since(t);
+        age > EDIT_SETTLE && !(pointer_down && age < HELD_EDIT_GUARD)
+    })
+}
+
 impl NativeUiState {
     /// The patch still awaited at `now`: a selection stops being awaited after [`PATCH_LOAD_TIMEOUT`].
     fn awaited_patch_at(&self, now: Instant) -> Option<u16> {
@@ -333,8 +351,8 @@ impl NativeUiState {
         self.random.forget();
     }
 
-    /// Pull a fresh `SynthState` from the engine unless the user is holding a pointer button or
-    /// just dragged a control (< 350 ms ago).
+    /// Pull a fresh `SynthState` from the engine unless the user just edited a control (less than
+    /// [`EDIT_SETTLE`] ago, or less than [`HELD_EDIT_GUARD`] ago with a pointer button still held).
     pub fn sync_from_engine(&mut self, incoming: Option<SynthState>, pointer_down: bool) {
         self.sync_from_engine_at(incoming, pointer_down, Instant::now());
     }
@@ -365,7 +383,7 @@ impl NativeUiState {
             return;
         }
         let patch_changed = !self.has_state || st.patch_num != self.local.patch_num;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        let settled = edit_settled(self.last_local_edit, pointer_down, now);
         if patch_changed || arrived {
             self.follow();
         }
@@ -375,7 +393,9 @@ impl NativeUiState {
         {
             *reference = Some(st.clone());
         }
-        if patch_changed || settled {
+        // A patch the user picked replaces the page whatever the pointer does: the click that picked
+        // it is no drag to protect.
+        if patch_changed || arrived || settled {
             self.engine_generation = st.generation;
             self.local = st;
             self.has_state = true;
@@ -1209,6 +1229,52 @@ pub(crate) mod tests {
         st.emit(&mut actions, vec![0xF0, 0xF7]);
         st.sync_from_engine_at(Some(patch(4, 2, 60)), false, now);
         assert_eq!(st.stored(), &patch(4, 2, 60));
+    }
+
+    /// A patch picked while the host still reports the pointer down (VCV Rack loses the release) is
+    /// adopted when it arrives.
+    #[test]
+    fn a_picked_patch_is_adopted_with_the_pointer_down() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        for (n, generation, level) in [(4, 2, 60), (5, 3, 40), (6, 4, 20)] {
+            st.select_patch_at(&mut actions, n, None, now);
+            st.sync_from_engine_at(Some(patch(n, generation, level)), true, now);
+            assert_eq!(st.local, patch(n, generation, level), "patch {n} is adopted");
+            assert_eq!(st.engine_generation, generation);
+        }
+    }
+
+    /// A held pointer keeps the engine's state out only for a while after an edit, and not at all
+    /// without one.
+    #[test]
+    fn a_held_pointer_guards_a_recent_edit_only() {
+        let patch = |generation: u64, level: u8| {
+            let mut st = SynthState { patch_num: 3, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(patch(1, 100)), true, t);
+        st.sync_from_engine_at(Some(patch(2, 90)), true, t);
+        assert_eq!(st.local.zones[0].tva_level, 90, "no edit to guard");
+
+        st.last_local_edit = Some(t);
+        st.sync_from_engine_at(Some(patch(3, 80)), true, t + Duration::from_secs(1));
+        assert_eq!(st.local.zones[0].tva_level, 90, "a held drag keeps its value");
+        st.sync_from_engine_at(Some(patch(4, 70)), false, t + Duration::from_millis(200));
+        assert_eq!(st.local.zones[0].tva_level, 90, "a fresh edit keeps its value");
+        st.sync_from_engine_at(Some(patch(5, 60)), true, t + HELD_EDIT_GUARD + Duration::from_millis(1));
+        assert_eq!(st.local.zones[0].tva_level, 60, "a stuck pointer stops guarding");
     }
 
     /// The engine changes a value after the user set it (a hardware knob). Setting it to the same

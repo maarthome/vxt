@@ -25,7 +25,7 @@ pub mod vc1;
 pub mod vc2;
 pub(crate) mod random;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
@@ -197,9 +197,9 @@ impl CardUiState {
         self.model
     }
 
-    /// Take a newer image from the engine, unless the pointer is held or a local edit is under
-    /// 350 ms old (the engine's copy may not have the edit yet). A first image, or one of another
-    /// card, is always taken.
+    /// Take a newer image from the engine, unless a local edit is still fresh (see
+    /// [`super::edit_settled`]): the engine's copy may not have it yet. A first image, or one of
+    /// another card, is always taken.
     pub fn sync_from_engine(&mut self, incoming: Option<CardImage>, pointer_down: bool) {
         self.sync_from_engine_at(incoming, pointer_down, Instant::now());
     }
@@ -217,7 +217,7 @@ impl CardUiState {
             return;
         }
         let first = self.model != Some(model) || !self.has_state;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        let settled = super::edit_settled(self.last_local_edit, pointer_down, now);
         if !(first || settled) {
             return;
         }
@@ -462,6 +462,7 @@ pub(crate) fn sample_names(model: Model) -> PatchNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn shows_write_notes_words_and_signs() {
@@ -494,6 +495,35 @@ mod tests {
         st.set(&mut actions, 5 * 128 + 0x0C, 1);
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(bytes, &vec![0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x05, 0x0C, 0x01, 0x5E, 0xF7]);
+    }
+
+    /// A pointer the host reports held after its release was lost does not keep the engine's images
+    /// out for good.
+    #[test]
+    fn a_stuck_pointer_does_not_freeze_the_card_page() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(image(1, 10)), true, t);
+        st.sync_from_engine_at(Some(image(2, 20)), true, t);
+        assert_eq!(st.value(&level), 20, "no edit to guard");
+
+        let mut actions = Vec::new();
+        st.set(&mut actions, 128, 15);
+        st.sync_from_engine_at(Some(image(3, 30)), true, Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.value(&level), 15, "a held drag keeps its value");
+        st.sync_from_engine_at(Some(image(4, 40)), true, Instant::now() + Duration::from_secs(4));
+        assert_eq!(st.value(&level), 40, "a stuck pointer stops guarding");
     }
 
     /// The reference is the image a program loaded with: the first image, and the images the engine
