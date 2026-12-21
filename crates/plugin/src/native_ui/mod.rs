@@ -1603,6 +1603,15 @@ pub(crate) mod tests {
             write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
         }
 
+        // The ARP page with line 4's note list open, then with line 6's CC list open.
+        set_view(&mut ui_state, Page::Arp, OscSel::One, CosmSel::One);
+        for (name, line) in [("arp_note_list", 3_usize), ("arp_cc_list", 5)] {
+            zerosize_ui::Numeral::set_list_open(&ctx, ("arp_number", line), true);
+            let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+            write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
+            zerosize_ui::Numeral::set_list_open(&ctx, ("arp_number", line), false);
+        }
+
         // The analyzer's 1/3-octave tab, on the full screen.
         set_view(&mut ui_state, Page::Analyzer, OscSel::One, CosmSel::One);
         ui_state.analyzer_page.tab = page_analyzer::Tab::Thirds;
