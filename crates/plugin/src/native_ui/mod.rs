@@ -20,6 +20,8 @@ pub mod kit;
 mod matrix_labels;
 mod page_amp;
 pub(crate) mod page_analyzer;
+mod arp_record;
+mod page_arp;
 pub(crate) mod page_filter;
 mod page_fx;
 mod page_home;
@@ -41,6 +43,7 @@ use vxt_engine::synth_state::{
 };
 
 use crate::controller::ControllerEdit;
+use crate::record_feed::FeedEvent;
 use crate::gain::{self, Gain, GainEdit};
 
 use crate::analyzer::analysis::Analyzer;
@@ -57,11 +60,12 @@ pub enum Page {
     Amp,
     Fx,
     Matrix,
+    Arp,
     Analyzer,
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Analyzer];
+    pub const ALL: [Self; 9] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix, Self::Arp, Self::Analyzer];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -73,6 +77,7 @@ impl Page {
             Self::Amp => "AMP",
             Self::Fx => "FX",
             Self::Matrix => "MATRIX",
+            Self::Arp => "ARP",
             Self::Analyzer => "ANALYZER",
         }
     }
@@ -257,6 +262,38 @@ pub struct NativeUiState {
     pub(crate) analyzer: Analyzer,
     /// The HD ANALYZER page's own state: its spectrum tab and whether it follows the output.
     pub(crate) analyzer_page: PageState,
+    /// The ARP page's recording, while REAL REC or STEP REC is on.
+    arp_rec: Option<arp_record::Recorder>,
+    /// What the editor drained from the record feed this frame. See [`RecInput`].
+    pub(crate) rec_in: RecInput,
+    /// What the recording has seen so far (see [`RecTrack`]).
+    rec: RecTrack,
+}
+
+/// What the ARP recording has seen: whether the DAW was playing at the last recording frame and the
+/// last beat it reported, when the last recorded note found no free line (seconds), and whether the
+/// last playing note had no host position.
+#[derive(Debug, Default)]
+pub(crate) struct RecTrack {
+    was_playing: bool,
+    last_beat: Option<f64>,
+    full_at: Option<f64>,
+    no_position: bool,
+    /// The recorder wrote something since the ARP page was entered (cleared on leaving it or on a
+    /// patch change).
+    recorded: bool,
+}
+
+/// The record feed as the editor reads it each frame: the events drained since the last frame, the
+/// DAW's playing flag and beat, and the events the feed dropped while the editor fell behind.
+#[derive(Debug, Default)]
+pub(crate) struct RecInput {
+    pub events: Vec<FeedEvent>,
+    pub playing: bool,
+    pub beat: Option<f64>,
+    /// DAW SYNC is on: the XT's arp follows the host position.
+    pub synced: bool,
+    pub dropped: u64,
 }
 
 impl Default for NativeUiState {
@@ -284,6 +321,9 @@ impl Default for NativeUiState {
             random: random_run::RandomRun::default(),
             analyzer: Analyzer::new(),
             analyzer_page: PageState::default(),
+            arp_rec: None,
+            rec_in: RecInput::default(),
+            rec: RecTrack::default(),
         }
     }
 }
@@ -292,6 +332,24 @@ impl Default for NativeUiState {
 /// engine publishes no state when a selection leaves it unchanged (e.g. 1 → 2 → 1 before it loads), so
 /// the wait must end on its own.
 const PATCH_LOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long after an edit the engine's state is kept out, so a readback that predates the edit does
+/// not move the control back.
+const EDIT_SETTLE: Duration = Duration::from_millis(350);
+
+/// How long a held pointer button extends that wait. Bounded: a host that never reports the release
+/// must not freeze the page.
+const HELD_EDIT_GUARD: Duration = Duration::from_secs(3);
+
+/// Whether the engine's state may replace the page: no edit since `last_edit`'s time is fresh enough
+/// to keep. A held pointer guards only an edit it made recently, since a host that loses the
+/// button's release (VCV Rack does) would otherwise keep every later state out.
+pub(crate) fn edit_settled(last_edit: Option<Instant>, pointer_down: bool, now: Instant) -> bool {
+    last_edit.is_none_or(|t| {
+        let age = now.saturating_duration_since(t);
+        age > EDIT_SETTLE && !(pointer_down && age < HELD_EDIT_GUARD)
+    })
+}
 
 impl NativeUiState {
     /// The patch still awaited at `now`: a selection stops being awaited after [`PATCH_LOAD_TIMEOUT`].
@@ -328,10 +386,18 @@ impl NativeUiState {
         // A run or undo snapshot belongs to the engine that is going away: drop both (and release
         // the mute a run was holding).
         self.random.forget();
+        self.arp_rec = None;
+        self.rec_in = RecInput::default();
+        self.rec = RecTrack::default();
     }
 
-    /// Pull a fresh `SynthState` from the engine unless the user is holding a pointer button or
-    /// just dragged a control (< 350 ms ago).
+    /// Whether the ARP page is recording (REAL REC or STEP REC on): the editor arms the record feed.
+    pub(crate) fn rec_armed(&self) -> bool {
+        self.arp_rec.is_some()
+    }
+
+    /// Pull a fresh `SynthState` from the engine unless the user just edited a control (less than
+    /// [`EDIT_SETTLE`] ago, or less than [`HELD_EDIT_GUARD`] ago with a pointer button still held).
     pub fn sync_from_engine(&mut self, incoming: Option<SynthState>, pointer_down: bool) {
         self.sync_from_engine_at(incoming, pointer_down, Instant::now());
     }
@@ -343,8 +409,10 @@ impl NativeUiState {
         };
         if st.patch_num != self.local.patch_num {
             // Another patch was loaded (by the front panel or another host): a roll or undo for the
-            // old one is void.
+            // old one is void, and a recording stops rather than write into the new patch.
             self.random.forget();
+            self.arp_rec = None;
+            self.rec.recorded = false;
         }
         if self.awaited_patch_at(now).is_some_and(|loading| st.patch_num != loading) {
             // The selected patch is still loading: the engine's old state is not adopted.
@@ -362,7 +430,7 @@ impl NativeUiState {
             return;
         }
         let patch_changed = !self.has_state || st.patch_num != self.local.patch_num;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        let settled = edit_settled(self.last_local_edit, pointer_down, now);
         if patch_changed || arrived {
             self.follow();
         }
@@ -372,7 +440,9 @@ impl NativeUiState {
         {
             *reference = Some(st.clone());
         }
-        if patch_changed || settled {
+        // A patch the user picked replaces the page whatever the pointer does: the click that picked
+        // it is no drag to protect.
+        if patch_changed || arrived || settled {
             self.engine_generation = st.generation;
             self.local = st;
             self.has_state = true;
@@ -480,24 +550,23 @@ pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEV
 pub(crate) const SYSTEM_KEY_WIDTHS: [f32; 3] = [56.0, 40.0, 40.0];
 pub(crate) const SYSTEM_KEYS_W: f32 = SYSTEM_KEY_WIDTHS[0] + SYSTEM_KEY_WIDTHS[1] + SYSTEM_KEY_WIDTHS[2];
 
-/// The navigation item of SETUP: the ninth, after the editor's eight pages.
-pub(crate) const SETUP_ITEM: usize = 8;
 /// The label of SETUP in a navigation line.
 pub(crate) const SETUP_LABEL: &str = "SETUP";
 
-/// The labels of a navigation line: the editor's eight pages, then SETUP.
+/// The labels of a navigation line: the editor's pages, then SETUP.
 #[must_use]
-pub(crate) fn nav_labels(pages: &[&'static str; 8]) -> [&'static str; 9] {
-    let mut labels = [SETUP_LABEL; 9];
-    labels[..8].copy_from_slice(pages);
+pub(crate) fn nav_labels(pages: &[&'static str]) -> Vec<&'static str> {
+    let mut labels = pages.to_vec();
+    labels.push(SETUP_LABEL);
     labels
 }
 
-/// What a click on navigation item `item` does while SETUP is `setup` open: the page it selects (none
-/// for SETUP) and the SETUP action it sends. A page leaves SETUP when it is open; SETUP opens it.
+/// What a click on navigation item `item` of a line of `pages` pages (SETUP is the item after them)
+/// does while SETUP is `setup` open: the page it selects (none for SETUP) and the SETUP action it
+/// sends. A page leaves SETUP when it is open; SETUP opens it.
 #[must_use]
-pub(crate) fn nav_click(item: usize, setup: bool) -> (Option<usize>, Option<NativeAction>) {
-    if item == SETUP_ITEM {
+pub(crate) fn nav_click(item: usize, pages: usize, setup: bool) -> (Option<usize>, Option<NativeAction>) {
+    if item == pages {
         (None, Some(NativeAction::SetSetup(true)))
     } else {
         (Some(item), setup.then_some(NativeAction::SetSetup(false)))
@@ -511,15 +580,15 @@ pub(crate) fn nav_line_with_setup(
     ui: &mut egui::Ui,
     id: &str,
     rect: Rect,
-    pages: &[&'static str; 8],
+    pages: &[&'static str],
     page: usize,
     setup: bool,
     actions: &mut Vec<NativeAction>,
 ) -> Option<usize> {
     let labels = nav_labels(pages);
-    let active = if setup { SETUP_ITEM } else { page };
+    let active = if setup { pages.len() } else { page };
     let item = kit::nav_line(ui, id, rect, &labels, active)?;
-    let (page, action) = nav_click(item, setup);
+    let (page, action) = nav_click(item, pages.len(), setup);
     actions.extend(action);
     page
 }
@@ -539,6 +608,14 @@ pub fn draw(
 ) -> (Vec<NativeAction>, Rect) {
     let mut actions = Vec::new();
     state.tick(&mut actions, Instant::now());
+    // Leaving the ARP page, or opening SETUP over it, ends the recording; events not read then go.
+    if state.page != Page::Arp {
+        state.arp_rec = None;
+        state.rec.recorded = false;
+    }
+    if state.page != Page::Arp || setup {
+        state.rec_in.events.clear();
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen_rect));
     child.set_clip_rect(screen_rect);
 
@@ -570,6 +647,7 @@ pub fn draw(
             Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
             Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
+            Page::Arp => page_arp::draw(&mut child, content, state, catalog, &mut actions),
             Page::Analyzer => page_analyzer::draw(&mut child, content, &mut state.analyzer, &mut state.analyzer_page),
         }
 
@@ -1000,7 +1078,7 @@ fn set_tempo(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, raw: i3
     }
 }
 
-/// Navigation line: the eight pages and SETUP spread across the bottom at the body margins (see
+/// Navigation line: the pages and SETUP spread across the bottom at the body margins (see
 /// `kit::nav_line`).
 fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, setup: bool, actions: &mut Vec<NativeAction>) {
     let pages = Page::ALL.map(Page::label);
@@ -1018,6 +1096,60 @@ pub(crate) mod tests {
     use nih_plug_egui::egui::{Event, Modifiers};
     use crate::native_ui::typed::{self, harness::{Screen, click, enter, text}};
     use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
+
+    /// The ARP page's sample pattern: 16 steps, UP&DOWN motif, with notes, ties and a CC 74 ramp.
+    fn sample_arp() -> vxt_engine::synth_state::ArpState {
+        use vxt_engine::synth_state::{ARP_LINES, ARP_STEPS, ArpLine, ArpState, ArpStep};
+        let mut lines: [ArpLine; ARP_LINES] =
+            std::array::from_fn(|_| ArpLine { ctrl: false, number: 60, steps: [0; ARP_STEPS] });
+        let mut put = |l: usize, s: usize, step: ArpStep| lines[l].steps[s - 1] = step.encode();
+        // Line 1: C3 on the beats, and past the end point.
+        for s in [1, 5, 9, 13, 17, 21, 25, 29] {
+            put(0, s, ArpStep::Velocity(120));
+        }
+        // Line 2: E3 off-beats with a tie.
+        for (s, v) in [(3, 88), (7, 96), (11, 84), (15, 100)] {
+            put(1, s, ArpStep::Velocity(v));
+        }
+        put(1, 8, ArpStep::Tie);
+        // Line 3: G3 sixteenths.
+        for (s, v) in [(2, 70), (4, 104), (6, 64), (10, 112), (12, 76), (14, 92), (19, 80), (23, 80)] {
+            put(2, s, ArpStep::Velocity(v));
+        }
+        // Line 4: C4 held over three steps, and two.
+        put(3, 1, ArpStep::Velocity(110));
+        put(3, 2, ArpStep::Tie);
+        put(3, 3, ArpStep::Tie);
+        put(3, 9, ArpStep::Velocity(100));
+        put(3, 10, ArpStep::Tie);
+        // Line 5: D#4 accents.
+        put(4, 6, ArpStep::Velocity(127));
+        put(4, 14, ArpStep::Velocity(90));
+        // Line 6: CTRL CC 74 ramp, starting at CC 0.
+        for s in 1..=16 {
+            put(5, s, ArpStep::Cc(((s - 1) * 8).min(127) as u8));
+        }
+        // Line 7: G4 quarter pulses, quiet.
+        for s in [4, 8, 12, 16] {
+            put(6, s, ArpStep::Velocity(48));
+        }
+        let numbers = [48, 52, 55, 60, 63, 74, 67];
+        for (line, number) in lines.iter_mut().zip(numbers) {
+            line.number = number;
+        }
+        lines[5].ctrl = true;
+        ArpState {
+            motif: 2,
+            duration: 100,
+            shuffle_rate: 50,
+            shuffle_res: 0,
+            kbd_velo: 0,
+            octave_range: 0,
+            grid: 3,
+            end_point: 15,
+            lines,
+        }
+    }
 
     pub(crate) fn sample_state() -> (NativeUiState, SynthCatalog) {
         let mut st = NativeUiState { has_state: true, ..NativeUiState::default() };
@@ -1068,6 +1200,8 @@ pub(crate) mod tests {
         z.tva_env = vxt_engine::synth_state::EnvState { attack: 14, decay: 62, sustain: 94, release: 52 };
         st.local.matrix = sample_matrix();
         st.engine.controllers = [64, 0, 90, 40, 0];
+        st.local.arp_sw = true;
+        st.local.arp = sample_arp();
 
         let catalog = SynthCatalog {
             patches: (0..512u16)
@@ -1152,6 +1286,52 @@ pub(crate) mod tests {
         assert_eq!(st.stored(), &patch(4, 2, 60));
     }
 
+    /// A patch picked while the host still reports the pointer down (VCV Rack loses the release) is
+    /// adopted when it arrives.
+    #[test]
+    fn a_picked_patch_is_adopted_with_the_pointer_down() {
+        let patch = |patch_num: u16, generation: u64, level: u8| {
+            let mut st = SynthState { patch_num, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        st.sync_from_engine(Some(patch(3, 1, 100)), false);
+        let now = Instant::now();
+        let mut actions = Vec::new();
+        st.emit(&mut actions, vec![0xF0, 0xF7]);
+        for (n, generation, level) in [(4, 2, 60), (5, 3, 40), (6, 4, 20)] {
+            st.select_patch_at(&mut actions, n, None, now);
+            st.sync_from_engine_at(Some(patch(n, generation, level)), true, now);
+            assert_eq!(st.local, patch(n, generation, level), "patch {n} is adopted");
+            assert_eq!(st.engine_generation, generation);
+        }
+    }
+
+    /// A held pointer keeps the engine's state out only for a while after an edit, and not at all
+    /// without one.
+    #[test]
+    fn a_held_pointer_guards_a_recent_edit_only() {
+        let patch = |generation: u64, level: u8| {
+            let mut st = SynthState { patch_num: 3, generation, ..SynthState::default() };
+            st.zones[0].tva_level = level;
+            st
+        };
+        let mut st = NativeUiState::default();
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(patch(1, 100)), true, t);
+        st.sync_from_engine_at(Some(patch(2, 90)), true, t);
+        assert_eq!(st.local.zones[0].tva_level, 90, "no edit to guard");
+
+        st.last_local_edit = Some(t);
+        st.sync_from_engine_at(Some(patch(3, 80)), true, t + Duration::from_secs(1));
+        assert_eq!(st.local.zones[0].tva_level, 90, "a held drag keeps its value");
+        st.sync_from_engine_at(Some(patch(4, 70)), false, t + Duration::from_millis(200));
+        assert_eq!(st.local.zones[0].tva_level, 90, "a fresh edit keeps its value");
+        st.sync_from_engine_at(Some(patch(5, 60)), true, t + HELD_EDIT_GUARD + Duration::from_millis(1));
+        assert_eq!(st.local.zones[0].tva_level, 60, "a stuck pointer stops guarding");
+    }
+
     /// The engine changes a value after the user set it (a hardware knob). Setting it to the same
     /// value again must send the `SysEx` again: the engine has moved on from what was last sent.
     #[test]
@@ -1191,7 +1371,7 @@ pub(crate) mod tests {
     }
 
     /// Every page and sub-selection the editor can show: (name, page, OSC selection, COSM selection).
-    const VIEWS: [(&str, Page, OscSel, CosmSel); 11] = [
+    const VIEWS: [(&str, Page, OscSel, CosmSel); 12] = [
         ("home", Page::Home, OscSel::One, CosmSel::One),
         ("patches", Page::Patches, OscSel::One, CosmSel::One),
         ("osc1", Page::Osc, OscSel::One, CosmSel::One),
@@ -1202,6 +1382,7 @@ pub(crate) mod tests {
         ("amp", Page::Amp, OscSel::One, CosmSel::One),
         ("fx", Page::Fx, OscSel::One, CosmSel::One),
         ("matrix", Page::Matrix, OscSel::One, CosmSel::One),
+        ("arp", Page::Arp, OscSel::One, CosmSel::One),
         ("analyzer", Page::Analyzer, OscSel::One, CosmSel::One),
     ];
 
@@ -1477,6 +1658,43 @@ pub(crate) mod tests {
             write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
         }
 
+        // The ARP page with line 4's note list open, then with line 6's CC list open.
+        set_view(&mut ui_state, Page::Arp, OscSel::One, CosmSel::One);
+        for (name, line) in [("arp_note_list", 3_usize), ("arp_cc_list", 5)] {
+            zerosize_ui::Numeral::set_list_open(&ctx, ("arp_number", line), true);
+            let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+            write_png(&out_dir.join(format!("native_ui_{name}.png")), 1280, 960, &rgba);
+            zerosize_ui::Numeral::set_list_open(&ctx, ("arp_number", line), false);
+        }
+
+        // The ARP page recording: REAL REC with the DAW at beat 2.25 after three played notes, then
+        // STEP REC with the cursor on step 5.
+        set_view(&mut ui_state, Page::Arp, OscSel::One, CosmSel::One);
+        ui_state.arp_rec = Some(arp_record::Recorder::new(arp_record::Mode::Real));
+        let played = [
+            (0.0, [0x90, 60, 100]),
+            (0.25, [0x80, 60, 0]),
+            (0.5, [0x90, 64, 100]),
+            (0.75, [0x80, 64, 0]),
+            (1.0, [0x90, 67, 100]),
+            (1.25, [0x80, 67, 0]),
+        ];
+        ui_state.rec_in.events = played
+            .iter()
+            .map(|&(beat, bytes)| crate::record_feed::FeedEvent { beat: Some(beat), playing: true, bytes })
+            .collect();
+        ui_state.rec_in.playing = true;
+        ui_state.rec_in.beat = Some(2.25);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_arp_real_rec.png"), 1280, 960, &rgba);
+        ui_state.rec_in = RecInput::default();
+        let mut step = arp_record::Recorder::new(arp_record::Mode::Step);
+        step.set_cursor(4);
+        ui_state.arp_rec = Some(step);
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_arp_step_rec.png"), 1280, 960, &rgba);
+        ui_state.arp_rec = None;
+
         // The analyzer's 1/3-octave tab, on the full screen.
         set_view(&mut ui_state, Page::Analyzer, OscSel::One, CosmSel::One);
         ui_state.analyzer_page.tab = page_analyzer::Tab::Thirds;
@@ -1694,11 +1912,11 @@ pub(crate) mod tests {
         assert_eq!(compiling_label(99.6), "COMPILING 100%");
     }
 
-    /// The V-Synth navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
+    /// The V-Synth navigation line: its nine pages, then SETUP, and the labels fit the 640 pt screen.
     #[test]
     fn the_v_synth_nav_lists_its_pages_then_setup_and_fits_the_screen() {
         let labels = nav_labels(&Page::ALL.map(Page::label));
-        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ANALYZER", "SETUP"]);
+        assert_eq!(labels, ["HOME", "PATCHES", "OSC", "FILTER", "AMP", "FX", "MATRIX", "ARP", "ANALYZER", "SETUP"]);
         assert!(kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 
@@ -1714,12 +1932,16 @@ pub(crate) mod tests {
         assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
     }
 
-    /// SETUP is the ninth item: the click that opens it is the one after the analyzer's.
+    /// SETUP is the item after the line's pages, whatever their number: the tenth on the HD editor's
+    /// nine, the ninth on a card editor's eight.
     #[test]
-    fn setup_is_the_ninth_item() {
-        assert_eq!(SETUP_ITEM, 8);
-        assert!(matches!(nav_click(8, false), (None, Some(NativeAction::SetSetup(true)))));
-        assert!(matches!(nav_click(7, true), (Some(7), Some(NativeAction::SetSetup(false)))));
+    fn setup_is_the_item_after_the_pages() {
+        let hd = Page::ALL.len();
+        assert_eq!(hd, 9);
+        assert!(matches!(nav_click(hd, hd, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(hd - 1, hd, true), (Some(8), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(8, 8, false), (None, Some(NativeAction::SetSetup(true)))), "an 8-page nav opens SETUP on item 8");
+        assert!(matches!(nav_click(7, 8, true), (Some(7), Some(NativeAction::SetSetup(false)))));
     }
 
     /// With SETUP open the V-Synth editor leaves its body empty for SETUP's page, and its navigation
@@ -1753,9 +1975,9 @@ pub(crate) mod tests {
     /// the one it selects.
     #[test]
     fn a_nav_click_selects_its_page_and_sets_setup() {
-        assert!(matches!(nav_click(2, true), (Some(2), Some(NativeAction::SetSetup(false)))));
-        assert!(matches!(nav_click(2, false), (Some(2), None)));
-        assert!(matches!(nav_click(SETUP_ITEM, false), (None, Some(NativeAction::SetSetup(true)))));
+        assert!(matches!(nav_click(2, 9, true), (Some(2), Some(NativeAction::SetSetup(false)))));
+        assert!(matches!(nav_click(2, 9, false), (Some(2), None)));
+        assert!(matches!(nav_click(9, 9, false), (None, Some(NativeAction::SetSetup(true)))));
     }
 
     /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`
@@ -1886,7 +2108,7 @@ pub(crate) mod tests {
     }
 
     /// The body rect the pages draw in, as [`draw`] lays it out on the 640 × 480 screen.
-    fn content_rect() -> Rect {
+    pub(crate) fn content_rect() -> Rect {
         let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(CANVAS.x, CANVAS.y - NAV_H));
         Rect::from_min_max(Pos2::new(body.left() + BODY_MARGIN, body.top() + PAGE_TOP), Pos2::new(body.right() - BODY_MARGIN, body.bottom()))
     }

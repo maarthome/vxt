@@ -3824,7 +3824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -5047,7 +5047,7 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 [[package]]
 name = "zerosize-ui"
 version = "0.1.0"
-source = "git+https://github.com/zerosize-audio/ui?rev=08313a290ac84c18be259af18d41c60ebe8d8d25#08313a290ac84c18be259af18d41c60ebe8d8d25"
+source = "git+https://github.com/zerosize-audio/ui?rev=c996312e777ed5dc7e2ca0263ea841b3bcb38e4a#c996312e777ed5dc7e2ca0263ea841b3bcb38e4a"
 dependencies = [
  "egui",
 ]

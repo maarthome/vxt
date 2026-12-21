@@ -389,6 +389,12 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     state.native_ui.sync_from_engine(incoming, pointer_down);
     state.native_ui.audio_muted = state.hub.mute_acknowledged();
     state.native_ui.sysex_queued = state.hub.sysex_queued();
+    // The notes and controllers the host played since the last frame, for the ARP page's recording.
+    state.hub.record.drain(&mut state.native_ui.rec_in.events);
+    state.native_ui.rec_in.playing = state.hub.record.playing();
+    state.native_ui.rec_in.beat = state.hub.record.beat();
+    state.native_ui.rec_in.synced = daw_sync_on(&state.params);
+    state.native_ui.rec_in.dropped = state.hub.record.dropped();
     if state.card != CardMode::VSynth {
         let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
         state.card_ui.sync_from_engine(image, pointer_down);
@@ -614,6 +620,8 @@ pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot,
             draw_lcd(ui.painter(), state, rect);
         }
     }
+    // The feed is armed only while the HD ARP page records (and that page was drawn this frame).
+    state.hub.record.set_armed(use_native_hd && state.native_ui.rec_armed());
     // The editor's actions belong to the screen it drew this frame: they go out before the page can
     // change the card or the skin.
     dispatch(state, native_actions);
@@ -735,7 +743,7 @@ fn bg_view(state: &State) -> BgView {
         native_ui::Page::Filter => BgView::Filter,
         native_ui::Page::Amp => BgView::Amp,
         native_ui::Page::Fx => BgView::Fx,
-        native_ui::Page::Matrix => BgView::Matrix,
+        native_ui::Page::Matrix | native_ui::Page::Arp => BgView::Matrix,
     }
 }
 
@@ -1624,6 +1632,9 @@ struct OpenWindow {
 impl Drop for OpenWindow {
     fn drop(&mut self) {
         self.hub.set_framebuffer_wanted(false);
+        // A closed window records nothing; the drops count starts again with the next window.
+        self.hub.record.set_armed(false);
+        self.hub.record.reset_dropped();
         // Closing the panel is a natural point to save: take the state now, off this thread.
         self.hub.save_soon();
     }
@@ -2077,7 +2088,7 @@ mod tests {
         assert!(!s.setup_open);
 
         dispatch(&mut s, vec![NativeAction::SetSetup(true)]);
-        let (page, action) = native_ui::nav_click(2, true);
+        let (page, action) = native_ui::nav_click(2, 9, true);
         assert_eq!(page, Some(2), "the page clicked is selected");
         dispatch(&mut s, action.into_iter().collect());
         assert!(!s.setup_open, "the page click closed SETUP");

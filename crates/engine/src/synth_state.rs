@@ -394,6 +394,81 @@ pub const fn matrix_pid(slot: usize, field: MatrixField) -> usize {
     0x014D + 5 * slot + field as usize
 }
 
+/// Number of arpeggio pattern lines (one per motif step line).
+pub const ARP_LINES: usize = 16;
+/// Number of steps in each arpeggio pattern line.
+pub const ARP_STEPS: usize = 32;
+/// Bytes per pattern line in the arpeggio block: a 33-byte record (control byte, then the steps)
+/// followed by a one-byte gap.
+const ARP_LINE_STRIDE: usize = 34;
+/// Offset of the first pattern line from the arpeggio block base.
+const ARP_LINES_OFFSET: usize = 6;
+
+/// One arpeggio pattern line, as raw step bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArpLine {
+    /// Whether the line is a control-change line (bit 7 of the line's first byte).
+    pub ctrl: bool,
+    /// The line's note or controller number (bits 0..=6 of the first byte).
+    pub number: u8,
+    /// The raw step bytes, decoded with [`ArpStep::decode`].
+    pub steps: [u8; ARP_STEPS],
+}
+
+/// The arpeggio pattern and its common settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArpState {
+    pub motif: u8,
+    pub duration: u8,
+    pub shuffle_rate: u8,
+    pub shuffle_res: u8,
+    pub kbd_velo: u8,
+    /// Octave range, `-3..=3`.
+    pub octave_range: i8,
+    pub grid: u8,
+    /// End point of the pattern, `0..=31`.
+    pub end_point: u8,
+    pub lines: [ArpLine; ARP_LINES],
+}
+
+/// One step of an arpeggio pattern line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpStep {
+    Empty,
+    Tie,
+    /// A note with this velocity, `1..=127` (byte 1 is the tie).
+    Velocity(u8),
+    /// A controller event with this value, `0..=127`.
+    Cc(u8),
+}
+
+impl ArpStep {
+    /// Decode a raw step byte. Note lines (`ctrl` false) read 0 as empty, 1 as tie and `b` as
+    /// velocity `b - 1`. Control lines read 0 as empty and `b` as controller value `b - 1`.
+    /// Bytes past 128 read as 128.
+    #[must_use]
+    pub fn decode(ctrl: bool, byte: u8) -> Self {
+        match (ctrl, byte.min(128)) {
+            (_, 0) => Self::Empty,
+            (false, 1) => Self::Tie,
+            (false, b) => Self::Velocity(b - 1),
+            (true, b) => Self::Cc(b - 1),
+        }
+    }
+
+    /// The raw step byte that [`ArpStep::decode`] reads back as `self`. Velocity and controller
+    /// values are clamped into their ranges.
+    #[must_use]
+    pub fn encode(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::Tie => 1,
+            Self::Velocity(v) => v.clamp(1, 127) + 1,
+            Self::Cc(c) => c.min(127) + 1,
+        }
+    }
+}
+
 /// Complete live V-Synth XT Temporary Patch state snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SynthState {
@@ -440,6 +515,8 @@ pub struct SynthState {
     pub zones: [ZoneState; 16],
     /// The patch's modulation matrix, one [`MatrixSlot`] per slot.
     pub matrix: [MatrixSlot; MATRIX_SLOTS],
+    /// The arpeggio pattern and its settings.
+    pub arp: ArpState,
     /// The raw `DT1` bytes of the blocks the fields above are written through.
     pub sysex: Arc<SysexImage>,
 }
@@ -969,6 +1046,36 @@ fn read_pad_hold(ram: &[u8], arp_va: u32) -> bool {
     rp(ram, arp_va, PAD_HOLD_PID) != 0
 }
 
+/// The arpeggio pattern lines in the arpeggio block at `arp_va`, as raw step bytes. A line that
+/// lies outside `ram` reads as empty.
+fn read_arp_lines(ram: &[u8], arp_va: u32) -> [ArpLine; ARP_LINES] {
+    let base = arp_va.saturating_sub(XT_RAM_BASE) as usize + ARP_LINES_OFFSET;
+    std::array::from_fn(|r| {
+        let at = base + ARP_LINE_STRIDE * r;
+        let Some(raw) = ram.get(at..at + 1 + ARP_STEPS) else {
+            return ArpLine::default();
+        };
+        let mut steps = [0u8; ARP_STEPS];
+        steps.copy_from_slice(&raw[1..]);
+        ArpLine { ctrl: raw[0] & 0x80 != 0, number: raw[0] & 0x7F, steps }
+    })
+}
+
+/// The arpeggio pattern and its common settings, from the arpeggio block at `arp_va`.
+fn read_arp(ram: &[u8], arp_va: u32) -> ArpState {
+    ArpState {
+        motif: rp(ram, arp_va, 0x0430).clamp(0, 255) as u8,
+        duration: rp(ram, arp_va, 0x0431).clamp(0, 255) as u8,
+        shuffle_rate: rp(ram, arp_va, 0x0432).clamp(0, 255) as u8,
+        shuffle_res: rp(ram, arp_va, 0x0433).clamp(0, 255) as u8,
+        kbd_velo: rp(ram, arp_va, 0x0434).clamp(0, 255) as u8,
+        octave_range: rp(ram, arp_va, 0x0435).clamp(-3, 3) as i8,
+        grid: rp(ram, arp_va, 0x0436).clamp(0, 255) as u8,
+        end_point: rp(ram, arp_va, 0x0437).clamp(0, 31) as u8,
+        lines: read_arp_lines(ram, arp_va),
+    }
+}
+
 fn read_matrix(ram: &[u8], patch_va: u32) -> [MatrixSlot; MATRIX_SLOTS] {
     std::array::from_fn(|slot| {
         let field = |f: MatrixField| rp(ram, patch_va, matrix_pid(slot, f));
@@ -1155,6 +1262,7 @@ impl SynthState {
             arp_sw: rp(ram, ARP_BASE_VA, 0x042E) != 0,
             arp_hold: rp(ram, ARP_BASE_VA, 0x042F) != 0,
             pad_hold: read_pad_hold(ram, ARP_BASE_VA),
+            arp: read_arp(ram, ARP_BASE_VA),
             mfx_type: rp(ram, MFX_BASE_VA, 0x0177).clamp(0, (MFX_TYPES.len() - 1) as i32) as u8,
             mfx_level: rp(ram, MFX_BASE_VA, 0x0178).clamp(0, 127) as u8,
             mfx_cho_send: rp(ram, MFX_BASE_VA, 0x0179).clamp(0, 127) as u8,
@@ -1796,6 +1904,24 @@ pub const fn addr_patch_common(pid: usize) -> [u8; 4] {
     [0x10, 0x00, 0x00, (pid - 0x0103) as u8]
 }
 
+/// SysEx address helper for the arpeggio common block (`10 00 08 dd`).
+#[must_use]
+pub const fn addr_arp_common(offset: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x08, offset]
+}
+
+/// SysEx address helper for arpeggio pattern line `line` (`0..=15`) at byte `offset` (`10 00 (70+line) dd`).
+#[must_use]
+pub const fn addr_arp_line(line: u8, offset: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x70 + (line & 0x0F), offset]
+}
+
+/// SysEx address helper for step `step` (`0..=31`) of arpeggio pattern line `line` (`0..=15`).
+#[must_use]
+pub const fn addr_arp_step(line: u8, step: u8) -> [u8; 4] {
+    addr_arp_line(line, 0x02 + 2 * step)
+}
+
 /// SysEx address helper for Zone `z` (`0..=15`) Envelope block (`10 00 (20+2*z + hi) lo`).
 /// `env_offset` is `0x00..=0xA8` (e.g. `0x9C` for TVA Env).
 #[must_use]
@@ -1866,6 +1992,54 @@ mod tests {
         assert_eq!(midi_select_patch(0), vec![0xB0, 0x00, 87, 0xB0, 0x20, 0, 0xC0, 0]);
         assert_eq!(midi_select_patch(128), vec![0xB0, 0x00, 87, 0xB0, 0x20, 1, 0xC0, 0]);
         assert_eq!(midi_select_patch(511), vec![0xB0, 0x00, 87, 0xB0, 0x20, 3, 0xC0, 127]);
+    }
+
+    #[test]
+    fn decode_reads_bytes_by_line_kind() {
+        assert_eq!(ArpStep::decode(false, 0), ArpStep::Empty);
+        assert_eq!(ArpStep::decode(false, 1), ArpStep::Tie);
+        assert_eq!(ArpStep::decode(false, 2), ArpStep::Velocity(1));
+        assert_eq!(ArpStep::decode(false, 128), ArpStep::Velocity(127));
+        assert_eq!(ArpStep::decode(true, 0), ArpStep::Empty);
+        assert_eq!(ArpStep::decode(true, 1), ArpStep::Cc(0));
+        assert_eq!(ArpStep::decode(true, 128), ArpStep::Cc(127));
+    }
+
+    #[test]
+    fn decode_clamps_bytes_past_128() {
+        assert_eq!(ArpStep::decode(false, 200), ArpStep::Velocity(127));
+        assert_eq!(ArpStep::decode(true, 255), ArpStep::Cc(127));
+    }
+
+    #[test]
+    fn encode_inverts_decode() {
+        for ctrl in [false, true] {
+            for b in 0..=128u8 {
+                assert_eq!(ArpStep::decode(ctrl, b).encode(), b, "ctrl={ctrl} byte={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn arp_addresses() {
+        assert_eq!(addr_arp_common(0x0A), [0x10, 0x00, 0x08, 0x0A]);
+        assert_eq!(addr_arp_line(15, 1), [0x10, 0x00, 0x7F, 0x01]);
+        assert_eq!(addr_arp_step(5, 3), [0x10, 0x00, 0x75, 0x08]);
+        assert_eq!(addr_arp_step(0, 31), [0x10, 0x00, 0x70, 0x40]);
+    }
+
+    #[test]
+    fn reads_arp_lines_from_ram() {
+        let mut ram = test_ram();
+        let line2 = (ARP_BASE_VA - XT_RAM_BASE) as usize + 6 + 34 * 2;
+        ram[line2] = 0xCA;
+        ram[line2 + 1 + 5] = 64;
+        let lines = read_arp_lines(&ram, ARP_BASE_VA);
+        assert!(lines[2].ctrl);
+        assert_eq!(lines[2].number, 74);
+        assert_eq!(lines[2].steps[5], 64);
+        assert!(!lines[1].ctrl);
+        assert_eq!(lines[1].steps, [0; ARP_STEPS]);
     }
 
     /// Block the synthetic parameters live in, one megabyte into a scratch `xt_ram`.

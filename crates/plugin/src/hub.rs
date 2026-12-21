@@ -254,6 +254,9 @@ pub struct Hub {
     pub(crate) saved: SavedState,
     /// The output copy for the HD ANALYZER page, written only while the editor holds a lease.
     pub(crate) analyzer: Tap,
+    /// The notes and controllers the host plays, copied for the ARP page while it records. See
+    /// `record_feed`.
+    pub(crate) record: crate::record_feed::RecordFeed,
     /// The work copy: the sample store, the saved text, the pin, the rebuild and the read-back.
     /// See `work_copy`.
     pub(crate) work: WorkCopyState,
@@ -331,6 +334,7 @@ impl Hub {
             all_notes_off: AtomicBool::new(false),
             analog_sent: std::array::from_fn(|_| AtomicU32::new(0)),
             analyzer: Tap::new(),
+            record: crate::record_feed::RecordFeed::new(),
             saved: {
                 // Start the saved state's clock here, not on the audio thread's first MIDI message.
                 crate::state::epoch();
