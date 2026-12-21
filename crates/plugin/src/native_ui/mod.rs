@@ -2016,7 +2016,7 @@ pub(crate) mod tests {
     }
 
     /// The body rect the pages draw in, as [`draw`] lays it out on the 640 × 480 screen.
-    fn content_rect() -> Rect {
+    pub(crate) fn content_rect() -> Rect {
         let body = Rect::from_min_max(Pos2::new(0.0, STATUS_H), Pos2::new(CANVAS.x, CANVAS.y - NAV_H));
         Rect::from_min_max(Pos2::new(body.left() + BODY_MARGIN, body.top() + PAGE_TOP), Pos2::new(body.right() - BODY_MARGIN, body.bottom()))
     }

@@ -61,7 +61,17 @@ pub(crate) mod harness {
         }
 
         /// One frame with `events`; `draw` draws into the frame's root `Ui` and returns what it sent.
-        pub(crate) fn frame<T: Default>(&mut self, events: Vec<Event>, modifiers: Modifiers, mut draw: impl FnMut(&mut egui::Ui) -> T) -> T {
+        pub(crate) fn frame<T: Default>(&mut self, events: Vec<Event>, modifiers: Modifiers, draw: impl FnMut(&mut egui::Ui) -> T) -> T {
+            self.frame_output(events, modifiers, draw).0
+        }
+
+        /// [`Screen::frame`], also returning the frame's output, which holds the shapes it painted.
+        pub(crate) fn frame_output<T: Default>(
+            &mut self,
+            events: Vec<Event>,
+            modifiers: Modifiers,
+            mut draw: impl FnMut(&mut egui::Ui) -> T,
+        ) -> (T, egui::FullOutput) {
             let raw = RawInput {
                 time: Some(self.time),
                 modifiers,
@@ -71,11 +81,27 @@ pub(crate) mod harness {
             };
             self.time += 0.05;
             let mut sent = T::default();
-            let _ = self.ctx.run(raw, |ctx| {
+            let out = self.ctx.run(raw, |ctx| {
                 CentralPanel::default().show(ctx, |ui| sent = draw(ui));
             });
-            sent
+            (sent, out)
         }
+    }
+
+    /// The text of every label a frame painted, in paint order.
+    pub(crate) fn texts(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for shape in &out.shapes {
+            walk(&shape.shape, &mut texts);
+        }
+        texts
     }
 
     /// Press and release at `pos` with `modifiers` held.

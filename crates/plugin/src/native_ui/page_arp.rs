@@ -519,7 +519,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     );
 
     // The grid: a header per line (number, NOTE/CTRL, note or CC number) and the 16 × 32 steps.
-    let grid_rect = Rect::from_min_max(Pos2::new(x0 + HEADER_W, top + GRID_TOP + 20.0), Pos2::new(rect.right(), rect.bottom() - 8.0));
+    let grid_rect = grid_of(rect);
     let row_h = grid_rect.height() / ARP_LINES as f32;
     let arp = state.local.arp.clone();
     for row in 0..ARP_LINES {
@@ -529,6 +529,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             state,
             actions,
             &painter,
+            rect,
             x0,
             grid_rect.top() + row as f32 * row_h + row_h * 0.5,
             line,
@@ -600,6 +601,20 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
 }
 
+/// The grid of a page drawn in `page`: the 16 lines' rows and the 32 steps, below the step numbers.
+fn grid_of(page: Rect) -> Rect {
+    Rect::from_min_max(Pos2::new(page.left() + HEADER_W, page.top() + GRID_TOP + 20.0), Pos2::new(page.right(), page.bottom() - 8.0))
+}
+
+/// Where line `line`'s note or CC number sits on a page drawn in `page`: a box centred on the
+/// line's row, left of the steps.
+fn number_rect(page: Rect, line: usize) -> Rect {
+    let grid = grid_of(page);
+    let row_h = grid.height() / ARP_LINES as f32;
+    let cy = grid.top() + (ARP_LINES - 1 - line) as f32 * row_h + row_h * 0.5;
+    Rect::from_min_size(Pos2::new(page.left() + 80.0, cy - 7.0), Vec2::new(64.0, 14.0))
+}
+
 /// The header of one grid row: the line number, the NOTE/CTRL choice and the note or CC number.
 #[allow(clippy::too_many_arguments, reason = "one row's header: its place, the line and the stored copy")]
 fn draw_header(
@@ -607,6 +622,7 @@ fn draw_header(
     state: &mut NativeUiState,
     actions: &mut Vec<NativeAction>,
     painter: &egui::Painter,
+    page: Rect,
     x0: f32,
     cy: f32,
     line: usize,
@@ -640,7 +656,7 @@ fn draw_header(
     let mut number = i32::from(l.number);
     let before = number;
     let default = i32::from(stored.lines[line].number);
-    let at = Rect::from_min_size(Pos2::new(x0 + 80.0, cy - 7.0), Vec2::new(64.0, 14.0));
+    let at = number_rect(page, line);
     let parse: &dyn Fn(&str) -> Option<i32> = if l.ctrl { &parse_cc } else { &parse_note };
     let mut ui_at = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let _ = ui_at.add(
@@ -649,6 +665,8 @@ fn draw_header(
             .default(default)
             .format(format)
             .parse(parse)
+            .list(if l.ctrl { 16 } else { 12 })
+            .list_within(page)
             .id_salt(("arp_number", line)),
     );
     if number != before {
@@ -748,6 +766,8 @@ fn grid_event(state: &mut NativeUiState, ctx: &egui::Context, brush: Brush, even
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_ui::tests::{content_rect, sample_state};
+    use crate::native_ui::typed::harness::{Screen, click, texts};
     use vxt_engine::synth_state::{addr_arp_step, dt1_biased, dt1_nib2, dt1_u7, sysex_dt1};
 
     /// END 16 hides the number 17 (its text reaches into the END label); the numbers that do not
@@ -970,5 +990,64 @@ mod tests {
         assert_eq!(paint_bytes(&mut st, clear, 0, 4), None);
         assert!(paint_bytes(&mut st, clear, 0, 3).is_some());
         assert_eq!(st.local.arp.lines[0].steps[3], 0);
+    }
+
+    /// One frame of the ARP page on `s` with `events`: the actions it sent and the labels it painted.
+    fn arp_frame(s: &mut Screen, st: &mut NativeUiState, catalog: &SynthCatalog, events: Vec<egui::Event>) -> (Vec<NativeAction>, Vec<String>) {
+        let content = content_rect();
+        let (sent, out) = s.frame_output(events, egui::Modifiers::NONE, |ui| {
+            let mut actions = Vec::new();
+            draw(ui, content, st, Some(catalog), &mut actions);
+            actions
+        });
+        (sent, texts(&out))
+    }
+
+    #[test]
+    fn a_click_on_a_note_name_lists_every_note_and_a_pick_sets_it() {
+        let (mut st, catalog) = sample_state();
+        for l in &mut st.local.arp.lines {
+            l.ctrl = false;
+            l.number = 60;
+        }
+        let numeral = ("arp_number", 0usize);
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        // The numeral reacts on its text, which starts at the box's left edge.
+        let at = number_rect(content_rect(), 0).left_center() + egui::vec2(6.0, 0.0);
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        assert!(Numeral::list_open(&s.ctx, numeral), "a click on the note name opens its list");
+        // The list is an egui area, which sizes itself unseen on the frame it opens.
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let d4 = s.ctx.read_response(Numeral::list_id(numeral).with(("zs-list-item", 62usize))).expect("the list draws D4").rect.center();
+        let (sent, _) = arp_frame(&mut s, &mut st, &catalog, click(d4, egui::Modifiers::NONE));
+        assert_eq!(st.local.arp.lines[0].number, 62, "the pick sets D4");
+        assert!(!Numeral::list_open(&s.ctx, numeral), "the pick closes the list");
+        assert_eq!(sent.len(), 1, "the pick sends one message: {sent:?}");
+        assert!(
+            matches!(&sent[0], NativeAction::MidiRaw(bytes) if *bytes == dt1_u7([0x10, 0, 0x70, 1], 62)),
+            "the pick sends what typing 62 sends: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_ctrl_line_lists_cc_numbers() {
+        let (mut st, catalog) = sample_state();
+        for l in &mut st.local.arp.lines {
+            l.ctrl = false;
+            l.number = 60;
+        }
+        st.local.arp.lines[0].ctrl = true;
+        st.local.arp.lines[0].number = 74;
+        let mut s = Screen::new();
+        arp_frame(&mut s, &mut st, &catalog, vec![]);
+        let at = number_rect(content_rect(), 0).center();
+        arp_frame(&mut s, &mut st, &catalog, click(at, egui::Modifiers::NONE));
+        assert!(Numeral::list_open(&s.ctx, ("arp_number", 0usize)), "a click on the CC number opens its list");
+        // The list is an egui area, which sizes itself unseen on the frame it opens.
+        let (_, painted) = arp_frame(&mut s, &mut st, &catalog, vec![]);
+        assert!(painted.iter().any(|t| t == "CC 0"), "the list shows CC 0: {painted:?}");
+        assert!(painted.iter().any(|t| t == "CC 127"), "the list shows CC 127: {painted:?}");
+        assert!(!painted.iter().any(|t| t == "C-1"), "a CC list shows no note names: {painted:?}");
     }
 }
