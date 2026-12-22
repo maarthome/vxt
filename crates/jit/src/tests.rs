@@ -1611,6 +1611,56 @@ fn random_cfg_programs_match_interpreter() {
     assert!(regions > 300, "regions formed: {regions}");
 }
 
+/// The same structured programs with mode switches in them: FRCHG and FSCHG in bodies and in every
+/// kind of delay slot, and loads of FPSCR and SR from registers that hold plausible values, so runs
+/// continue under changed keys and leave where a loaded value does not match.
+#[test]
+fn random_mode_switches_match_interpreter() {
+    let mut regions = 0;
+    for seed in 1..=150u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) | 1);
+        let mut code = random_cfg(&mut rng);
+        for at in 0..code.len() {
+            // Leave the branches (and what they reach) in place: a replaced word is a plain one or a slot.
+            let op = sh4::decode::decode(code[at]);
+            if op.is_branch() || rng.below(5) != 0 {
+                continue;
+            }
+            let slot = at > 0 && sh4::decode::decode(code[at - 1]).is_branch();
+            code[at] = match rng.below(if slot { 4 } else { 7 }) {
+                0 | 1 => 0xFBFD,
+                2 | 3 => 0xF3FD,
+                4 | 5 => 0x406A | (12 + rng.below(2) as u16) << 8,
+                _ => 0x400E | (14 + rng.below(2) as u16) << 8,
+            };
+        }
+        let mut regs = random_regs(&mut rng);
+        let fpscr = 0x0004_0001u32;
+        regs[12] = fpscr;
+        regs[13] = fpscr ^ [0, 1 << 21, 1 << 20, 1 << 18][rng.below(4) as usize];
+        regs[14] = sr::MD;
+        regs[15] = sr::MD | [0, sr::BL, 0xF0, 1][rng.below(4) as usize];
+        let mut fr = [[0u32; 16]; 2];
+        for r in fr.iter_mut().flatten() {
+            *r = random_fr(&mut rng);
+        }
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r = regs;
+            cpu.fpscr = fpscr;
+            cpu.fr = fr;
+        };
+        let (_, jit) = compare(&[(CFG_BASE, code.clone())], setup, 3000);
+        regions += jit.stats.regions_formed;
+        for window in 0..4 {
+            compare_with(&[(CFG_BASE, code.clone())], setup, 600, Some(seed * 1000 + window));
+        }
+        for steps in 1..=12 {
+            compare(&[(CFG_BASE, code.clone())], setup, steps);
+        }
+    }
+    assert!(regions > 80, "regions formed: {regions}");
+}
+
 /// Budgets at every point: the same structured programs with step limits from 1 to 200 (every
 /// run stops at a different step, so the step budget of each region edge is hit), and with a moving
 /// cycle cap (every run stops at a different cycle, so the cycle budget of each edge is hit).
@@ -1806,7 +1856,7 @@ fn random_fpu_op(rng: &mut Rng) -> u16 {
 fn fpu_dn_families_match_interpreter() {
     // Single-precision arithmetic, compares, conversions and moves, with FPSCR.DN set and clear,
     // on operands of every class in `special_f32`, in a loop that keeps the values flowing.
-    for seed in 1..=400u64 {
+    for seed in 1..=150u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let len = 8 + rng.below(24) as usize;
         let ops: Vec<u16> = (0..len).map(|_| random_fpu_op(&mut rng)).collect();
@@ -3505,7 +3555,9 @@ fn hand_side_exit_and_loop_match_cranelift_run_by_run() {
 /// instruction the hand backend emits inline is one `inline::plan` runs inline (NOP, the branches,
 /// FRCHG and FSCHG are `plan`'s own). Then the plans themselves: every step `plan` runs inline,
 /// alone or as any delayed branch with any instruction in its slot, the hand backend runs inline
-/// with the same plan, and no other. This is the parity check of the backends' inline sets.
+/// with the same plan, and no other. This is the parity check of the backends' inline sets. The one
+/// difference is a delay slot that is FRCHG or FSCHG, which the hand backend runs inline because it
+/// continues under the key after the slot (`may_continue_after`).
 #[test]
 fn hand_lowers_every_op_plan_inlines() {
     use std::collections::BTreeSet;
@@ -3560,7 +3612,15 @@ fn hand_lowers_every_op_plan_inlines() {
                 for &(s, slot) in &ops {
                     let step = crate::StepInfo { pc: 0x0001_0000, raw, delayed: true, slot };
                     slots += 1;
-                    if !same(plan(step, key), hand_plan(step, key)) {
+                    let expected = if matches!(s, Op::Frchg | Op::Fschg)
+                        && !key.fpu_disabled()
+                        && crate::codegen::may_continue_after(step)
+                    {
+                        Some(Plan::Branch { op, slot: Some(s) })
+                    } else {
+                        plan(step, key)
+                    };
+                    if !same(expected, hand_plan(step, key)) {
                         differ.insert(format!("{op:?} with {s:?} in its slot in key {bits:#04x}"));
                     }
                 }

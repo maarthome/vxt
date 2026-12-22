@@ -131,6 +131,20 @@ pub(crate) fn may_chain_after(step: StepInfo) -> bool {
     !(blocks_op(op) || blocks_slot(slot) || matches!(slot, Op::Frchg | Op::Fschg))
 }
 
+/// [`may_chain_after`] for a backend that follows the key across the step: it emits a delay slot that
+/// is FRCHG or FSCHG inline (the successor's key is [`key_after_slot`]), and after a load of FPSCR it
+/// compares the new value's key bits with the key of the successor it assumed.
+pub(crate) fn may_continue_after(step: StepInfo) -> bool {
+    let slot = if step.delayed { decode(step.slot) } else { Op::Nop };
+    may_chain_after(step)
+        || (!step.delayed && matches!(decode(step.raw), Op::LdsFpscr | Op::LdsLFpscr))
+        || (matches!(slot, Op::Frchg | Op::Fschg)
+            && matches!(
+                decode(step.raw),
+                Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Braf | Op::Bsrf | Op::Jmp | Op::Jsr | Op::Rts
+            ))
+}
+
 /// The branch target of a step whose taken successor is a fixed PC: BT/BF/BT/S/BF/S (the taken
 /// target) and BRA/BSR. `None` for register-indirect and return branches.
 pub(crate) fn static_target(step: StepInfo) -> Option<u32> {
@@ -154,7 +168,21 @@ pub(crate) fn key_after(step: StepInfo, key: Key) -> Key {
     if key.fpu_disabled() {
         return key;
     }
-    match decode(step.raw) {
+    key_after_op(decode(step.raw), key)
+}
+
+/// The key after `step` with its delay slot executed: what an unconditional delayed branch and the
+/// taken side of BT/S and BF/S continue under.
+pub(crate) fn key_after_slot(step: StepInfo, key: Key) -> Key {
+    if key.fpu_disabled() || !step.delayed {
+        key_after(step, key)
+    } else {
+        key_after_op(decode(step.slot), key)
+    }
+}
+
+fn key_after_op(op: Op, key: Key) -> Key {
+    match op {
         Op::Frchg => Key(key.bits() ^ 0b100),
         Op::Fschg => Key(key.bits() ^ 0b010),
         _ => key,

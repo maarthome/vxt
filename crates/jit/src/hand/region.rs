@@ -47,18 +47,18 @@
 use std::cell::Cell;
 use std::mem::{offset_of, size_of};
 
-use sh4::cpu::{jit_layout as cpu_off, sr};
+use sh4::cpu::{fpscr, jit_layout as cpu_off, sr};
 use sh4::decode::{Op, decode, n};
 
 use super::HandCode;
 use super::emit::{
-    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS, Cond,
-    Emit, HOIST_SLOTS, HostEmitter, Label, Range, Saves, V, V64,
+    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_IRQ, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS,
+    Cond, Emit, HOIST_SLOTS, HostEmitter, Label, Range, Saves, V, V64,
 };
 use super::lower::{self, Target, hand_plan};
 use super::lower_mem;
-use super::regmap::Gr;
-use crate::codegen::{SITE_EDGE, SITE_EXIT, SITE_UNIT, entry_margin, may_chain_after, step_cycles, unit_loop_head};
+use super::regmap::{FPSCR, Gr};
+use crate::codegen::{SITE_EDGE, SITE_EXIT, SITE_UNIT, entry_margin, may_continue_after, step_cycles, unit_loop_head};
 use crate::discover::StepInfo;
 use crate::footprint::Footprint;
 use crate::inline::{AddrForm, AddrTrack, Mode, Plan, ValidatedBase, access_form, branch_target, scan_base_uses};
@@ -582,7 +582,7 @@ impl Gen<'_> {
             if i + 1 < len && matches!(op, Op::Bt | Op::Bf) {
                 self.side_branch(&mut st, step, op, key);
             } else if i + 1 == len
-                && may_chain_after(step)
+                && may_continue_after(step)
                 && let Some(Plan::Branch { op: br @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) =
                     hand_plan(step, key)
             {
@@ -594,12 +594,27 @@ impl Gen<'_> {
                 self.step(&mut st, u, i);
             }
         }
-        if !may_chain_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
+        if !may_continue_after(last) || (decode(last.raw) == Op::LdcSr && !Mode::of(cur).md) {
             self.materialize(&mut st);
             self.e.leave();
             return;
         }
-        self.finish_unit_exit(st, u);
+        if !last.delayed && matches!(decode(last.raw), Op::LdsFpscr | Op::LdsLFpscr) {
+            // The unit continues under the key it had (as [`Key::of`] packs it from FPSCR); any other
+            // value leaves the run.
+            let bits = u32::from(cur.bits());
+            let same = ((bits & 0b111) << 19) | if bits & 0x40 != 0 { fpscr::DN } else { 0 };
+            self.e.load_cpu(V::S(0), FPSCR);
+            self.e.alu(
+                Alu::And,
+                V::S(0),
+                V::S(0),
+                V::Imm((0b111 << 19) | fpscr::DN),
+            );
+            let changed = self.exit_to(st);
+            self.e.branch(Cond::Ne, V::S(0), V::Imm(same), changed);
+        }
+        self.finish_unit_exit(st, u, cur);
     }
 
     /// The exact-timing check before a step after a unit's first: leave with `st` when the step's
@@ -709,18 +724,17 @@ impl Gen<'_> {
         } else {
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc })
         };
-        self.finish_unit_exit(taken, u);
+        self.finish_unit_exit(taken, u, self.region.units[u].end_taken);
         self.e.bind(not_taken);
         self.forget();
-        self.finish_unit_exit(st.then(1, straight(step.pc)), u);
+        self.finish_unit_exit(st.then(1, straight(step.pc)), u, self.region.units[u].end);
     }
 
-    /// The end of a path through unit `u`: the native loop back, the region edges, then the chain
-    /// or the exit. Always ends in a jump.
-    fn finish_unit_exit(&mut self, mut st: St, u: usize) {
+    /// The end of a path through unit `u` under the key `cur`: the native loop back, the region edges,
+    /// then the chain or the exit. Always ends in a jump.
+    fn finish_unit_exit(&mut self, mut st: St, u: usize, cur: Key) {
         let region = self.region;
         let unit = &region.units[u];
-        let cur = unit.end;
         let const_pc = st.const_pc();
         if let Some(j) = unit_loop_head(unit)
             && (const_pc.is_none() || const_pc == Some(unit.steps[j].pc))
@@ -914,10 +928,11 @@ impl Gen<'_> {
     }
 
     /// `LDC Rm,SR` as the last, non-delayed step of a unit in privileged mode (see
-    /// `inline::InlineEmitter::emit_ldc_sr_fast`): when MD, RB, BL and FD keep their values, SR and
-    /// T take the new value inline and the unit ends as usual, except that a lower IMASK leaves the
-    /// run (the dispatcher checks interrupts again). Any change of those bits runs the step on the
-    /// helper from its start and leaves the run.
+    /// `inline::InlineEmitter::emit_ldc_sr_fast`): when MD, RB and FD keep their values, SR and T take
+    /// the new value inline and the unit ends as usual, except that the run leaves when the new BL and
+    /// IMASK let the pending interrupt in (`BlockCtx::irq`, which cannot change inside a run: the
+    /// devices move only at its end or in a device access, which ends it). Any change of those bits
+    /// runs the step on the helper from its start and leaves the run.
     fn ldc_sr_fast(&mut self, st: &mut St, step: StepInfo) {
         let rm = V::G(Gr::R(n(step.raw) as u8));
         let slow = self.slow(*st, step.pc);
@@ -925,14 +940,14 @@ impl Gen<'_> {
         e.alu(Alu::And, V::S(0), rm, V::Imm(sr::VALID));
         e.load_cpu(V::S(1), SR);
         e.alu(Alu::Xor, V::S(2), V::S(1), V::S(0));
-        e.alu(Alu::And, V::S(2), V::S(2), V::Imm(sr::MD | sr::RB | sr::BL | sr::FD));
+        e.alu(Alu::And, V::S(2), V::S(2), V::Imm(sr::MD | sr::RB | sr::FD));
         e.branch(Cond::Ne, V::S(2), V::Imm(0), slow);
         e.store_cpu(SR, V::S(0));
         e.alu(Alu::And, V::G(Gr::T), V::S(0), V::Imm(1));
         *st = st.then(1, straight(step.pc));
         let e = &mut self.e;
-        e.alu(Alu::And, V::S(1), V::S(1), V::Imm(sr::IMASK));
-        e.alu(Alu::And, V::S(0), V::S(0), V::Imm(sr::IMASK));
+        e.alu(Alu::And, V::S(0), V::S(0), V::Imm(sr::IMASK | sr::BL));
+        e.load_ctx(V::S(1), CTX_IRQ);
         let unmasked = self.exit_to(*st);
         self.e.branch(Cond::Ult, V::S(0), V::S(1), unmasked);
     }

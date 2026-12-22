@@ -297,6 +297,9 @@ pub struct BlockCtx {
     pub step_limit: u64,
     /// PC of the last completed step.
     pub last_pc: u32,
+    /// The interrupt pending during the run as `level << 4`, zero for none: it is acceptable when
+    /// `SR & (BL | IMASK)` is below it (BL is above every level).
+    pub irq: u32,
     /// The delta RAM map of the run (see [`ram_map`]), owned by the cache and valid for the whole
     /// run: for each 16 MiB chunk covered by a RAM bank, `host_chunk_addr - (chunk << 24)` (bit
     /// 63 clear, 8-byte aligned), or [`RAM_MAP_INVALID`] (bit 63 set) elsewhere. Adding
@@ -338,7 +341,7 @@ pub const RAM_MAP_INVALID: u64 = 1u64 << 63;
 pub const RAM_MAP_CODE: u64 = 1u64 << 62;
 
 /// Bits of the loop-stop bitmap (see [`BlockCtx::stops`]); a power of two.
-pub const STOP_BITS: usize = 1 << 16;
+pub const STOP_BITS: usize = 1 << 20;
 
 /// Bytes of the loop-stop bitmap.
 pub const STOP_BYTES: usize = STOP_BITS / 8;
@@ -679,6 +682,7 @@ pub fn execute<H: JitHost>(
         cycle_limit: chain.cycle_limit,
         step_limit: chain.step_limit,
         last_pc: 0,
+        irq: host.bus().pending_interrupt().map_or(0, |(level, _)| u32::from(level) << 4),
         ram_map,
         write_map,
         code_bits,

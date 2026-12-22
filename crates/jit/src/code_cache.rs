@@ -214,6 +214,7 @@ fn layout_offsets() -> Vec<(&'static str, usize)> {
         ("BlockCtx.cycles", offset_of!(BlockCtx, cycles)),
         ("BlockCtx.steps", offset_of!(BlockCtx, steps)),
         ("BlockCtx.last_pc", offset_of!(BlockCtx, last_pc)),
+        ("BlockCtx.irq", offset_of!(BlockCtx, irq)),
         ("BlockCtx.stops", offset_of!(BlockCtx, stops)),
         ("BlockCtx.links", offset_of!(BlockCtx, links)),
         ("BlockCtx.link_hits", offset_of!(BlockCtx, link_hits)),

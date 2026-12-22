@@ -24,7 +24,7 @@ use sh4::Bus;
 use sh4::decode::{Op, decode, m, n, s8imm, u8imm};
 
 use crate::Key;
-use crate::codegen::{key_after, may_chain_after};
+use crate::codegen::{key_after, key_after_slot, may_chain_after, may_continue_after};
 use crate::discover::{StepInfo, discover_with_stops};
 use crate::inline::branch_target;
 
@@ -44,8 +44,12 @@ pub struct Unit {
     pub steps: Vec<StepInfo>,
     /// The key each step runs under (`keys[i]` is the key of `steps[i]`).
     pub keys: Vec<Key>,
-    /// The key after the last step: the key of every successor the unit's end can reach.
+    /// The key after the last step: the key of every successor the unit's end can reach, except the
+    /// taken side of BT/S and BF/S (see `end_taken`).
     pub end: Key,
+    /// The key of the taken side of a BT/S or BF/S that ends the unit, whose slot may toggle it; equal
+    /// to `end` for every other last step.
+    pub end_taken: Key,
     /// Same-page literal-pool constants `((addr, width) -> value)` for `MovLPc`/`MovWPc` in this
     /// unit (empty for single-unit blocks so code-cache keys stay pure). Safe because the code
     /// page is marked in `code_bits` and any write to it invalidates the region.
@@ -62,7 +66,18 @@ impl Unit {
             keys.push(cur);
             cur = key_after(*step, cur);
         }
-        Self { pc, key, steps, keys, end: cur, pool: HashMap::new(), static_call_target: None }
+        // The slot of a conditional branch runs on the taken side only (the other side executes it
+        // as the next step).
+        let (mut end, mut end_taken) = (cur, cur);
+        if let (Some(&last), Some(&key)) = (steps.last(), keys.last())
+            && last.delayed
+        {
+            end_taken = key_after_slot(last, key);
+            if !matches!(decode(last.raw), Op::BtS | Op::BfS) {
+                end = end_taken;
+            }
+        }
+        Self { pc, key, steps, keys, end, end_taken, pool: HashMap::new(), static_call_target: None }
     }
 
     fn with_pool<B: Bus>(pc: u32, key: Key, steps: Vec<StepInfo>, bus: &mut B) -> Self {
@@ -159,26 +174,31 @@ fn is_call(step: StepInfo) -> bool {
     step.delayed && matches!(decode(step.raw), Op::Bsr | Op::Jsr | Op::Bsrf)
 }
 
-/// The static successors of a unit's end, as PCs (each under the unit's end key). Empty when the
-/// last step cannot chain (SR, FPSCR, sleep, trap, illegal, or a slot that changes the key) and
-/// for dynamic targets (JMP, JSR, BRAF, BSRF, RTS, RTE). RTS is handled by the code generator from
-/// [`Region::returns`].
-fn end_successors(unit: &Unit) -> Vec<u32> {
+/// The static successors of a unit's end, with the key each is entered under. Empty when the last
+/// step cannot continue (sleep, trap, illegal, a slot that writes SR or FPSCR) and for dynamic
+/// targets (JMP, JSR, BRAF, BSRF, RTS, RTE). RTS is handled by the code generator from
+/// [`Region::returns`]. A load of SR or FPSCR continues under the key it had: the code generator
+/// compares the new value.
+fn end_successors(unit: &Unit) -> Vec<(u32, Key)> {
     let Some(&last) = unit.steps.last() else {
         return Vec::new();
     };
-    if !may_chain_after(last) {
+    if !may_continue_after(last) {
         return Vec::new();
     }
     match decode(last.raw) {
         Op::Bt | Op::Bf | Op::BtS | Op::BfS => {
-            vec![branch_target(last.pc, last.raw, false), last.pc.wrapping_add(2)]
+            vec![(branch_target(last.pc, last.raw, false), unit.end_taken), (last.pc.wrapping_add(2), unit.end)]
         }
-        Op::Bra | Op::Bsr => vec![branch_target(last.pc, last.raw, true)],
-        Op::Jmp => unit.static_call_target.into_iter().collect(),
-        Op::Rts | Op::Jsr | Op::Braf | Op::Bsrf | Op::Rte | Op::LdcSr => Vec::new(),
+        Op::Bra | Op::Bsr => vec![(branch_target(last.pc, last.raw, true), unit.end)],
+        Op::Jmp => unit
+            .static_call_target
+            .into_iter()
+            .map(|pc| (pc, unit.end))
+            .collect(),
+        Op::Rts | Op::Jsr | Op::Braf | Op::Bsrf | Op::Rte => Vec::new(),
         _ if last.delayed => Vec::new(),
-        _ => vec![last.pc.wrapping_add(2)],
+        _ => vec![(last.pc.wrapping_add(2), unit.end)],
     }
 }
 
@@ -240,14 +260,18 @@ impl Region {
         out
     }
 
-    /// The PCs a unit's end may continue at, for the code generator: [`end_successors`], and for
-    /// an RTS the return points under the unit's end key.
+    /// The PCs a unit's end may continue at under the unit's end key, for the code generator:
+    /// [`end_successors`], and for an RTS the return points.
     #[must_use]
     pub fn end_candidates(&self, u: usize) -> Vec<u32> {
         let unit = &self.units[u];
-        let mut out = end_successors(unit);
+        let mut out: Vec<u32> = end_successors(unit)
+            .into_iter()
+            .filter(|&(_, k)| k == unit.end)
+            .map(|(pc, _)| pc)
+            .collect();
         if let Some(&last) = unit.steps.last()
-            && may_chain_after(last)
+            && may_continue_after(last)
             && decode(last.raw) == Op::Rts
         {
             out.extend(self.returns.iter().filter(|(_, k)| *k == unit.end).map(|(pc, _)| *pc));
@@ -264,11 +288,11 @@ impl Region {
             if i < last && matches!(decode(step.raw), Op::Bt | Op::Bf) {
                 out.push((branch_target(step.pc, step.raw, false), unit.keys[i]));
             }
-            if is_call(*step) && may_chain_after(*step) {
-                out.push((step.pc.wrapping_add(4), unit.keys[i]));
+            if is_call(*step) && may_continue_after(*step) {
+                out.push((step.pc.wrapping_add(4), key_after_slot(*step, unit.keys[i])));
             }
         }
-        out.extend(end_successors(unit).into_iter().map(|pc| (pc, unit.end)));
+        out.extend(end_successors(unit));
         out
     }
 
@@ -300,8 +324,8 @@ impl Region {
         let mut out = Vec::new();
         for unit in &self.units {
             for (i, step) in unit.steps.iter().enumerate() {
-                if is_call(*step) && may_chain_after(*step) {
-                    let point = (step.pc.wrapping_add(4), unit.keys[i]);
+                if is_call(*step) && may_continue_after(*step) {
+                    let point = (step.pc.wrapping_add(4), key_after_slot(*step, unit.keys[i]));
                     if !out.contains(&point) {
                         out.push(point);
                     }

@@ -18,7 +18,7 @@
 use std::mem::offset_of;
 
 use sh4::cpu::jit_layout as cpu_off;
-use sh4::decode::{Op, m, n, s8imm, u8imm};
+use sh4::decode::{Op, decode, m, n, s8imm, u8imm};
 
 use super::emit::{Alu, Cond, Emit, Un, V};
 use super::lowered;
@@ -33,6 +33,14 @@ use crate::inline::{Mode, Plan, branch_target, plan};
 /// the helper.
 pub(crate) fn hand_plan(step: StepInfo, key: Key) -> Option<Plan> {
     let mode = Mode::of(key);
+    // A slot that is FRCHG or FSCHG is inline here (`inline::plan` leaves it to the helper): the
+    // region continues under the key after it.
+    if step.delayed && !key.fpu_disabled() {
+        let (op, slot) = (decode(step.raw), decode(step.slot));
+        if matches!(slot, Op::Frchg | Op::Fschg) && crate::codegen::may_continue_after(step) {
+            return Some(Plan::Branch { op, slot: Some(slot) });
+        }
+    }
     let p = plan(step, key)?;
     let ok = match p {
         Plan::Simple(op) => lowered(op, mode),
