@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, PaintCallback, Rect};
 use nih_plug_egui::egui_glow::{self, glow};
@@ -59,6 +59,8 @@ const INK_SEC: [f32; 3] = rgb(0x8A, 0x8A, 0x8A);
 const ACCENT: [f32; 3] = rgb(0xFF, 0x5A, 0x1F);
 
 const FOG_DENSITY: f32 = 0.015;
+/// The least time between two steps of the moving scene: two of the window's 15 ms ticks.
+const FRAME_TIME: Duration = Duration::from_millis(30);
 
 /// The model is authored in metres. Scaled by 17.2 it spans 482 x 171 x 192 mm of chassis, so the
 /// footprint below is 8.29 x 3.30 world units.
@@ -1155,6 +1157,8 @@ pub struct Bg3d {
     time: f32,
     spin_accum: f32,
     last_instant: Option<Instant>,
+    /// The callback of the last step (see `realtime_callback`).
+    shown: Option<PaintCallback>,
     gl_state: Arc<Mutex<Option<GlScene>>>,
     /// Set when a GL scene cannot be built, so the background is hidden and nothing is retried.
     gl_failed: Arc<AtomicBool>,
@@ -1188,6 +1192,7 @@ impl Bg3d {
             time: 0.0,
             spin_accum: 0.0,
             last_instant: None,
+            shown: None,
             gl_state: Arc::new(Mutex::new(None)),
             gl_failed: Arc::new(AtomicBool::new(false)),
         }
@@ -1281,6 +1286,22 @@ impl Bg3d {
                 }
             })),
         }
+    }
+
+    /// The callback that draws the background in `rect` now. The scene moves about 30 times a second
+    /// ([`FRAME_TIME`]); in between this is the callback of the last step, the same `Arc`, so that a
+    /// frame in which nothing else changed is known to look the same and is not drawn.
+    pub fn realtime_callback(&mut self, rect: Rect) -> PaintCallback {
+        let moved = self.last_instant.is_none_or(|at| at.elapsed() >= FRAME_TIME);
+        if !moved && let Some(shown) = self.shown.as_ref().filter(|shown| shown.rect == rect) {
+            return shown.clone();
+        }
+        if moved {
+            self.step_realtime();
+        }
+        let callback = self.paint_callback(rect);
+        self.shown = Some(callback.clone());
+        callback
     }
 
     /// Advances the simulation by the real time since the last call.
@@ -2588,6 +2609,23 @@ mod tests {
                 "{view:?} focus box"
             );
         }
+    }
+
+    #[test]
+    fn the_callback_is_the_same_one_until_the_scene_moves() {
+        let mut bg = Bg3d::new(true);
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(8.0, 6.0));
+        let first = bg.realtime_callback(rect);
+        // As if the step had just been made, however slow this test runs.
+        bg.last_instant = Some(Instant::now() + Duration::from_secs(60));
+        assert!(bg.realtime_callback(rect) == first, "between two steps");
+        let wider = rect.expand(1.0);
+        assert!(bg.realtime_callback(wider) != first, "another place");
+        let shown = bg.realtime_callback(wider);
+        bg.last_instant = Instant::now().checked_sub(FRAME_TIME);
+        let time = bg.time;
+        assert!(bg.realtime_callback(wider) != shown, "after a step");
+        assert!(bg.time > time, "the scene moved");
     }
 
     #[test]

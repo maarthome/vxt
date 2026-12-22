@@ -17,6 +17,37 @@ use crate::{renderer::Renderer, GraphicsConfig};
 /// The most passes a frame runs when a pass asks to be discarded (see `on_frame`).
 const MAX_PASSES: usize = 3;
 
+/// Whether a frame that looks like the one on screen is left undrawn. vxt-plugin. Windows only, where
+/// `Window::is_visible` tells when the window's picture may be missing.
+const SKIP_UNCHANGED: bool = cfg!(target_os = "windows");
+
+/// An unchanged frame is still drawn this long after the last one, in case the system lost the
+/// window's picture (a display change, a restarted graphics driver).
+const REDRAW_AFTER: Duration = Duration::from_secs(1);
+
+/// The frame on screen: all that decides what the renderer draws, besides texture changes.
+/// vxt-plugin.
+struct Drawn {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    physical_size: PhySize,
+    pixels_per_point: f32,
+    bg_color: Rgba,
+    at: Instant,
+}
+
+impl Drawn {
+    /// Whether drawing `new` at `now` would give the picture already on screen. A paint callback is
+    /// the same only if it is the same `Arc`, so a new one always draws.
+    fn covers(&self, new: &FullOutput, physical_size: PhySize, bg_color: Rgba, now: Instant) -> bool {
+        new.textures_delta.is_empty()
+            && now.saturating_duration_since(self.at) < REDRAW_AFTER
+            && self.physical_size == physical_size
+            && self.pixels_per_point == new.pixels_per_point
+            && self.bg_color == bg_color
+            && self.shapes == new.shapes
+    }
+}
+
 /// Add the texture changes of a newer frame to those `held` back from frames that were not drawn.
 /// A whole image replaces what was held for its texture, and a freed texture's images are dropped,
 /// so that a window hidden for hours holds at most one whole image per texture. vxt-plugin.
@@ -213,6 +244,8 @@ where
     repaint_after: Option<Instant>,
     /// Texture changes of the frames not drawn since the last drawn one (see `hold_textures`).
     held_textures: egui::TexturesDelta,
+    /// The frame on screen, or `None` when the next one must be drawn whatever it shows.
+    drawn: Option<Drawn>,
     keyboard_bridge: Option<Arc<KeyboardBridge>>,
     had_keyboard_input: bool,
 }
@@ -330,6 +363,7 @@ where
             close_requested,
             repaint_after: Some(start_time),
             held_textures: egui::TexturesDelta::default(),
+            drawn: None,
             keyboard_bridge,
             had_keyboard_input: false,
         }
@@ -572,6 +606,14 @@ where
             // time, with some OpenGL drivers most of a core. The passes above still ran, since the
             // user code does more than draw. The first tick after the window is back draws.
             hold_textures(&mut self.held_textures, std::mem::take(&mut full_output.textures_delta));
+            self.drawn = None;
+            self.repaint_after = Some(now);
+        } else if do_repaint_now
+            && self.drawn.as_ref().is_some_and(|drawn| {
+                drawn.covers(&full_output, self.physical_size, self.bg_color, now)
+            })
+        {
+            // vxt-plugin: the picture on screen is already this one. Checked again at the next tick.
             self.repaint_after = Some(now);
         } else if do_repaint_now {
             if !self.held_textures.is_empty() {
@@ -579,6 +621,13 @@ where
                 hold_textures(&mut self.held_textures, newer);
                 full_output.textures_delta = std::mem::take(&mut self.held_textures);
             }
+            self.drawn = SKIP_UNCHANGED.then(|| Drawn {
+                shapes: full_output.shapes.clone(),
+                physical_size: self.physical_size,
+                pixels_per_point: full_output.pixels_per_point,
+                bg_color: self.bg_color,
+                at: now,
+            });
             // The pixels per point of the last pass: the one its shapes were laid out at.
             self.renderer.render(
                 #[cfg(feature = "opengl")]
@@ -1058,6 +1107,43 @@ mod tests {
     fn patch(id: u64) -> (egui::TextureId, egui::epaint::ImageDelta) {
         let options = egui::TextureOptions::NEAREST;
         (egui::TextureId::Managed(id), egui::epaint::ImageDelta::partial([0, 0], image(1), options))
+    }
+
+    #[test]
+    fn only_a_frame_that_looks_the_same_is_covered() {
+        let rect = Rect::from_min_size(pos2(1.0, 2.0), vec2(3.0, 4.0));
+        let clipped = |shape| egui::epaint::ClippedShape { clip_rect: rect, shape };
+        let filled = |color| clipped(egui::Shape::rect_filled(rect, 0.0, color));
+        let callback = || {
+            clipped(egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(0u8) }))
+        };
+        let frame = |shapes: &[egui::epaint::ClippedShape]| FullOutput {
+            shapes: shapes.to_vec(),
+            pixels_per_point: 1.0,
+            ..FullOutput::default()
+        };
+        let shapes = [filled(egui::Color32::RED), callback()];
+        let (size, bg, at) = (PhySize::new(8, 6), Rgba::BLACK, Instant::now());
+        let drawn = Drawn {
+            shapes: shapes.to_vec(),
+            physical_size: size,
+            pixels_per_point: 1.0,
+            bg_color: bg,
+            at,
+        };
+        assert!(drawn.covers(&frame(&shapes), size, bg, at), "the same frame");
+        let recoloured = [filled(egui::Color32::BLUE), shapes[1].clone()];
+        assert!(!drawn.covers(&frame(&recoloured), size, bg, at), "another colour");
+        assert!(!drawn.covers(&frame(&[shapes[0].clone(), callback()]), size, bg, at), "a new callback");
+        assert!(!drawn.covers(&frame(&shapes[..1]), size, bg, at), "a shape less");
+        assert!(!drawn.covers(&frame(&shapes), PhySize::new(9, 6), bg, at), "another size");
+        assert!(!drawn.covers(&frame(&shapes), size, Rgba::WHITE, at), "another background");
+        assert!(!drawn.covers(&frame(&shapes), size, bg, at + REDRAW_AFTER), "drawn long ago");
+        let zoomed = FullOutput { pixels_per_point: 2.0, ..frame(&shapes) };
+        assert!(!drawn.covers(&zoomed, size, bg, at), "another scale");
+        let mut textured = frame(&shapes);
+        textured.textures_delta.set.push(whole(1, 1));
+        assert!(!drawn.covers(&textured, size, bg, at), "a new texture image");
     }
 
     #[test]

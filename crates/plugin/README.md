@@ -184,6 +184,11 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
 - `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
   vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
   baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
+- `vendor/egui-baseview/src/window.rs`: on Windows, a frame that looks like the one on screen is not
+  drawn. The UI code runs at every tick as before, and its shapes, size and texture changes are compared
+  with those last drawn, so a widget needs no repaint request of its own. The picture is drawn at least
+  once a second all the same, in case the system lost it. The HD skin's 3D background moves 30 times a
+  second and keeps its paint callback in between, since a new callback always counts as a change.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: on Windows, synchronous debug output is on,
   which keeps NVIDIA's driver from running the GL calls on a thread of its own. That thread spun
   between frames and took a whole core while the editor was open (GTX 1060: 120 to 25 % of a core for

@@ -673,8 +673,7 @@ fn bg3d_frame(ui: &egui::Ui, state: &mut State, rect: Rect) -> bool {
         Some(p) => state.bg3d.set_pointer((p.x - rect.left()) / width * 2.0 - 1.0, (p.y - rect.top()) / height * 2.0 - 1.0),
         None => state.bg3d.set_pointer(0.0, 0.0),
     }
-    state.bg3d.step_realtime();
-    ui.painter().add(Shape::Callback(state.bg3d.paint_callback(rect)));
+    ui.painter().add(Shape::Callback(state.bg3d.realtime_callback(rect)));
     ui.ctx().request_repaint_after(Duration::from_millis(33));
     true
 }
