@@ -29,6 +29,9 @@
 //!   by interval, so it is also additive), and the panel poll, which is skipped when no boundary is
 //!   crossed and does nothing at one while nothing is pending (see [`panel_due`]).
 //!
+//! In block timing the DSP frames lag too, up to the first one that ends a DMA transfer (see
+//! `Board::frames_due`); a flush runs them after the devices it brings up to the clock.
+//!
 //! The same exactness makes the device-relative event times absolute: `cycles_to_timer_event`,
 //! `Dmac::cycles_to_event` and `Uart16550::cycles_to_event` give `c` with the event at `at + c`
 //! for devices advanced to `at`, the same cycle wherever in the lag they are asked. So the event
@@ -63,6 +66,8 @@ pub(crate) struct Lazy {
     /// The machine is inside a run call: advances may lag and the caches are kept. Off, every
     /// advance is the eager one and nothing is cached.
     pub(crate) active: bool,
+    /// DSP frames may lag past their cycle (block timing; see `Board::frames_due`).
+    pub(crate) defer_frames: bool,
     /// Cycle the devices have been advanced to.
     pub(crate) from: u64,
     /// Cycle the machine has advanced them to (`from..to` is the lag, which holds no event).
@@ -90,6 +95,7 @@ impl Default for Lazy {
         Self {
             eager: false,
             active: false,
+            defer_frames: false,
             from: 0,
             to: 0,
             // Every cache starts out of date.
@@ -155,7 +161,7 @@ pub(crate) fn due(board: &Board, panel_seen: usize, at: u64) -> u64 {
         due = due.min(r);
     }
     if board.dsp_enabled {
-        due = due.min(board.dsp.next_frame_cycle());
+        due = due.min(board.frames_due());
     }
     due
 }
@@ -214,6 +220,10 @@ impl Board {
         }
         if CHECK {
             self.check_flush();
+        }
+        // The frames that lag with the devices, which end no transfer.
+        if self.lazy.defer_frames {
+            self.run_audio_frames(self.lazy.to);
         }
     }
 
@@ -295,7 +305,7 @@ impl Board {
             self.lazy.shadow = Some(Box::new(Shadow { soc: self.soc.clone(), uart: self.uart.clone() }));
         }
         let d = now - prev;
-        let frame_due = self.dsp_enabled && self.dsp.next_frame_cycle() <= now;
+        let frame_due = self.dsp_enabled && self.frames_due() <= now;
         let irl_due = self.next_irl_raise(prev).is_some_and(|r| r <= now);
         let poll_busy = prev / PANEL_POLL_CYCLES != now / PANEL_POLL_CYCLES && !panel_poll_is_idle(self, panel_seen, now);
         let sh = self.lazy.shadow.as_mut().expect("shadow while lagging");

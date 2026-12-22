@@ -17,7 +17,7 @@ use std::ffi::c_void;
 use sh4::{Bus, Cpu, RamRegion};
 
 use crate::inline::HW_DN_FLUSH;
-use crate::{JitHost, RunOutcome, Start};
+use crate::{DIRECT_SLOTS, JitHost, Key, RunOutcome, Start};
 
 /// Enable hardware flush-to-zero for subnormals (`FPCR.FZ` on aarch64, `MXCSR.FTZ|DAZ` on `x86_64`)
 /// while running `FPSCR.DN = 1` blocks. Returns the previous control register value to restore.
@@ -648,6 +648,56 @@ pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
     unsafe { step_from(ctx, pc) }
 }
 
+/// The hand-written backend's code left the run. Set it up to go on at the CPU's PC, as the
+/// dispatcher would start the next run: true when it does, with the block to enter in `ctx.entry`.
+/// After a device access or at the cycle limit the devices are brought up to date first; a step that
+/// ran on the helper without one (an access to a register of the CPU itself) left for no other
+/// reason. Anything the dispatcher has to see (an interrupt, a stop, a block that is not linked or that
+/// became hot) ends the run.
+fn resume<H: JitHost>(ctx: &mut BlockCtx, clk: &mut Clock, cpu: &Cpu, host: &mut H, dn: bool, hot: u64) -> bool {
+    if clk.kind & !EXIT_MMIO != 0 || cpu.is_sleeping() {
+        return false;
+    }
+    if clk.kind != 0 || ctx.cycles >= ctx.cycle_limit {
+        let now = clk.start_cycles + ctx.cycles;
+        host.set_position(ctx.last_pc, clk.start_steps + ctx.steps - 1);
+        host.advance(clk.synced, now);
+        clk.synced = now;
+        let Some(budget) = host.resume(cpu, now) else {
+            return false;
+        };
+        ctx.cycle_limit = budget.limit - clk.start_cycles;
+        ctx.irq = budget.irq;
+    } else if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < ctx.irq || host.bus().code_pages_dirty() {
+        return false;
+    }
+    let (pc, key) = (cpu.pc, Key::of_cpu(cpu));
+    if (cpu.fpscr & sh4::cpu::fpscr::DN != 0) != dn {
+        return false;
+    }
+    let bit = (pc >> 1) as usize & (STOP_BITS - 1);
+    let slot = ((pc >> 1) ^ (pc >> 13) ^ u32::from(key.bits())) as usize & (DIRECT_SLOTS - 1);
+    // SAFETY: `stops` has `STOP_BYTES` bytes and `links` and `link_hits` have `DIRECT_SLOTS` entries for the
+    // whole run (see `BlockCtx`), and the masks keep the indices inside. The compiled code is not
+    // running.
+    let (stop, link, hits) = unsafe {
+        (*ctx.stops.add(bit >> 3) >> (bit & 7) & 1 != 0, *ctx.links.add(slot), &mut *ctx.link_hits.add(slot))
+    };
+    let steps = u64::from(link.key_steps >> 8);
+    if stop || link.pc != pc || link.key_bits() != key.bits() || link.func == 0 || ctx.steps + steps > ctx.step_limit {
+        return false;
+    }
+    if hot > 0 {
+        *hits += 1;
+        if *hits == hot {
+            return false;
+        }
+    }
+    clk.kind = 0;
+    ctx.entry = link.func;
+    true
+}
+
 /// Run compiled block `func` against `cpu` and `host`, starting at `start`, and chain into the
 /// compiled blocks reachable through `links` while `chain` allows.
 ///
@@ -668,6 +718,7 @@ pub fn execute<H: JitHost>(
     stops: *const u8,
     hw_dn_scoped: bool,
     entry: usize,
+    hot: u64,
 ) -> RunOutcome {
     let cpu_ptr = std::ptr::from_mut(cpu);
     let code_bits = host.bus().code_page_bits().as_ptr();
@@ -711,6 +762,7 @@ pub fn execute<H: JitHost>(
     ctx.env = (&raw mut env).cast::<c_void>();
     let mut f = func;
     let mut entries = 0u64;
+    let host_resumes = host.resumes();
     loop {
         entries += 1;
         // SAFETY: `f` is the entry of a block compiled for this process by `codegen` with the
@@ -722,6 +774,14 @@ pub fn execute<H: JitHost>(
         // calls `jit_step` (directly or through `ctx.helper`) with this context.
         let next = unsafe { f(&raw mut ctx) };
         if next == 0 {
+            if entry == 0 || !host_resumes {
+                break;
+            }
+            // SAFETY: the pointers `env` holds for the steps; no compiled code is running.
+            let (cpu, host) = unsafe { (&*env.cpu, &mut *env.host) };
+            if resume(&mut ctx, &mut env.clk, cpu, host, dn, hot) {
+                continue;
+            }
             break;
         }
         // SAFETY: a non-zero return is the entry of a live compiled block (see above).

@@ -317,6 +317,19 @@ impl Dmac {
         }
     }
 
+    /// [`Dmac::finish_unit`] for `n` units in a row of an incrementing or fixed transfer (`n` at least
+    /// one and at most the count left).
+    pub(crate) fn finish_units(&mut self, job: &DmaJob, n: u32) {
+        let c = &mut self.channels[job.channel];
+        c.sar = advance(c.sar, job.src_mode, job.unit * (n - 1));
+        c.dar = advance(c.dar, job.dst_mode, job.unit * (n - 1));
+        c.tcr -= n - 1;
+        let s = &mut self.stats[job.channel];
+        s.started += u64::from(n - 1);
+        s.bytes += u64::from(job.unit) * u64::from(n - 1);
+        self.finish_unit(job);
+    }
+
     /// Advance the completion countdowns by `cycles` CPU cycles; a channel whose countdown runs
     /// out gets TE set.
     #[inline]

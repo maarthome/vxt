@@ -100,6 +100,27 @@ pub trait JitHost {
     fn set_position(&mut self, pc: u32, step: u64);
     /// Advance every device from absolute cycle `from` to `to` (`from <= to`).
     fn advance(&mut self, from: u64, to: u64);
+    /// Whether a run may go on after a device access or at its cycle limit, once the devices are up
+    /// to date ([`JitHost::resume`]); otherwise it ends there. For block timing only.
+    fn resumes(&self) -> bool {
+        false
+    }
+    /// The devices are at `now`, the end of the last step of the run. The run's new budget when the
+    /// dispatcher would enter compiled code at once: the CPU is awake, takes no interrupt, no code was
+    /// written, and `now` is before the next event.
+    fn resume(&mut self, cpu: &Cpu, now: u64) -> Option<Resume> {
+        let _ = (cpu, now);
+        None
+    }
+}
+
+/// The budget of a run that goes on (see [`JitHost::resume`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    /// Absolute cycle of the next device event.
+    pub limit: u64,
+    /// The pending interrupt (see [`runtime::BlockCtx::irq`]).
+    pub irq: u32,
 }
 
 /// Where a block starts: the machine's clock and step count when the block is entered.
@@ -1215,6 +1236,7 @@ impl Jit {
             stops,
             self.hw_dn_scoped,
             entry,
+            self.region_hot,
         );
         self.stats.runs += 1;
         self.stats.block_steps += outcome.steps;

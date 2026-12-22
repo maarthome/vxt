@@ -487,9 +487,105 @@ impl Board {
         if !self.dsp_enabled {
             return;
         }
-        while self.dsp.next_frame_cycle() <= now {
-            self.run_audio_frame();
+        loop {
+            let due = self.dsp.frames_due(now);
+            if due == 0 {
+                return;
+            }
+            if !self.run_audio_batch(due) {
+                self.run_audio_frame();
+            }
         }
+    }
+
+    /// Flash changed since [`sh4::Bus::take_flash_written`].
+    pub(crate) fn flash_dirty(&self) -> bool {
+        self.flash_written
+    }
+
+    /// Most frames that lag behind the clock (see [`Board::frames_due`]).
+    const MAX_FRAME_LAG: u64 = 32;
+
+    /// The cycle by which the DSP frames must have run. In exact timing every frame runs when it is
+    /// due. In block timing (`Lazy::defer_frames`) frames may lag, so that several run together:
+    /// until a device is accessed, until the frame that ends a paced channel's transfer (its
+    /// interrupt is on time), and for [`Board::MAX_FRAME_LAG`] frames at most. A lagging frame reads
+    /// and writes its DMA buffers late, by less than the transfer the CPU was told of last.
+    #[must_use]
+    pub(crate) fn frames_due(&self) -> u64 {
+        if !self.lazy.defer_frames || !self.lazy.active || self.esp.log_enabled || self.audio_capture_limit != 0 {
+            return self.dsp.next_frame_cycle();
+        }
+        let mut frames = Self::MAX_FRAME_LAG;
+        for ch in [0, 1] {
+            if self.dreq_paced(ch) && self.soc.dmac.paced_ready(ch) {
+                frames = frames.min(u64::from(self.soc.dmac.channels[ch].tcr));
+            }
+        }
+        self.dsp.frame_cycle(frames.max(1) - 1)
+    }
+
+    /// Run up to `due` frames at once: both DREQ-paced channels armed on incrementing RAM <-> DSP
+    /// AREA1, no ESP logging, no raw DMA capture. False, with nothing done, when that is not so.
+    fn run_audio_batch(&mut self, due: u64) -> bool {
+        if self.esp.log_enabled
+            || self.audio_capture_limit != 0
+            || !self.dreq_paced(1)
+            || !self.dreq_paced(0)
+            || !self.soc.dmac.paced_ready(1)
+            || !self.soc.dmac.paced_ready(0)
+        {
+            return false;
+        }
+        let j1 = self.soc.dmac.unit_job(1);
+        let j0 = self.soc.dmac.unit_job(0);
+        let (src1, dst1) = (phys(j1.src), phys(j1.dst));
+        let (src0, dst0) = (phys(j0.src), phys(j0.dst));
+        if j1.unit != 32
+            || j1.src_mode != 1
+            || j1.dst_mode != 0
+            || !self.dsp_audio_in(dst1)
+            || j0.unit != 32
+            || j0.src_mode != 0
+            || j0.dst_mode != 1
+            || !self.dsp_audio_out(src0)
+        {
+            return false;
+        }
+        let units = self.soc.dmac.channels[0].tcr.min(self.soc.dmac.channels[1].tcr);
+        let n = due.min(u64::from(units)) as usize;
+        let len = 32 * n;
+        let ram = |b: &Self, at: u32| {
+            Self::sdram_index(at)
+                .filter(|&i| i + len <= SDRAM_SIZE)
+                .map(|i| (true, i))
+                .or_else(|| b.xt_ram_index(at).filter(|&i| i + len <= b.xt_ram.len()).map(|i| (false, i)))
+        };
+        let (Some((s_main, s)), Some((d_main, d))) = (ram(self, src1), ram(self, dst0)) else {
+            return false;
+        };
+        self.dsp.discard_inputs();
+        self.dsp.discard_outputs();
+        self.device_access();
+        self.audio_dma_jobs += n as u64;
+        for i in 0..n {
+            let from = if s_main { &self.sdram } else { &self.xt_ram };
+            let mut words = [0i32; 8];
+            for (w, b) in words.iter_mut().zip(from[s + 32 * i..s + 32 * i + 32].as_chunks::<4>().0) {
+                *w = i32::from_le_bytes(*b);
+            }
+            let outs = self.dsp.run_audio_frame_direct(&words);
+            let to = if d_main { &mut self.sdram } else { &mut self.xt_ram };
+            for (b, w) in to[d + 32 * i..d + 32 * i + 32].as_chunks_mut::<4>().0.iter_mut().zip(outs) {
+                *b = w.to_le_bytes();
+            }
+        }
+        for page in dst0 >> 12..=(dst0 + len as u32 - 1) >> 12 {
+            self.ram_written(page << 12);
+        }
+        self.soc.dmac.finish_units(&j1, n as u32);
+        self.soc.dmac.finish_units(&j0, n as u32);
+        true
     }
 
     fn run_audio_frame(&mut self) {

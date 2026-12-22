@@ -94,6 +94,7 @@ mod tests {
                 stops.as_ptr(),
                 false,
                 fragment,
+                0,
             )
         }
     }

@@ -396,6 +396,12 @@ impl Dsp {
         self.frame_cycle(0)
     }
 
+    /// Frames due by cycle `now` that have not run.
+    #[must_use]
+    pub(crate) fn frames_due(&self, now: u64) -> u64 {
+        cycle_to_frames(now).saturating_sub(self.frames)
+    }
+
     /// Cycle at which the frame `ahead` frames after the next one is due (`0` is the next frame).
     #[must_use]
     pub fn frame_cycle(&self, ahead: u64) -> u64 {

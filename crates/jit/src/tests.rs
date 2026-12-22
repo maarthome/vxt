@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
 use crate::code_cache::{CodeCache, MacKey, code_key};
-use crate::{Backend, Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
+use crate::{Backend, Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Resume, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
 const RAM: usize = 16 << 20;
@@ -1659,6 +1659,109 @@ fn random_mode_switches_match_interpreter() {
         }
     }
     assert!(regions > 80, "regions formed: {regions}");
+}
+
+/// A host that lets runs go on after device accesses and at their cycle limit ([`JitHost::resume`]),
+/// with a random next event each time, and refuses now and then.
+struct ResumingHost {
+    bus: TestBus,
+    rng: Rng,
+    /// Cycle the devices are at.
+    synced: u64,
+    resumed: u64,
+}
+
+impl JitHost for ResumingHost {
+    type Bus = TestBus;
+    fn bus(&mut self) -> &mut TestBus {
+        &mut self.bus
+    }
+    fn set_position(&mut self, _pc: u32, _step: u64) {}
+    fn advance(&mut self, from: u64, to: u64) {
+        assert!(from == self.synced && to >= from, "devices at {}, advanced from {from} to {to}", self.synced);
+        self.synced = to;
+    }
+    fn resumes(&self) -> bool {
+        true
+    }
+    fn resume(&mut self, cpu: &Cpu, now: u64) -> Option<Resume> {
+        assert_eq!(self.synced, now, "resumed with the devices behind");
+        if cpu.is_sleeping() || self.bus.code_pages_dirty() || self.rng.below(8) == 0 {
+            return None;
+        }
+        self.resumed += 1;
+        Some(Resume { limit: now + 1 + self.rng.below(300), irq: 0 })
+    }
+}
+
+/// Runs that go on in place, over the structured random programs: every run must end with the
+/// interpreter's state after the same number of steps and cycles, within its step limit.
+#[test]
+fn resumed_runs_match_interpreter() {
+    let mut resumed = 0;
+    for seed in 1..=100u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+        let mut code = random_cfg(&mut rng);
+        if seed % 3 == 0 {
+            // Mode switches between plain operations: a run may go on under another key.
+            for at in 1..code.len() {
+                let plain = |op: u16| !sh4::decode::decode(op).is_branch();
+                if plain(code[at]) && plain(code[at - 1]) && rng.below(6) == 0 {
+                    code[at] = [0xFBFD, 0xF3FD][rng.below(2) as usize];
+                }
+            }
+        }
+        let regs = random_regs(&mut rng);
+        let mut fr = [[0u32; 16]; 2];
+        for r in fr.iter_mut().flatten() {
+            *r = random_fr(&mut rng);
+        }
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r = regs;
+            cpu.fpscr = 0x0004_0001;
+            cpu.fr = fr;
+        };
+        let program = [(CFG_BASE, code)];
+        let (mut cpu_i, mut bus_i) = start_state(&program, &setup);
+        let (mut cpu, bus) = start_state(&program, &setup);
+        let mut host = ResumingHost { bus, rng, synced: 0, resumed: 0 };
+        let mut jit = Jit::with_backend(Backend::Hand).expect("JIT");
+        jit.set_block_timing(true);
+        jit.set_region_hot(if seed % 2 == 0 { TEST_REGION_HOT } else { 0 });
+        let (mut total, mut interp) = (Totals { cycles: 0, steps: 0 }, Totals { cycles: 0, steps: 0 });
+        while total.steps < 4000 {
+            let dirty = host.bus.take_dirty_code_pages();
+            if !dirty.is_empty() {
+                jit.invalidate_pages(&dirty);
+            }
+            let step_limit = (1 + host.rng.below(1500)).min(4000 - total.steps);
+            match jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)) {
+                Some(id) if u64::from(jit.info(id).steps) <= step_limit => {
+                    let chain = Chain { cycle_limit: 1 + host.rng.below(300), step_limit };
+                    let out = jit.run(id, &mut cpu, &mut host, Start { cycles: total.cycles, steps: total.steps }, chain);
+                    assert!(out.steps <= step_limit, "seed {seed}: {} steps of {step_limit}", out.steps);
+                    total.steps += out.steps;
+                    total.cycles += out.cycles;
+                }
+                _ => {
+                    total.cycles += u64::from(cpu.step(&mut host.bus));
+                    total.steps += 1;
+                }
+            }
+            // The rest of the run's cycles, as the dispatcher would.
+            host.synced = total.cycles;
+            while interp.steps < total.steps {
+                interp.cycles += u64::from(cpu_i.step(&mut bus_i));
+                interp.steps += 1;
+            }
+            let at = format!("seed {seed}, step {}", total.steps);
+            assert_eq!(interp, total, "{at}: cycles and steps differ");
+            assert_eq!(format!("{cpu_i:?}"), format!("{cpu:?}"), "{at}: CPU state differs");
+            assert!(bus_i.mem == host.bus.mem, "{at}: RAM differs");
+        }
+        resumed += host.resumed;
+    }
+    assert!(resumed > 2000, "{resumed} runs went on");
 }
 
 /// Budgets at every point: the same structured programs with step limits from 1 to 200 (every

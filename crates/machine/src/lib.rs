@@ -39,7 +39,7 @@ pub use video::Video;
 use std::collections::HashMap;
 
 use sh4::Bus as _;
-use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Start};
+use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Resume, Start};
 
 /// Roland model whose board is being emulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -174,7 +174,7 @@ pub const HOT_PERIOD: u64 = 997;
 /// A JIT unit runs at most this many steps when idle skipping is on. Active compute loop heads
 /// are suppressed from `jit.stops` once observed changing state, while proven idle heads stay
 /// armed; this cap still catches any newly-entered idle loop that lacked a static stop.
-const IDLE_UNIT: u64 = 4096;
+const IDLE_UNIT: u64 = 1 << 16;
 
 const fn no_step_limit() -> u64 {
     u64::MAX
@@ -276,6 +276,7 @@ impl Machine {
     /// and a run may end up to one unit after `stop_at`. Changing the mode flushes the JIT's cache.
     pub fn set_block_timing(&mut self, on: bool) {
         self.block_timing = on;
+        self.board.lazy.defer_frames = on;
         if let Some(jit) = self.jit.as_deref_mut() {
             jit.set_block_timing(on);
         }
@@ -367,7 +368,7 @@ impl Machine {
         let (mut m, _): (Machine, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
         m.stop_at = self.stop_at;
-        m.block_timing = self.block_timing;
+        m.set_block_timing(self.block_timing);
         m.idle_skip = self.idle_skip;
         m.idle_profile = self.idle_profile;
         m.step_limit = self.step_limit;
@@ -813,9 +814,9 @@ impl Machine {
                 i += HOT_PERIOD;
             }
         }
-        let frames = self.board.dsp.frames();
+        // Whether they run now or lag.
+        self.idle.stats.quiet_frames += self.board.dsp.frames_due(now + k * len);
         self.jump_proven(now + k * len, pcs, ends, self.steps, len);
-        self.idle.stats.quiet_frames += self.board.dsp.frames() - frames;
         self.steps += k * n;
         self.cpu.retired += k * instructions;
         self.idle.stats.skipped_iterations += k;
@@ -874,7 +875,8 @@ impl Machine {
         let now = self.cycles;
         let n = pcs.len() as u64;
         let mut at = now;
-        loop {
+        // Frames that may lag need no position of their own.
+        while !self.board.lazy.defer_frames || self.board.esp.log_enabled {
             let frame = self.board.dsp.next_frame_cycle();
             if frame > target {
                 break;
@@ -1045,7 +1047,7 @@ impl Machine {
     /// block timing the end may lie past `cap`: the events in between (DSP frames included) are
     /// handled by that final device advance, late by at most one unit.
     fn exec_block(&mut self, id: BlockId, cap: u64, max_steps: u64) -> u64 {
-        let Self { cpu, board, jit, panel_seen, cycles, steps, .. } = self;
+        let Self { cpu, board, jit, panel_seen, cycles, steps, stop_at, block_timing, .. } = self;
         let jit = jit.as_deref_mut().expect("jit checked by run_unit");
         let start_cycles = *cycles;
         let start = Start { cycles: start_cycles, steps: *steps };
@@ -1054,7 +1056,8 @@ impl Machine {
             step_limit: max_steps,
         };
         let outcome = {
-            let mut host = Host { board: &mut *board, panel_seen: &mut *panel_seen };
+            let mut host =
+                Host { board: &mut *board, panel_seen: &mut *panel_seen, stop_at: *stop_at, resumes: *block_timing };
             jit.run(id, cpu, &mut host, start, chain)
         };
         // The interpreter leaves the board at the PC and step of the last step it ran.
@@ -1214,9 +1217,9 @@ fn event_cap_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u6
     let mut cap = event_cap_base_at(board, panel_seen, stop_at, at, now);
     if board.dreq_pending() {
         // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may
-        // run past it. A block in block timing may; the frame then runs late, in the device
+        // run past it (in block timing, past the frame that ends a transfer; see `Board::frames_due`). A block in block timing may; the frame then runs late, in the device
         // advance at the end of the run (`exec_block`), before anything else is dispatched.
-        cap = cap.min(board.dsp.next_frame_cycle());
+        cap = cap.min(board.frames_due());
     }
     cap
 }
@@ -1333,6 +1336,10 @@ fn next_block(
 struct Host<'a> {
     board: &'a mut Board,
     panel_seen: &'a mut usize,
+    /// The machine's [`Machine::stop_at`].
+    stop_at: u64,
+    /// Runs go on after device accesses and events (block timing).
+    resumes: bool,
 }
 
 impl JitHost for Host<'_> {
@@ -1346,6 +1353,20 @@ impl JitHost for Host<'_> {
     }
     fn advance(&mut self, from: u64, to: u64) {
         advance_devices(self.board, self.panel_seen, from, to);
+    }
+    fn resumes(&self) -> bool {
+        self.resumes
+    }
+    fn resume(&mut self, cpu: &Cpu, now: u64) -> Option<Resume> {
+        if cpu.is_sleeping() || self.board.code_pages_dirty() || self.board.flash_dirty() {
+            return None;
+        }
+        let irq = self.board.pending_interrupt().map_or(0, |(level, _)| u32::from(level) << 4);
+        if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < irq {
+            return None;
+        }
+        let limit = event_cap_cached(self.board, *self.panel_seen, self.stop_at, now);
+        (now < limit).then_some(Resume { limit, irq })
     }
 }
 
