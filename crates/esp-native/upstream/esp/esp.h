@@ -16,6 +16,7 @@
 #include "esp_interpreter.h"
 #include "esp_jit.h"
 #include "esp_program.h"
+#include "esp_specialize.h"
 
 #include "custom_chips/jitCompileWorker.h"
 
@@ -53,13 +54,37 @@ namespace esp
 			m_interpreter.reset();
 			m_seenStructure = ~0ull;
 			m_quietFrames = 0;
+			stateChanged();
+		}
+		// esp-native: the runtime image was changed from outside (a restored state).
+		void stateChanged()
+		{
+#if CHIPS_JIT_X86_64
+			m_second.stateChanged();
+#endif
 		}
 
 		void setEngine(Engine engine) { m_engine = engine; }
 		Engine engine() const { return m_engine; }
 		// Compile on the calling thread (tests, deterministic tools).
-		void setBackgroundCompile(bool background) { m_compiler.setSynchronous(!background); }
+		void setBackgroundCompile(bool background) 
+		{
+			m_compiler.setSynchronous(!background);
+#if CHIPS_JIT_X86_64
+			m_second.setSynchronous(!background);
+#endif
+		}
 		const Statistics& statistics() const { return m_stats; }
+		// esp-native: frames on second-tier kernels, their compiles, the last one's code bytes and assumptions.
+		std::array<uint64_t, 4> secondTierStatistics() const
+		{
+#if CHIPS_JIT_X86_64
+			const auto& s = m_second.statistics();
+			return {s.frames, s.compiles, s.codeSize, s.assumptions};
+#else
+			return {};
+#endif
+		}
 		bool kernelReady() const
 		{
 			return m_engine == Engine::Jit && m_compiled && m_compiled->kernel &&
@@ -68,7 +93,12 @@ namespace esp
 		}
 
 		// Host bus (MCU side).
-		void hostWrite(uint32_t address, uint8_t value) { m_interpreter.hostWrite(address, value); }
+		void hostWrite(uint32_t address, uint8_t value)
+		{
+			m_interpreter.hostWrite(address, value);
+			if ((address & 0x3fff) >= 0x2000)
+				stateChanged();	// clears or turns the rings
+		}
 		uint8_t hostRead(uint32_t address) const { return m_interpreter.hostRead(address); }
 		uint32_t readHostReg() const { return m_interpreter.readHostReg(); }
 		void writePMem(uint16_t byteAddress, uint8_t value) { m_interpreter.writePMem(byteAddress, value); }
@@ -78,6 +108,7 @@ namespace esp
 
 		void runProgram(uint32_t clocks = FRAME_CLOCKS)
 		{
+			m_ranFrame = true;
 			if (m_engine == Engine::Jit)
 			{
 				adoptCompile(clocks);
@@ -88,15 +119,30 @@ namespace esp
 			++m_stats.interpreted;
 		}
 
-		void sync() { m_interpreter.sync(); }
+		void sync()
+		{
+			m_interpreter.sync();
+			m_ranFrame = false;
+		}
 
 		// Board I/O on the shared image.
-		void writeGRAM(int32_t value, uint8_t offset) { m_runtime->writeGram(value, offset); }
+		void writeGRAM(int32_t value, uint8_t offset)
+		{
+			m_runtime->writeGram(value, offset);
+#if CHIPS_JIT_X86_64
+			// Before sync() the rings have yet to turn.
+			const auto slot = uint8_t(offset + (m_ranFrame ? 1 : 0));
+			if (m_second.varies(slot))
+				m_second.variableInput(slot, value);
+			else
+				m_second.input(slot, value);
+#endif
+		}
 		int32_t readGRAM(uint8_t offset) const { return m_runtime->readGram(offset); }
 		int32_t readIRAM0(uint8_t offset) const { return m_runtime->core[0].readIram(offset); }
 		int32_t readIRAM1(uint8_t offset) const { return m_runtime->core[1].readIram(offset); }
-		void writeIRAM0(int32_t value, uint8_t offset) { m_runtime->core[0].writeIram(value, offset); }
-		void writeIRAM1(int32_t value, uint8_t offset) { m_runtime->core[1].writeIram(value, offset); }
+		void writeIRAM0(int32_t value, uint8_t offset) { m_runtime->core[0].writeIram(value, offset); stateChanged(); }
+		void writeIRAM1(int32_t value, uint8_t offset) { m_runtime->core[1].writeIram(value, offset); stateChanged(); }
 
 		// Interrupt pins: current levels, and the edges of the last frame.
 		uint8_t readDint() const { return m_interpreter.readDint(); }
@@ -154,6 +200,10 @@ namespace esp
 		CompileKey m_requestedKey;
 		uint64_t m_seenStructure = ~0ull;
 		unsigned m_quietFrames = 0;
+		bool m_ranFrame = false;	// since the last sync()
+#if CHIPS_JIT_X86_64
+		SecondTier<lg2eramSize> m_second;
+#endif
 		// Last, so its thread is joined before anything a compile or a retired kernel touches goes away.
 		chips::JitCompileWorker<CompileMode, CompileRequest, CompiledPtr> m_compiler;
 
@@ -191,6 +241,14 @@ namespace esp
 				if (m_quietFrames >= kSettleFrames && clocks <= FRAME_CLOCKS && !eram.active() && !eram.deferredCommand &&
 					eram.nextCommandCycle <= eram.cycle && m_interpreter.batchedFrameReady())
 				{
+#if CHIPS_JIT_X86_64
+					if (m_second.run(m_interpreter, clocks, compilationConfiguration()))
+					{
+						m_interpreter.finishBatchedFrame(clocks);
+						++m_stats.native;
+						return;
+					}
+#endif
 					const auto key = compileKey(clocks);
 					if (!m_compiled || !(m_compiled->key == key))
 						requestCompile(key, clocks);

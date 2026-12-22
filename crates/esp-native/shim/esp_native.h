@@ -66,8 +66,9 @@ void esp_native_dint_edge(const EspNativeChip* chip, uint32_t i, uint32_t out[3]
 void esp_native_drain_dint_edges(EspNativeChip* chip);
 uint64_t esp_native_inhibited_frames(const EspNativeChip* chip);
 
-// out[0..5] = interpreted, native, compiles, adopted, failed.
-void esp_native_stats(const EspNativeChip* chip, uint64_t out[5]);
+// out[0..5] = interpreted, native, compiles, adopted, failed; out[5..9] = second-tier frames, compiles,
+// and the code bytes and assumed constants of its last kernel.
+void esp_native_stats(const EspNativeChip* chip, uint64_t out[9]);
 
 // Full state dump in the text format of the reference harness (esp_ref.cpp dumpState).
 // Writes up to cap bytes into buf and returns the full length; call again with a larger

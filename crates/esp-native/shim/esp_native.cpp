@@ -566,7 +566,7 @@ namespace
 		virtual void dintEdge(uint32_t i, uint32_t out[3]) const = 0;
 		virtual void drainDintEdges() = 0;
 		virtual uint64_t inhibitedFrames() const = 0;
-		virtual void stats(uint64_t out[5]) const = 0;
+		virtual void stats(uint64_t out[9]) const = 0;
 		virtual std::string dumpState(uint32_t frame, uint32_t clocks) const = 0;
 		virtual bool exportImage(std::vector<uint8_t>& out) const = 0;
 		virtual int importImage(const uint8_t* data, size_t len) = 0;
@@ -958,7 +958,7 @@ namespace
 		}
 		void drainDintEdges() override { d.drainDintEdges(); }
 		uint64_t inhibitedFrames() const override { return d.interpreter().inhibitedFrames(); }
-		void stats(uint64_t out[5]) const override
+		void stats(uint64_t out[9]) const override
 		{
 			const auto& s = d.statistics();
 			out[0] = s.interpreted;
@@ -966,12 +966,15 @@ namespace
 			out[2] = s.compiles;
 			out[3] = s.adopted;
 			out[4] = s.failed;
+			const auto second = d.secondTierStatistics();
+			std::copy(second.begin(), second.end(), out + 5);
 		}
 		std::string dumpState(uint32_t frame, uint32_t clocks) const override;
 		bool exportImage(std::vector<uint8_t>& out) const override { return esp::StateImage<N>::write(d.interpreter(), out); }
 		int importImage(const uint8_t* data, size_t len) override
 		{
 			m_gate.markPramDirty();
+			d.stateChanged();
 			return esp::StateImage<N>::read(d.interpreter(), data, len);
 		}
 
@@ -1113,7 +1116,7 @@ uint32_t esp_native_dint_edge_count(const EspNativeChip* chip) { return asChip(c
 void esp_native_dint_edge(const EspNativeChip* chip, uint32_t i, uint32_t out[3]) { asChip(chip)->dintEdge(i, out); }
 void esp_native_drain_dint_edges(EspNativeChip* chip) { asChip(chip)->drainDintEdges(); }
 uint64_t esp_native_inhibited_frames(const EspNativeChip* chip) { return asChip(chip)->inhibitedFrames(); }
-void esp_native_stats(const EspNativeChip* chip, uint64_t out[5]) { asChip(chip)->stats(out); }
+void esp_native_stats(const EspNativeChip* chip, uint64_t out[9]) { asChip(chip)->stats(out); }
 
 size_t esp_native_dump_state(const EspNativeChip* chip, uint32_t frame, uint32_t clocks, char* buf, size_t cap)
 {

@@ -64,6 +64,14 @@ pub struct Statistics {
     pub adopted: u64,
     /// Compiles that produced no kernel.
     pub failed: u64,
+    /// Frames of `native` run by a second-tier kernel (`upstream/esp/esp_specialize.h`).
+    pub specialized: u64,
+    /// Second-tier compile requests.
+    pub specialized_compiles: u64,
+    /// Machine code bytes of the last second-tier kernel.
+    pub specialized_code: u64,
+    /// State slots the last second-tier kernel takes as constant.
+    pub specialized_constants: u64,
 }
 
 /// Error from [`NativeEsp::new`].
@@ -310,10 +318,20 @@ impl NativeEsp {
     }
 
     pub fn statistics(&self) -> Statistics {
-        let mut out = [0u64; 5];
-        // SAFETY: raw is valid until Drop; out has room for the five counters.
+        let mut out = [0u64; 9];
+        // SAFETY: raw is valid until Drop; out has room for the nine counters.
         unsafe { ffi::esp_native_stats(self.raw.as_ptr(), out.as_mut_ptr()) };
-        Statistics { interpreted: out[0], native: out[1], compiles: out[2], adopted: out[3], failed: out[4] }
+        Statistics {
+            interpreted: out[0],
+            native: out[1],
+            compiles: out[2],
+            adopted: out[3],
+            failed: out[4],
+            specialized: out[5],
+            specialized_compiles: out[6],
+            specialized_code: out[7],
+            specialized_constants: out[8],
+        }
     }
 
     /// Full state dump in the reference harness's text format (see `shim/esp_native.cpp`).

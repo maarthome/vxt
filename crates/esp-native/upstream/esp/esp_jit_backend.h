@@ -16,7 +16,7 @@ namespace esp
 	template <int N> using JitBackend = JitX86<N>;
 #endif
 
-#if CHIPS_JIT_ASMJIT
+#if CHIPS_JIT_ARM64 // esp-native: x86 has it in esp_specialize.h
 	// One code allocator for every ESP; asmjit's JitAllocator is thread safe.
 	inline asmjit::JitRuntime& jitRuntime()
 	{

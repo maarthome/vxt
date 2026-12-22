@@ -5,6 +5,7 @@
 
 #include "esp_runtime.h"
 
+#include <bitset>
 #include <functional>
 
 namespace esp
@@ -98,6 +99,9 @@ namespace esp
 			const uint8_t startup[8] = {0xaa, 0, 0x90, 0x54, 0xc7, 0, 0, 0};
 			std::memcpy(configuration, startup, 8);
 			hostTailAddress[0] = hostTailAddress[1] = -1;
+			++m_tailGeneration;
+			++m_constantWordGeneration;
+			m_lastConstantWordWrite = m_wordClock;
 			iramInhibit = 0;
 			conditionalBranches = true;
 			irq0SelectCore1 = irq1SelectCore1 = false;
@@ -217,7 +221,65 @@ namespace esp
 			return (configuration[4] & (0x40 << core)) && !m_rt->framePaused && (core || !(configuration[2] & 1));
 		}
 
+		// esp-native: what second-tier kernels (esp_specialize.h) know about the words. A word the host
+		// writes again and again is live: kernels read it at run time. Writes to any other executable
+		// word advance constantWordGeneration().
+		void setWordClock(uint64_t frame) { m_wordClock = frame; }
+		uint64_t constantWordGeneration() const { return m_constantWordGeneration; }
+		uint64_t lastConstantWordWrite() const { return m_lastConstantWordWrite; }
+		const std::bitset<PRAM_WORDS>& liveWords(unsigned core) const { return m_liveWords[core]; }
+		// Makes the live words nobody wrote for `age` frames constant again; whether there were any.
+		bool coolWords(uint64_t frame, uint64_t age)
+		{
+			bool any = false;
+			for (unsigned c = 0; c < 2; ++c)
+				if (m_liveWords[c].any())
+					for (unsigned pc = 0; pc < PRAM_WORDS; ++pc)
+						if (m_liveWords[c][pc] && frame - m_wordWritten[c][pc] >= age)
+						{
+							m_liveWords[c].reset(pc);
+							any = true;
+						}
+			return any;
+		}
+		// The host-tail words as compiled frames multiply them; the generation covers every input.
+		uint64_t tailGeneration() const { return m_tailGeneration; }
+		int32_t tailCoefficient(unsigned core, unsigned k) const
+		{
+			const int32_t first = hostTailAddress[core];
+			if (first < 0) return 0;
+			const uint32_t address = uint32_t(first) + k;
+			const uint32_t word = words[core][first < int32_t(PRAM_SIZE) ? std::min(address, PRAM_SIZE - 1) : address & 0x3ff];
+			return int32_t(int8_t(word & 255)) * (1 << (7 - shiftAmount((word >> 8) & 3)));
+		}
+
 	protected:
+		uint64_t m_wordClock = 0, m_constantWordGeneration = 0, m_lastConstantWordWrite = 0, m_tailGeneration = 0;
+		uint64_t m_wordWritten[2][PRAM_WORDS] = {};
+		uint8_t m_wordWrites[2][PRAM_WORDS] = {};
+		std::bitset<PRAM_WORDS> m_liveWords[2];
+		void noteWordWrite(unsigned core, unsigned pc)
+		{
+			++m_tailGeneration;
+			if (pc >= PRAM_SIZE || m_liveWords[core][pc])
+			{
+				m_wordWritten[core][pc] = m_wordClock;
+				return;
+			}
+			// Loading a program takes a few passes over it; a word that keeps changing after that is live.
+			const uint64_t gap = m_wordClock - m_wordWritten[core][pc];
+			uint8_t& times = m_wordWrites[core][pc];
+			if (gap >= 22050) times = 0;
+			else if (gap > 32 && ++times >= 6)
+			{
+				m_liveWords[core].set(pc);
+				times = 0;
+			}
+			m_wordWritten[core][pc] = m_wordClock;
+			++m_constantWordGeneration;
+			m_lastConstantWordWrite = m_wordClock;
+		}
+
 		// Host aperture: 1024 words per core, the first 768 executable. A branch can
 		// target 768..1023 and that word executes once before the PC runs out.
 		uint32_t words[2][PRAM_WORDS] = {};
@@ -303,6 +365,7 @@ namespace esp
 			uint32_t& word = words[core][pc];
 			if (word == value) return;
 			const uint32_t before = word;
+			noteWordWrite(core, pc);
 			// Kernels specialize on which words carry ERAM commands, reachable or not.
 			if (core == 1 && pc < PRAM_SIZE && ((before ^ value) & 0x0c000000u)) ++m_structureGeneration;
 			word = value;
@@ -328,6 +391,7 @@ namespace esp
 		void commitHostWord(uint32_t address)
 		{
 			const unsigned addr = address >> 2;
+			++m_tailGeneration;
 			// Byte 3 commits the selection in every mode; 2003.bit3 also selects
 			// the other core's host-tail window, including read select.
 			hostTailAddress[(addr >> 10) & 1] = int32_t(addr & 0x3ff);
