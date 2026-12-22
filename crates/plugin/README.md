@@ -184,6 +184,10 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
 - `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
   vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
   baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
+- `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: on Windows, synchronous debug output is on,
+  which keeps NVIDIA's driver from running the GL calls on a thread of its own. That thread spun
+  between frames and took a whole core while the editor was open (GTX 1060: 120 to 25 % of a core for
+  the standalone, idle). Drivers without debug output are left alone.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is
   no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's

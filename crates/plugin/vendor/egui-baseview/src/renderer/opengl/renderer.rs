@@ -33,6 +33,24 @@ impl Default for GraphicsConfig {
     }
 }
 
+/// Ask the driver to run the GL calls on the calling thread. vxt-plugin.
+///
+/// NVIDIA's Windows driver hands them to a thread of its own, which then spins between frames and
+/// takes a whole core for a small window. Synchronous debug output needs each call to finish before
+/// it returns, so the driver stops using that thread. This is a side effect NVIDIA does not promise;
+/// without it nothing changes but the CPU time. No debug callback is set, so nothing is reported.
+#[cfg(target_os = "windows")]
+fn keep_driver_on_this_thread(gl: &egui_glow::glow::Context) {
+    use egui_glow::glow::{HasContext as _, DEBUG_OUTPUT, DEBUG_OUTPUT_SYNCHRONOUS};
+    if gl.supports_debug() {
+        // SAFETY: the context is current, and it has both capabilities when it supports debug output.
+        unsafe {
+            gl.enable(DEBUG_OUTPUT);
+            gl.enable(DEBUG_OUTPUT_SYNCHRONOUS);
+        }
+    }
+}
+
 pub struct Renderer {
     glow_context: Arc<egui_glow::glow::Context>,
     /// Dropped by hand in `Drop`, and only after `destroy` ran in this renderer's own context.
@@ -51,6 +69,8 @@ impl Renderer {
         let glow_context = Arc::new(unsafe {
             egui_glow::glow::Context::from_loader_function(|s| context.get_proc_address(s))
         });
+        #[cfg(target_os = "windows")]
+        keep_driver_on_this_thread(&glow_context);
 
         let painter = egui_glow::Painter::new(
             Arc::clone(&glow_context),
