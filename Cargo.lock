@@ -2602,6 +2602,7 @@ dependencies = [
  "png",
  "rtrb",
  "rubato",
+ "sh4",
  "sh4-jit",
  "sha2",
  "ssfdc",

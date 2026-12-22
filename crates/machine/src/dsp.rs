@@ -476,6 +476,7 @@ impl Dsp {
     /// in a single FFI call without touching the input/output FIFOs.
     pub(crate) fn run_audio_frame_direct(&mut self, in_words: &[i32; 8]) -> [i32; 8] {
         let ext = if self.ext_active { Some(self.ext_in_frames.pop_front().unwrap_or([0, 0])) } else { None };
+        let start = self.time_program.then(std::time::Instant::now);
         let (dac_outs, dma_outs, edges, falls) = match &mut self.chip {
             Chip::Native(c) => c.run_audio_frame(FRAME_CLOCKS, Some(in_words), ext.as_ref()),
             Chip::Interpreter(c) => {
@@ -498,6 +499,9 @@ impl Dsp {
                 (dac, dma, e, f)
             }
         };
+        if let Some(start) = start {
+            self.run_time += start.elapsed();
+        }
         self.frames += 1;
         if self.capture.len() < self.capture_limit {
             self.capture.push([dac_outs[STEREO_TAPS.0], dac_outs[STEREO_TAPS.1]]);

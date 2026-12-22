@@ -35,6 +35,8 @@ lazy-check = ["machine/lazy-check"]
 # `AllocDisabler`, and the no-allocation tests in resample.rs would not compile or check anything.
 assert_no_alloc = { version = "1.1", default-features = false }
 png.workspace = true
+# The disassembler of the load_bench example.
+sh4.workspace = true
 
 [lints.rust]
 # The workspace forbids unsafe code. The engine needs one FFI call (`qos`), so it denies instead,
