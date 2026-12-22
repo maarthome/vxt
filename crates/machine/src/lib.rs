@@ -790,8 +790,9 @@ impl Machine {
     /// `Board::quiet_horizon` and [`Machine::jump_proven`]).
     fn skip_proven(&mut self, pcs: &[u32], ends: &[u64], fp: &idle::Footprint, (n, len, instructions): (u64, u64, u64)) {
         let now = self.cycles;
-        // The horizon reads the devices at the clock.
-        self.board.flush_lag();
+        // The horizon reads the devices at the clock. Frames may stay behind: it predicts the units of
+        // those too.
+        self.board.flush_devices();
         let cap = self.board.quiet_horizon(fp, event_cap_base(&self.board, self.panel_seen, self.stop_at, now));
         if cap == u64::MAX || n == 0 || len == 0 {
             return;
@@ -815,7 +816,7 @@ impl Machine {
             }
         }
         // Whether they run now or lag.
-        self.idle.stats.quiet_frames += self.board.dsp.frames_due(now + k * len);
+        self.idle.stats.quiet_frames += self.board.dsp.frames_due(now + k * len) - self.board.dsp.frames_due(now);
         self.jump_proven(now + k * len, pcs, ends, self.steps, len);
         self.steps += k * n;
         self.cpu.retired += k * instructions;
@@ -1118,8 +1119,10 @@ fn advance_slow(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) 
     if board.lazy.active {
         if board.lazy.due_epoch != board.lazy.epoch {
             // The devices are at `from`; their due cycle is absolute (see `lazy`).
-            board.lazy.due = lazy::due(board, *panel_seen, board.lazy.from);
-            board.lazy.due_epoch = board.lazy.epoch;
+            let (due, cap) = lazy::due_and_cap(board, *panel_seen, board.lazy.from);
+            let lazy = &mut board.lazy;
+            (lazy.due, lazy.cap) = (due, cap);
+            (lazy.due_epoch, lazy.cap_epoch) = (lazy.epoch, lazy.epoch);
             if now < board.lazy.due {
                 #[cfg(feature = "profiling")]
                 {
@@ -1130,7 +1133,7 @@ fn advance_slow(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) 
             }
         }
         debug_assert_eq!(board.lazy.to, prev, "an advance does not start where the last ended");
-        board.flush_lag();
+        board.flush_devices();
     }
     #[cfg(feature = "profiling")]
     {
@@ -1156,6 +1159,9 @@ fn advance_now(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
     if let Some(job) = board.soc.dmac.take_job_except(board.paced_mask()) {
         board.run_dma(job);
     }
+    // An event tells the CPU the time, so no frame may lag past it.
+    // Cleared first: moving their DMA units is a device access, which must not start them again.
+    board.lazy.frames_behind = false;
     board.run_audio_frames(now);
     board.uart.tick(delta);
     if !board.irl_sources.is_empty() {
@@ -1195,12 +1201,14 @@ fn event_cap_miss(board: &mut Board, panel_seen: usize, now: u64) -> u64 {
     {
         board.lazy.stats.cap_misses += 1;
     }
-    let at = if board.lazy.active { board.lazy.from } else { now };
-    let cap = event_cap_at(board, panel_seen, u64::MAX, at, now);
-    if board.lazy.active {
-        board.lazy.cap = cap;
-        board.lazy.cap_epoch = board.lazy.epoch;
+    if !board.lazy.active {
+        return event_cap_at(board, panel_seen, u64::MAX, now, now);
     }
+    // The devices are at `from`; both cycles are absolute (see `lazy`).
+    let (due, cap) = lazy::due_and_cap(board, panel_seen, board.lazy.from);
+    let lazy = &mut board.lazy;
+    (lazy.due, lazy.cap) = (due, cap);
+    (lazy.due_epoch, lazy.cap_epoch) = (lazy.epoch, lazy.epoch);
     cap
 }
 
@@ -1246,11 +1254,15 @@ fn event_cap_base_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, no
     if let Some(u) = board.uart.cycles_to_event() {
         cap = cap.min(at + u);
     }
+    cap.min(panel_cap(board, panel_seen, now))
+}
+
+/// The earliest panel poll after `now` that could give the CPU something, `u64::MAX` for none.
+fn panel_cap(board: &Board, panel_seen: usize, now: u64) -> u64 {
+    let mut cap = touch_cap(board, now).min(switch_cap(board, now));
     if board.soc.scif_out.len() > panel_seen {
         cap = cap.min((now / PANEL_POLL_CYCLES + 1) * PANEL_POLL_CYCLES);
     }
-    cap = cap.min(touch_cap(board, now));
-    cap = cap.min(switch_cap(board, now));
     cap
 }
 

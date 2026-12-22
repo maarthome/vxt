@@ -267,6 +267,41 @@ impl NativeEsp {
         (dac_outs, dma_outs, edges, falls)
     }
 
+    /// [`run_audio_frame`](Self::run_audio_frame) for each frame of `in_words` in a row, in one FFI
+    /// call. Returns the DINT `(edges, falls)` of all of them.
+    ///
+    /// # Panics
+    ///
+    /// When the slices do not all hold the same number of frames.
+    pub fn run_audio_frames(
+        &mut self,
+        clocks: u32,
+        in_words: &[[i32; 8]],
+        ext_in: Option<&[[i32; 2]]>,
+        dac_outs: &mut [[i32; 8]],
+        dma_outs: &mut [[i32; 8]],
+    ) -> (u64, u64) {
+        let n = in_words.len();
+        assert!(dac_outs.len() == n && dma_outs.len() == n && ext_in.is_none_or(|e| e.len() == n), "frame counts differ");
+        let frames = u32::try_from(n).expect("a batch of frames fits 32 bits");
+        let (mut edges, mut falls) = (0u64, 0u64);
+        // SAFETY: raw is valid until Drop; every slice holds `frames` arrays of the size the call uses.
+        unsafe {
+            ffi::esp_native_run_audio_frames(
+                self.raw.as_ptr(),
+                frames,
+                clocks,
+                in_words.as_ptr().cast(),
+                ext_in.map_or(std::ptr::null(), |e| e.as_ptr().cast()),
+                dac_outs.as_mut_ptr().cast(),
+                dma_outs.as_mut_ptr().cast(),
+                &raw mut edges,
+                &raw mut falls,
+            );
+        }
+        (edges, falls)
+    }
+
     /// Runs `clocks` DSP clocks. Follow with [`sync`](Self::sync) before reading outputs.
     pub fn run_program(&mut self, clocks: u32) {
         // SAFETY: raw is valid until Drop. The receive trampoline may run inside this call;
@@ -440,6 +475,17 @@ mod ffi {
         pub fn esp_native_read_iram(chip: *const EspNativeChip, core: u32, offset: u8) -> i32;
         pub fn esp_native_run_program(chip: *mut EspNativeChip, clocks: u32);
         pub fn esp_native_sync(chip: *mut EspNativeChip);
+        pub fn esp_native_run_audio_frames(
+            chip: *mut EspNativeChip,
+            frames: u32,
+            clocks: u32,
+            in_words: *const i32,
+            ext_in: *const i32,
+            dac_outs: *mut i32,
+            dma_outs: *mut i32,
+            out_edges: *mut u64,
+            out_falls: *mut u64,
+        );
         pub fn esp_native_run_audio_frame(
             chip: *mut EspNativeChip,
             clocks: u32,

@@ -30,7 +30,8 @@
 //!   crossed and does nothing at one while nothing is pending (see [`panel_due`]).
 //!
 //! In block timing the DSP frames lag too, up to the first one that ends a DMA transfer (see
-//! `Board::frames_due`); a flush runs them after the devices it brings up to the clock.
+//! `Board::frames_due`); [`Board::flush_lag`] runs them after the devices it brings up to the clock,
+//! and [`Board::flush_devices`] leaves them behind for an access that has nothing to do with them.
 //!
 //! The same exactness makes the device-relative event times absolute: `cycles_to_timer_event`,
 //! `Dmac::cycles_to_event` and `Uart16550::cycles_to_event` give `c` with the event at `at + c`
@@ -39,7 +40,8 @@
 //!
 //! The caches are tagged with an epoch (`Lazy::epoch`), bumped by everything that may change
 //! what they depend on: every bus access that reaches a device (anything but RAM and flash reads;
-//! [`Board::device_access`]), every full advance, every interrupt acknowledge, and the start and
+//! [`Board::device_access`]) except those known not to (plain latches, see `Board::is_latch`, and the
+//! registers [`Sh7750::changes_events`] rules out), every full advance, every interrupt acknowledge, and the start and
 //! end of every public run call of the machine (host-side inputs, snapshots and the engine only
 //! touch the board between those calls, when it is flushed). The device access also flushes the
 //! lag first, so the access sees the devices exactly at its cycle.
@@ -72,6 +74,8 @@ pub(crate) struct Lazy {
     pub(crate) from: u64,
     /// Cycle the machine has advanced them to (`from..to` is the lag, which holds no event).
     pub(crate) to: u64,
+    /// DSP frames due by `from` may not have run yet (see [`Board::flush_devices`]).
+    pub(crate) frames_behind: bool,
     /// Epoch of the device state the caches depend on.
     pub(crate) epoch: u64,
     /// First cycle after `from` at which an advance does more than accumulate (see [`due`]).
@@ -96,6 +100,7 @@ impl Default for Lazy {
             eager: false,
             active: false,
             defer_frames: false,
+            frames_behind: false,
             from: 0,
             to: 0,
             // Every cache starts out of date.
@@ -143,11 +148,11 @@ struct Shadow {
 /// more than accumulate: 0 while the DMAC has a queued channel (the next advance takes or drops
 /// it), else the earliest of the next timer, serial, DMA countdown or UART event, IRL raise, DSP
 /// frame and panel poll with something to do. `u64::MAX` when nothing is scheduled.
-pub(crate) fn due(board: &Board, panel_seen: usize, at: u64) -> u64 {
-    if board.soc.dmac.has_queued() {
-        return 0;
-    }
-    let mut due = panel_due(board, panel_seen, at);
+///
+/// Also the event cap at `at` without `stop_at` (`crate::event_cap_at`), which looks at the same
+/// events: `(due, cap)`.
+pub(crate) fn due_and_cap(board: &Board, panel_seen: usize, at: u64) -> (u64, u64) {
+    let mut due = u64::MAX;
     if let Some(c) = board.soc.cycles_to_timer_event() {
         due = due.min(at.saturating_add(c));
     }
@@ -160,10 +165,16 @@ pub(crate) fn due(board: &Board, panel_seen: usize, at: u64) -> u64 {
     if let Some(r) = board.next_irl_raise(at) {
         due = due.min(r);
     }
+    let mut cap = due.min(crate::panel_cap(board, panel_seen, at));
+    due = due.min(panel_due(board, panel_seen, at));
     if board.dsp_enabled {
-        due = due.min(board.frames_due());
+        let frames = board.frames_due();
+        due = due.min(frames);
+        if board.dreq_pending() {
+            cap = cap.min(frames);
+        }
     }
-    due
+    (if board.soc.dmac.has_queued() { 0 } else { due }, cap)
 }
 
 /// The first cycle after `at` at which a panel poll would do anything. A poll runs in the advance
@@ -198,17 +209,30 @@ fn panel_poll_is_idle(board: &Board, panel_seen: usize, now: u64) -> bool {
 }
 
 impl Board {
-    /// Bring the devices up to the machine's clock: the advance accumulated in the lag, which holds
-    /// no event. Leaves the caches valid (an accumulation changes nothing they depend on).
+    /// Bring every device up to the machine's clock, the DSP frames included. The lagging frames end
+    /// no transfer, but they move the bound on how far the next ones may lag.
     #[inline]
     pub(crate) fn flush_lag(&mut self) {
+        self.flush_devices();
+        if self.lazy.frames_behind {
+            self.lazy.frames_behind = false;
+            self.lazy.epoch += 1;
+            self.run_audio_frames(self.lazy.to);
+        }
+    }
+
+    /// Bring the devices but the DSP frames up to the machine's clock: the advance accumulated in
+    /// the lag, which holds no event. Leaves the caches valid (an accumulation changes nothing they
+    /// depend on).
+    #[inline]
+    pub(crate) fn flush_devices(&mut self) {
         if self.lazy.to != self.lazy.from {
-            self.flush_lag_slow();
+            self.flush_devices_slow();
         }
     }
 
     #[inline(never)]
-    fn flush_lag_slow(&mut self) {
+    fn flush_devices_slow(&mut self) {
         let d = self.lazy.to - self.lazy.from;
         self.soc.tick(d);
         self.soc.dmac.advance(d);
@@ -221,10 +245,7 @@ impl Board {
         if CHECK {
             self.check_flush();
         }
-        // The frames that lag with the devices, which end no transfer.
-        if self.lazy.defer_frames {
-            self.run_audio_frames(self.lazy.to);
-        }
+        self.lazy.frames_behind |= self.lazy.defer_frames;
     }
 
     /// A bus access reaches a device (anything but RAM and flash reads): the devices must be at the
@@ -233,6 +254,22 @@ impl Board {
     pub(crate) fn device_access(&mut self) {
         self.flush_lag();
         self.lazy.epoch += 1;
+    }
+
+    /// An access to the on-chip register at `addr`: the devices it shows must be at the access's
+    /// cycle, and the caches stay valid when it cannot change what they depend on.
+    #[inline]
+    pub(crate) fn soc_access(&mut self, addr: u32, write: bool) {
+        if !write || crate::dmac::is_reg(addr) {
+            // The DSP frames move the paced channels, and a read may tell the CPU the time: it may then
+            // count on the frames before it having used their part of a DMA buffer.
+            self.flush_lag();
+        } else {
+            self.flush_devices();
+        }
+        if Sh7750::changes_events(addr, write) {
+            self.lazy.epoch += 1;
+        }
     }
 
     /// Something changed the device state outside an advance (an interrupt acknowledge).

@@ -59,6 +59,19 @@ void esp_native_run_audio_frame(
     uint64_t* out_edges,
     uint64_t* out_falls);
 
+// The same for `frames` frames in a row: 8 inputs, 8 DAC taps and 8 DMA return taps each, and 2 ext
+// inputs each (or null); the DINT edges are totals.
+void esp_native_run_audio_frames(
+    EspNativeChip* chip,
+    uint32_t frames,
+    uint32_t clocks,
+    const int32_t* in_words,
+    const int32_t* ext_in,
+    int32_t* dac_outs,
+    int32_t* dma_outs,
+    uint64_t* out_edges,
+    uint64_t* out_falls);
+
 uint8_t esp_native_read_dint(const EspNativeChip* chip);
 uint32_t esp_native_dint_edge_count(const EspNativeChip* chip);
 // out[0..3] = cycle, before, after of edge i.

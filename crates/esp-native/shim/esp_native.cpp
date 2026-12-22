@@ -553,6 +553,9 @@ namespace
 		virtual int32_t readIram(uint32_t core, uint8_t offset) const = 0;
 		virtual void runProgram(uint32_t clocks) = 0;
 		virtual void sync() = 0;
+		virtual void runAudioFrames(
+			uint32_t frames, uint32_t clocks, const int32_t* inWords, const int32_t* extIn,
+			int32_t* dacOuts, int32_t* dmaOuts, uint64_t& outEdges, uint64_t& outFalls) = 0;
 		virtual void runAudioFrame(
 			uint32_t clocks,
 			const int32_t* inWords,
@@ -947,6 +950,19 @@ namespace
 			}
 			outFalls = falls;
 		}
+		void runAudioFrames(
+			uint32_t frames, uint32_t clocks, const int32_t* inWords, const int32_t* extIn,
+			int32_t* dacOuts, int32_t* dmaOuts, uint64_t& outEdges, uint64_t& outFalls) override
+		{
+			outEdges = outFalls = 0;
+			for (uint32_t f = 0; f < frames; ++f)
+			{
+				uint64_t edges = 0, falls = 0;
+				runAudioFrame(clocks, inWords + 8 * f, extIn ? extIn + 2 * f : nullptr, dacOuts + 8 * f, dmaOuts + 8 * f, edges, falls);
+				outEdges += edges;
+				outFalls += falls;
+			}
+		}
 		uint8_t readDint() const override { return d.readDint(); }
 		uint32_t dintEdgeCount() const override { return d.dintEdgeCount(); }
 		void dintEdge(uint32_t i, uint32_t out[3]) const override
@@ -1110,6 +1126,19 @@ void esp_native_run_audio_frame(
 	uint64_t* out_falls)
 {
 	asChip(chip)->runAudioFrame(clocks, in_words, ext_in, dac_outs, dma_outs, *out_edges, *out_falls);
+}
+void esp_native_run_audio_frames(
+	EspNativeChip* chip,
+	uint32_t frames,
+	uint32_t clocks,
+	const int32_t* in_words,
+	const int32_t* ext_in,
+	int32_t* dac_outs,
+	int32_t* dma_outs,
+	uint64_t* out_edges,
+	uint64_t* out_falls)
+{
+	asChip(chip)->runAudioFrames(frames, clocks, in_words, ext_in, dac_outs, dma_outs, *out_edges, *out_falls);
 }
 uint8_t esp_native_read_dint(const EspNativeChip* chip) { return asChip(chip)->readDint(); }
 uint32_t esp_native_dint_edge_count(const EspNativeChip* chip) { return asChip(chip)->dintEdgeCount(); }

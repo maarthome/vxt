@@ -16,7 +16,7 @@ use crate::dmac::{self, Dmac};
 /// Hasher for register addresses. Addresses are word-aligned, so the low bits of the raw value
 /// carry little information; the product is mixed and its high half folded into the low bits.
 #[derive(Default)]
-struct AddrHasher(u64);
+pub(crate) struct AddrHasher(u64);
 
 impl Hasher for AddrHasher {
     fn finish(&self) -> u64 {
@@ -34,8 +34,11 @@ impl Hasher for AddrHasher {
     }
 }
 
+/// Builds [`AddrHasher`]s.
+pub(crate) type AddrBuildHasher = BuildHasherDefault<AddrHasher>;
+
 /// Plain register store keyed by address (only get/insert are used, never iteration).
-type AddrMap = HashMap<u32, u32, BuildHasherDefault<AddrHasher>>;
+type AddrMap = HashMap<u32, u32, AddrBuildHasher>;
 
 /// Peripheral clock divider relative to CPU steps (Iφ : Pφ). Refined later from FRQCR.
 const STEPS_PER_PCLK: u64 = 4;
@@ -137,6 +140,9 @@ pub struct Sh7750 {
     scscr1: u32,
     /// Cached SCSCR2 (SCIF control), see [`Sh7750::store`].
     scscr2: u32,
+    /// IPRA, IPRB and IPRC of `regs`, once read (see [`Sh7750::cache_priorities`]).
+    #[serde(skip)]
+    priorities: Option<[u32; 3]>,
     timers: [Timer; 3],
     tstr: u8,
     pclk_frac: u64,
@@ -218,6 +224,7 @@ impl Sh7750 {
             regs: AddrMap::default(),
             scscr1: 0,
             scscr2: 0,
+            priorities: None,
             timers: [Timer { tcor: u32::MAX, tcnt: u32::MAX, ..Timer::default() }; 3],
             tstr: 0,
             pclk_frac: 0,
@@ -258,9 +265,27 @@ impl Sh7750 {
             SCSCR1 => self.scscr1 = v,
             SCSCR2 => self.scscr2 = v,
             _ => {
+                if matches!(addr, IPRA | IPRB | IPRC) {
+                    self.priorities = None;
+                }
                 self.regs.insert(addr, v);
             }
         }
+    }
+
+    /// Read the priority registers once for all: `pending` looks at them on every interrupt check.
+    #[inline]
+    pub(crate) fn cache_priorities(&mut self) {
+        if self.priorities.is_none() {
+            self.priorities = Some([IPRA, IPRB, IPRC].map(|r| self.stored(r)));
+        }
+    }
+
+    /// Whether an access to the register at `addr` may change the pending interrupt or the time of
+    /// the next event. Only a FIFO read among the reads; every write but those of the DMA addresses.
+    #[must_use]
+    pub(crate) fn changes_events(addr: u32, write: bool) -> bool {
+        if write { !dmac::is_address_reg(addr) } else { matches!(addr & !3, SCRDR1 | SCFRDR2) }
     }
 
     /// Port A pins configured as outputs: bit n is set when PCTRA.PBnIO (bit 2n) is 1.
@@ -616,7 +641,13 @@ impl Sh7750 {
     }
 
     fn ipr(&self, reg: u32, shift: u32) -> u8 {
-        ((self.stored(reg) >> shift) & 0xF) as u8
+        let v = match (self.priorities, reg) {
+            (Some(p), IPRA) => p[0],
+            (Some(p), IPRB) => p[1],
+            (Some(p), IPRC) => p[2],
+            _ => self.stored(reg),
+        };
+        ((v >> shift) & 0xF) as u8
     }
 
     /// Highest-priority pending on-chip interrupt as `(level, INTEVT)`.

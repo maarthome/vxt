@@ -35,6 +35,12 @@ pub const fn is_reg(addr: u32) -> bool {
     matches!(addr, 0xFFA0_0000..=0xFFA0_003F | DMAOR)
 }
 
+/// Whether `addr` is a channel's source or destination address register.
+#[must_use]
+pub(crate) const fn is_address_reg(addr: u32) -> bool {
+    matches!(addr, 0xFFA0_0000..=0xFFA0_003F) && addr & 8 == 0
+}
+
 /// Register state of one channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Channel {

@@ -39,13 +39,13 @@ fn patches(spec: &str) -> Vec<usize> {
         .collect()
 }
 
-fn run(m: &mut Machine, secs: f64, sha: &mut Sha256) {
+fn run(m: &mut Machine, secs: f64, out: &mut Vec<u8>) {
     let end = m.cycles + (secs * CPU_HZ as f64) as u64;
     while m.cycles < end {
         m.run_cycles((m.cycles + CPU_HZ / 200).min(end));
         for [l, r] in m.board.dsp.take_capture() {
-            sha.update(l.to_le_bytes());
-            sha.update(r.to_le_bytes());
+            out.extend(l.to_le_bytes());
+            out.extend(r.to_le_bytes());
         }
     }
 }
@@ -89,6 +89,7 @@ fn main() {
     vxt_engine::setup::enable_audio(&mut m, vxt_engine::setup::AUDIO_PERIOD_CYCLES);
 
     let mut sha = Sha256::new();
+    let mut out = Vec::new();
     for pass in 0..=passes {
         println!("pass {}", pass + 1);
         if pass == 1 && flag("--hot") {
@@ -99,11 +100,11 @@ fn main() {
             m.board
                 .soc
                 .serial_rx_push(1, &[0xb0, 0, 87, 0x20, bank, 0xc0, program]);
-            run(&mut m, 1.0, &mut sha);
+            run(&mut m, 1.0, &mut out);
             for &note in &NOTES[..count] {
                 m.board.soc.serial_rx_push(1, &[0x90, note, 100]);
             }
-            run(&mut m, 1.0, &mut sha);
+            run(&mut m, 1.0, &mut out);
             let (skipped, cycles, jit) = (
                 m.skipped_cycles,
                 m.cycles,
@@ -116,8 +117,11 @@ fn main() {
             #[cfg(feature = "profiling")]
             let before = (m.dispatch, m.jit_stats().unwrap_or_default(), m.idle.stats);
             let t = Instant::now();
-            run(&mut m, secs, &mut sha);
+            run(&mut m, secs, &mut out);
             let ms = t.elapsed().as_secs_f64() * 1e3 / secs;
+            // Outside the timed part.
+            sha.update(&out);
+            out.clear();
             for &note in &NOTES[..count] {
                 m.board.soc.serial_rx_push(1, &[0x80, note, 0]);
             }

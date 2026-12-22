@@ -73,6 +73,8 @@ pub const EXT_INPUT_OFFSETS: [u8; 2] = [0x10, 0x12];
 /// with the patches tried (0x90..0x9e feed the ch0 DMA return; switching ch0 between them and the
 /// DAC taps leaves patch 1's audio bit-identical). Which DAC outputs they drive on the real board is not established.
 pub const STEREO_TAPS: (usize, usize) = (0, 1);
+/// Most frames in one [`Dsp::run_audio_batch_direct`].
+pub(crate) const MAX_BATCH: usize = 32;
 /// Words kept in each FIFO; the oldest are dropped beyond this.
 const FIFO_LIMIT: usize = 1 << 16;
 
@@ -518,6 +520,38 @@ impl Dsp {
         self.irq0_total += falls;
         self.dint_total += edges;
         dma_outs
+    }
+
+    /// [`Dsp::run_audio_frame_direct`] for each frame of `in_words` in a row (at most
+    /// [`MAX_BATCH`]), one FFI call on the native engine.
+    pub(crate) fn run_audio_batch_direct(&mut self, in_words: &[[i32; 8]], dma_outs: &mut [[i32; 8]]) {
+        let n = in_words.len();
+        let Chip::Native(chip) = &mut self.chip else {
+            for (words, outs) in in_words.iter().zip(dma_outs) {
+                *outs = self.run_audio_frame_direct(words);
+            }
+            return;
+        };
+        let mut ext = [[0i32; 2]; MAX_BATCH];
+        if self.ext_active {
+            for e in &mut ext[..n] {
+                *e = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
+            }
+        }
+        let ext = self.ext_active.then_some(&ext[..n]);
+        let mut dac = [[0i32; 8]; MAX_BATCH];
+        let start = self.time_program.then(std::time::Instant::now);
+        let (edges, falls) = chip.run_audio_frames(FRAME_CLOCKS, in_words, ext, &mut dac[..n], dma_outs);
+        if let Some(start) = start {
+            self.run_time += start.elapsed();
+        }
+        self.frames += n as u64;
+        let room = self.capture_limit.saturating_sub(self.capture.len());
+        self.capture.extend(dac[..n].iter().take(room).map(|d| [d[STEREO_TAPS.0], d[STEREO_TAPS.1]]));
+        let room = self.taps_limit.saturating_sub(self.taps.len());
+        self.taps.extend(dac[..n].iter().take(room));
+        self.irq0_total += falls;
+        self.dint_total += edges;
     }
 
     /// First phase of a frame, in the reference order (gearmulator `MultiAsic::runForCycles`):
