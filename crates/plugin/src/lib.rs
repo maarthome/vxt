@@ -437,7 +437,7 @@ impl<K: Kind> Vxt<K> {
 
 impl<K: Kind> Plugin for Vxt<K> {
     const NAME: &'static str = K::NAME;
-    const VENDOR: &'static str = "VXT Emulator contributors";
+    const VENDOR: &'static str = "Zerosize Audio";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");

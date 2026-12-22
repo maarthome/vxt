@@ -2,6 +2,17 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.6-beta.2
+
+### Changed
+
+- The plugins' vendor name is now "Zerosize Audio" in the CLAP, VST3 and Audio Unit, so hosts that group plugins by vendor list them with the other Zerosize Audio plugins. The plugin IDs are unchanged, so existing projects keep loading them.
+- The emulator's x86-64 code runs faster.
+
+### Fixed
+
+- On Windows, the editor no longer keeps a CPU core busy waiting for the display's refresh, or draws while its window is hidden or minimised.
+
 ## 0.2.6-beta.1
 
 ### New

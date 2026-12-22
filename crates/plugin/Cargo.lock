@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "vxt-plugin"
-version = "0.2.6-beta.1"
+version = "0.2.6-beta.2"
 dependencies = [
  "ab_glyph",
  "assert_no_alloc",

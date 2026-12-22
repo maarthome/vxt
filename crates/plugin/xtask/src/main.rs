@@ -113,7 +113,7 @@ fn au_info_plist(version: &str, packed: u32) -> String {
          \t\t\t<key>description</key>\n\t\t\t<string>{NAME}</string>\n\
          \t\t\t<key>factoryFunction</key>\n\t\t\t<string>GetPluginFactoryAUV2</string>\n\
          \t\t\t<key>manufacturer</key>\n\t\t\t<string>VXTe</string>\n\
-         \t\t\t<key>name</key>\n\t\t\t<string>VXT: {NAME}</string>\n\
+         \t\t\t<key>name</key>\n\t\t\t<string>Zerosize Audio: {NAME}</string>\n\
          \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxt</string>\n\
          \t\t\t<key>type</key>\n\t\t\t<string>aumu</string>\n\
          \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
@@ -122,7 +122,7 @@ fn au_info_plist(version: &str, packed: u32) -> String {
          \t\t\t<key>description</key>\n\t\t\t<string>{NAME} FX</string>\n\
          \t\t\t<key>factoryFunction</key>\n\t\t\t<string>GetPluginFactoryAUV2_1</string>\n\
          \t\t\t<key>manufacturer</key>\n\t\t\t<string>VXTe</string>\n\
-         \t\t\t<key>name</key>\n\t\t\t<string>VXT: {NAME} FX</string>\n\
+         \t\t\t<key>name</key>\n\t\t\t<string>Zerosize Audio: {NAME} FX</string>\n\
          \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxf</string>\n\
          \t\t\t<key>type</key>\n\t\t\t<string>aumf</string>\n\
          \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
@@ -192,7 +192,7 @@ mod tests {
             "<string>aumu</string>",
             "<string>Vsxt</string>",
             "<string>VXTe</string>",
-            "<string>VXT: VXT Emulator</string>",
+            "<string>Zerosize Audio: VXT Emulator</string>",
             "<string>GetPluginFactoryAUV2</string>",
             "<string>dev.vxt.emulator.component</string>",
             "<integer>259</integer>",
@@ -214,7 +214,7 @@ mod tests {
             "<string>aumf</string>",
             "<string>Vsxf</string>",
             "<string>GetPluginFactoryAUV2_1</string>",
-            "<string>VXT: VXT Emulator FX</string>",
+            "<string>Zerosize Audio: VXT Emulator FX</string>",
             "<string>Effects</string>",
         ] {
             assert!(p.contains(s), "missing {s}");
