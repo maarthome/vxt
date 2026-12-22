@@ -267,6 +267,17 @@ pub(crate) trait Emit {
     fn branch(&mut self, c: Cond, a: V, b: V, l: Label);
     /// Jump to `l` if `a c b` (64-bit).
     fn branch64(&mut self, c: Cond, a: V64, b: V64, l: Label);
+    /// Jump to `l` if `(a + extra) c *(ctx + off)` (64-bit, no overflow): the test of a run counter
+    /// against its limit. Uses `S(0)` and `S(2)`.
+    fn branch_limit(&mut self, c: Cond, a: V64, extra: u32, off: i32, l: Label) {
+        self.load_ctx64(V::S(2), off);
+        if extra == 0 {
+            self.branch64(c, a, V64::S(2), l);
+        } else {
+            self.add64(V::S(0), a, extra);
+            self.branch64(c, V64::S(0), V64::S(2), l);
+        }
+    }
     /// `dst = src`.
     fn mov(&mut self, dst: V, src: V);
     /// `dst = a op b`.
@@ -370,8 +381,9 @@ pub(crate) trait Emit {
     /// `FRn = FRn op FRm` (visible bank, single precision): one host instruction with `FRn` as its
     /// first operand, the interpreter's order (which decides the NaN an FSUB or FDIV returns). For
     /// FADD and FMUL a NaN result then becomes the first NaN of `FRn` and `FRm` with the quiet bit
-    /// set, when either is one (the interpreter's `first_nan`), out of line. Never fused, never a
-    /// different precision. May change `S(0)`, `S(1)` and the FP scratch registers.
+    /// set, when either is one (the interpreter's `first_nan`), out of line; x86 CPUs return that
+    /// NaN themselves, so x86-64 does it on macOS only (Rosetta). Never fused, never a different
+    /// precision. May change `S(0)`, `S(1)` and the FP scratch registers.
     fn fbin(&mut self, op: FBin, n: u8, m: u8);
     /// FMAC: `FRn = FR0 * FRm + FRn`, as the interpreter computes it: the three operands widened to
     /// f64, an f64 multiply, then an f64 add (never a fused multiply-add), then one rounding to f32.
@@ -443,7 +455,8 @@ pub(crate) trait Emit {
     /// addr` and tests `RAM_MAP_INVALID | RAM_MAP_CODE | (width - 1)`, and where only `RAM_MAP_CODE`
     /// is set, out of line, the address's 4 KiB page in `code_bits`. When the access is not plain
     /// RAM (outside RAM, misaligned, or a store to a page with compiled code) it jumps to `miss`;
-    /// otherwise the host pointer is in `S(2)`. Uses `S(0)` to `S(2)`; nothing else changes.
+    /// otherwise the host pointer is in `S(2)`. Uses `S(0)` to `S(2)`; nothing else changes. When
+    /// `addr` is a scratch register, a 32-bit operation wrote it last (its upper half is zero).
     fn access(&mut self, width: u8, write: bool, addr: V, miss: Label);
     /// The RAM check of an access of `width` bytes at the constant guest address `addr` (aligned to
     /// `width`), as `inline.rs` resolves `AddrKind::Const`: `ptr = ram_map[addr >> 24] + addr`, a

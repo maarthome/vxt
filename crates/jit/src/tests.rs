@@ -4145,6 +4145,39 @@ fn fmac_rounds_twice_unlike_an_f32_fused_multiply_add() {
     }
 }
 
+/// Every pair of [`FP_EDGES`] through FADD, FSUB, FMUL, FDIV and FMAC (with accumulators from the same
+/// list), DN set and clear: which NaN comes out, its payload, signed zeros and denormals are the
+/// interpreter's. On x86-64 the hand-written backend leaves the choice of FADD's and FMUL's NaN to
+/// the CPU. `FR1` to `FR11` are pinned on both hosts, `FR12` to `FR15` are memory homes on x86-64.
+#[test]
+fn fp_arithmetic_matches_interpreter_for_every_pair_of_edge_values() {
+    let op = |low: u16, n: u16, m: u16| 0xF000 | n << 8 | m << 4 | low;
+    let (add, sub, mul, div, mac) = (0u16, 1u16, 2u16, 3u16, 0xEu16);
+    let mut code = vec![op(add, 2, 1), op(sub, 3, 1), op(mul, 4, 1), op(div, 15, 1), op(add, 13, 12)];
+    code.extend((5..12).map(|n| op(mac, n, 1)));
+    code.extend([op(mac, 14, 12), 0xAFFE, NOP]);
+    let steps = code.len() as u64;
+    let program = [(0x0001_0000, code)];
+    for dn in [0, sh4::cpu::fpscr::DN] {
+        for (i, &x) in FP_EDGES.iter().enumerate() {
+            for (j, &y) in FP_EDGES.iter().enumerate() {
+                let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+                    cpu.fpscr = dn;
+                    let fr = &mut cpu.fr[0];
+                    for n in [0, 2, 3, 4, 13, 15] {
+                        fr[n] = x;
+                    }
+                    (fr[1], fr[12]) = (y, y);
+                    for (k, n) in [5, 6, 7, 8, 9, 10, 11, 14].into_iter().enumerate() {
+                        fr[n] = FP_EDGES[(i + 5 * j + 4 * k) % FP_EDGES.len()];
+                    }
+                };
+                compare_on(Backend::Hand, &program, setup, steps);
+            }
+        }
+    }
+}
+
 /// FR and XF banks full of signalling NaNs, denormals, signed zeros and infinities; an inline FRCHG
 /// between inline FADDs of one unit, so the pinned registers go to their bank and the other bank
 /// comes in mid-unit (and the x86-64 memory homes move to the other row); then 64-bit FMOVs

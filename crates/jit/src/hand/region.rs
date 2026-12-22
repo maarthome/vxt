@@ -503,20 +503,12 @@ impl Gen<'_> {
 
     /// Jump to `fail` unless `cycles + extra < cycle_limit`. Uses `S(0)` and `S(2)`.
     fn cycles_fit(&mut self, extra: u32, fail: Label) {
-        self.e.load_ctx64(V::S(2), CTX_CYCLE_LIMIT);
-        if extra == 0 {
-            self.e.branch64(Cond::Uge, V64::Cycles, V64::S(2), fail);
-        } else {
-            self.e.add64(V::S(0), V64::Cycles, extra);
-            self.e.branch64(Cond::Uge, V64::S(0), V64::S(2), fail);
-        }
+        self.e.branch_limit(Cond::Uge, V64::Cycles, extra, CTX_CYCLE_LIMIT, fail);
     }
 
     /// Jump to `fail` unless `steps + extra <= step_limit`. Uses `S(0)` and `S(2)`.
     fn steps_fit(&mut self, extra: u32, fail: Label) {
-        self.e.add64(V::S(0), V64::Steps, extra);
-        self.e.load_ctx64(V::S(2), CTX_STEP_LIMIT);
-        self.e.branch64(Cond::Ugt, V64::S(0), V64::S(2), fail);
+        self.e.branch_limit(Cond::Ugt, V64::Steps, extra, CTX_STEP_LIMIT, fail);
     }
 
     /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).

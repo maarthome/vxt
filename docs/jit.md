@@ -404,7 +404,8 @@ call in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`, so
 the emitter inside fragments and every `ret` still pairs with the stub's call. On x86-64 a fragment
 keeps rsp where the stub's call left it (16-byte aligned), so helper calls need no adjustment;
 where an instruction cannot take its operands as they are, the emitter pushes and pops rax (and
-rcx). Fragments and helper calls use the System V convention on every OS, Windows included, like
+rcx). Its integer instructions are encoded in their shortest form (`X64::enc`), and rbx points 128
+bytes into `Cpu`, so R0–R15 and both FR banks are in reach of an 8-bit displacement. Fragments and helper calls use the System V convention on every OS, Windows included, like
 `BlockFn` and `jit_step`.
 
 **Memory.** Code lives in `hand::arena`: on arm64 macOS one `MAP_JIT` mapping with a per-thread

@@ -34,28 +34,6 @@ macro_rules! x64 {
     };
 }
 
-/// `$mn r32, loc` for a register, memory or constant source.
-macro_rules! op_rl {
-    ($ops:expr, $mn:ident, $r:expr, $s:expr) => {
-        match $s {
-            Loc::R(x) => x64!($ops ; $mn Rd($r), Rd(x)),
-            Loc::M(b, o) => x64!($ops ; $mn Rd($r), DWORD [Rq(b) + o]),
-            Loc::I(v) => x64!($ops ; $mn Rd($r), v as i32),
-        }
-    };
-}
-
-/// `$mn dword [b + o], src` for a register or constant source.
-macro_rules! op_ml {
-    ($ops:expr, $mn:ident, $b:expr, $o:expr, $s:expr) => {
-        match $s {
-            Loc::R(x) => x64!($ops ; $mn DWORD [Rq($b) + $o], Rd(x)),
-            Loc::I(v) => x64!($ops ; $mn DWORD [Rq($b) + $o], v as i32),
-            Loc::M(..) => unreachable!("memory source of a memory destination"),
-        }
-    };
-}
-
 /// `$mn xmm(d), f` for an FR operand in an xmm register or in `Cpu`.
 macro_rules! op_xf {
     ($ops:expr, $mn:ident, $d:expr, $s:expr) => {
@@ -101,6 +79,27 @@ const SLOTS: i32 = 24;
 /// inside fragments.
 const FRAME: i32 = 16 + 8 * HOIST_SLOTS as i32;
 const _: () = assert!(FRAME % 16 == 0);
+
+/// Whether the host's ADDSS and MULSS give the interpreter's `first_nan` by themselves: an x86 CPU
+/// returns the first NaN operand, quieted. Rosetta runs this code on arm64, which prefers a
+/// signalling NaN whichever operand holds it, so macOS keeps the explicit fix-up.
+const HOST_FIRST_NAN: bool = !cfg!(target_os = "macos");
+
+/// The register holding the `Cpu` pointer points this many bytes into it, so that an 8-bit
+/// displacement reaches the FR banks and R0-R15.
+const CPU_BIAS: i32 = 128;
+
+/// The `/n` of the two-operand integer instructions: `n * 8` is their opcode block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Arith {
+    Add = 0,
+    Or = 1,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
 
 /// A resolved operand: a host register, a memory word `[base + disp]`, or a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +188,7 @@ impl X64 {
     fn floc(&self, n: u8) -> FLoc {
         match fr_home(n) {
             Home::Host(x) => FLoc::X(x),
-            Home::Cpu(off) => FLoc::M(FR + 64 * i32::from(self.fr_bank) + off),
+            Home::Cpu(off) => FLoc::M(FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS),
         }
     }
 
@@ -211,6 +210,20 @@ impl X64 {
         }
     }
 
+    /// `xmm(x) = f` widened to f64. The packed conversion writes the whole register, where CVTSS2SD
+    /// keeps the upper half and so waits for whatever wrote `xmm(x)` last, which would chain every
+    /// FMAC to the one before it. The second lane is zero: every write of a pinned FR register
+    /// (a load, a MOVD, a result computed from one) leaves the lanes above the first zero.
+    fn fwiden(&mut self, x: u8, f: FLoc) {
+        let y = if let FLoc::X(y) = f {
+            y
+        } else {
+            self.fld(x, f);
+            x
+        };
+        x64!(self.ops ; cvtps2pd Rx(x), Rx(y));
+    }
+
     /// `r = bits of f` (32-bit).
     fn fbits(&mut self, r: u8, f: FLoc) {
         match f {
@@ -223,7 +236,7 @@ impl X64 {
     /// `cpu.fpscr` selects, through `t`.
     fn fr_base(&mut self, bank: Option<u8>, t: u8) -> (u8, i32) {
         if let Some(bank) = bank {
-            (CPU, FR + 64 * i32::from(bank & 1))
+            (CPU, FR + 64 * i32::from(bank & 1) - CPU_BIAS)
         } else {
             self.fr_row(t);
             (t, 0)
@@ -282,7 +295,7 @@ impl X64 {
             FpFix::Fmac { at, back, fr0 } => {
                 let (take3, take1, take2) = (self.label(), self.label(), self.label());
                 self.bind(at);
-                op_xf!(self.ops, cvtss2sd, 3, fr0);
+                self.fwiden(3, fr0);
                 x64!(self.ops
                     ; ucomisd xmm3, xmm3
                     ; jp =>take3
@@ -313,7 +326,7 @@ impl X64 {
         match v {
             V::G(g) => match home(g) {
                 Home::Host(r) => Loc::R(r),
-                Home::Cpu(off) => Loc::M(CPU, off),
+                Home::Cpu(off) => Loc::M(CPU, off - CPU_BIAS),
             },
             V::S(3) => Loc::M(RSP, S3_SLOT),
             V::S(n) => {
@@ -359,6 +372,74 @@ impl X64 {
         }
     }
 
+    /// One instruction with a `ModRM` operand `rm` (a register or a memory word) and `reg` (a register
+    /// or an opcode extension), in its shortest form: a REX prefix, a SIB byte and a displacement
+    /// only where they are needed (dynasm gives an operand chosen at run time all three at full
+    /// size, and smaller code keeps more of a hot region in the instruction cache). `wide`: 64-bit.
+    /// `low8`: `reg`, `rm8`: a register `rm`, is a byte register (REX selects sil and dil, not dh
+    /// and bh).
+    #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments, reason = "the parts of an encoding")]
+    fn enc(&mut self, prefix: Option<u8>, wide: bool, low8: bool, rm8: bool, op: &[u8], reg: u8, rm: Loc) {
+        let (base, off) = match rm {
+            Loc::R(b) => (b, None),
+            Loc::M(b, o) => (b, Some(o)),
+            Loc::I(_) => return self.fail("constant ModRM operand".to_owned()),
+        };
+        self.ops.extend(prefix);
+        let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3 & 1) << 2 | (base >> 3 & 1);
+        let byte_reg = |r: u8| (4..8).contains(&r);
+        if rex != 0x40 || (low8 && byte_reg(reg)) || (rm8 && off.is_none() && byte_reg(base)) {
+            self.ops.push(rex);
+        }
+        self.ops.extend(op.iter().copied());
+        let modrm = |m: u8| m << 6 | (reg & 7) << 3 | (base & 7);
+        let Some(off) = off else { return self.ops.push(modrm(3)) };
+        let short = i8::try_from(off);
+        self.ops.push(modrm(match short {
+            // rbp and r13 have no form without a displacement.
+            Ok(0) if base & 7 != 5 => 0,
+            Ok(_) => 1,
+            Err(_) => 2,
+        }));
+        if base & 7 == 4 {
+            // rsp and r12 as a base take a SIB byte.
+            self.ops.push(0x24);
+        }
+        match short {
+            Ok(0) if base & 7 != 5 => {}
+            Ok(o) => self.ops.push_i8(o),
+            Err(_) => self.ops.push_i32(off),
+        }
+    }
+
+    /// `rm = rm op imm` (or `cmp rm, imm`), 32-bit or `wide` (the constant sign-extended).
+    fn arith_imm(&mut self, wide: bool, op: Arith, rm: Loc, imm: i32) {
+        if let Ok(v) = i8::try_from(imm) {
+            self.enc(None, wide, false, false, &[0x83], op as u8, rm);
+            self.ops.push_i8(v);
+        } else {
+            self.enc(None, wide, false, false, &[0x81], op as u8, rm);
+            self.ops.push_i32(imm);
+        }
+    }
+
+    /// `r = r op s` (or `cmp r, s`), 32-bit.
+    fn arith(&mut self, op: Arith, r: u8, s: Loc) {
+        match s {
+            Loc::I(v) => self.arith_imm(false, op, Loc::R(r), v as i32),
+            s => self.enc(None, false, false, false, &[(op as u8) << 3 | 3], r, s),
+        }
+    }
+
+    /// `[b + o] = [b + o] op s` (or `cmp [b + o], s`), 32-bit; `s` is a register or a constant.
+    fn arith_mem(&mut self, op: Arith, b: u8, o: i32, s: Loc) {
+        match s {
+            Loc::R(x) => self.enc(None, false, false, false, &[(op as u8) << 3 | 1], x, Loc::M(b, o)),
+            Loc::I(v) => self.arith_imm(false, op, Loc::M(b, o), v as i32),
+            Loc::M(..) => self.fail("memory source of a memory destination".to_owned()),
+        }
+    }
+
     fn push(&mut self, r: u8) {
         x64!(self.ops ; push Rq(r));
     }
@@ -371,19 +452,21 @@ impl X64 {
     fn ld(&mut self, r: u8, s: Loc) {
         match s {
             Loc::R(x) if x == r => {}
-            Loc::R(x) => x64!(self.ops ; mov Rd(r), Rd(x)),
-            Loc::M(b, o) => x64!(self.ops ; mov Rd(r), DWORD [Rq(b) + o]),
-            Loc::I(v) => x64!(self.ops ; mov Rd(r), v as i32),
+            Loc::I(v) => {
+                if r >= 8 {
+                    self.ops.push(0x41);
+                }
+                self.ops.push(0xB8 | (r & 7));
+                self.ops.push_i32(v as i32);
+            }
+            s => self.enc(None, false, false, false, &[0x8B], r, s),
         }
     }
 
     /// `d = r` (32-bit).
     fn st(&mut self, d: Loc, r: u8) {
-        match d {
-            Loc::R(x) if x == r => {}
-            Loc::R(x) => x64!(self.ops ; mov Rd(x), Rd(r)),
-            Loc::M(b, o) => x64!(self.ops ; mov DWORD [Rq(b) + o], Rd(r)),
-            Loc::I(_) => self.fail("constant destination".to_owned()),
+        if d != Loc::R(r) {
+            self.enc(None, false, false, false, &[0x89], r, d);
         }
     }
 
@@ -393,7 +476,10 @@ impl X64 {
             (Loc::I(_), _) => self.fail("constant destination".to_owned()),
             (Loc::R(r), s) => self.ld(r, s),
             (d, Loc::R(r)) => self.st(d, r),
-            (Loc::M(b, o), Loc::I(v)) => x64!(self.ops ; mov DWORD [Rq(b) + o], v as i32),
+            (d, Loc::I(v)) => {
+                self.enc(None, false, false, false, &[0xC7], 0, d);
+                self.ops.push_i32(v as i32);
+            }
             (d, s) if d == s => {}
             (d, s) => {
                 self.push(RAX);
@@ -408,9 +494,8 @@ impl X64 {
     fn ld64(&mut self, r: u8, s: Loc) {
         match s {
             Loc::R(x) if x == r => {}
-            Loc::R(x) => x64!(self.ops ; mov Rq(r), Rq(x)),
-            Loc::M(b, o) => x64!(self.ops ; mov Rq(r), QWORD [Rq(b) + o]),
-            Loc::I(v) => x64!(self.ops ; mov Rd(r), v as i32),
+            Loc::I(_) => self.ld(r, s),
+            s => self.enc(None, true, false, false, &[0x8B], r, s),
         }
     }
 
@@ -419,7 +504,7 @@ impl X64 {
         match (d, s) {
             (Loc::I(_), _) => self.fail("constant destination".to_owned()),
             (Loc::R(r), s) => self.ld64(r, s),
-            (Loc::M(b, o), Loc::R(r)) => x64!(self.ops ; mov QWORD [Rq(b) + o], Rq(r)),
+            (d, Loc::R(r)) => self.enc(None, true, false, false, &[0x89], r, d),
             (Loc::M(b, o), Loc::I(v)) if i32::try_from(v).is_ok() => x64!(self.ops ; mov QWORD [Rq(b) + o], v as i32),
             (d, s) if d == s => {}
             (d, s) => {
@@ -434,11 +519,11 @@ impl X64 {
     /// `r = r op s` for the non-shift operations.
     fn op_reg(&mut self, op: Alu, r: u8, s: Loc) {
         match op {
-            Alu::Add => op_rl!(self.ops, add, r, s),
-            Alu::Sub => op_rl!(self.ops, sub, r, s),
-            Alu::And => op_rl!(self.ops, and, r, s),
-            Alu::Or => op_rl!(self.ops, or, r, s),
-            Alu::Xor => op_rl!(self.ops, xor, r, s),
+            Alu::Add => self.arith(Arith::Add, r, s),
+            Alu::Sub => self.arith(Arith::Sub, r, s),
+            Alu::And => self.arith(Arith::And, r, s),
+            Alu::Or => self.arith(Arith::Or, r, s),
+            Alu::Xor => self.arith(Arith::Xor, r, s),
             Alu::Mul => match s {
                 Loc::R(x) => x64!(self.ops ; imul Rd(r), Rd(x)),
                 Loc::M(b, o) => x64!(self.ops ; imul Rd(r), DWORD [Rq(b) + o]),
@@ -452,28 +537,26 @@ impl X64 {
     /// register or a constant.
     fn op_mem(&mut self, op: Alu, b: u8, o: i32, s: Loc) {
         match op {
-            Alu::Add => op_ml!(self.ops, add, b, o, s),
-            Alu::Sub => op_ml!(self.ops, sub, b, o, s),
-            Alu::And => op_ml!(self.ops, and, b, o, s),
-            Alu::Or => op_ml!(self.ops, or, b, o, s),
-            Alu::Xor => op_ml!(self.ops, xor, b, o, s),
+            Alu::Add => self.arith_mem(Arith::Add, b, o, s),
+            Alu::Sub => self.arith_mem(Arith::Sub, b, o, s),
+            Alu::And => self.arith_mem(Arith::And, b, o, s),
+            Alu::Or => self.arith_mem(Arith::Or, b, o, s),
+            Alu::Xor => self.arith_mem(Arith::Xor, b, o, s),
             Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror | Alu::Mul => self.fail(format!("{op:?} through op_mem")),
         }
     }
 
     /// `d = d shift n` with a constant count `1..=31`; `d` is a register or a memory word.
     fn shift_imm(&mut self, op: Alu, d: Loc, n: i8) {
-        match (op, d) {
-            (Alu::Shl, Loc::R(r)) => x64!(self.ops ; shl Rd(r), n),
-            (Alu::Shr, Loc::R(r)) => x64!(self.ops ; shr Rd(r), n),
-            (Alu::Sar, Loc::R(r)) => x64!(self.ops ; sar Rd(r), n),
-            (Alu::Ror, Loc::R(r)) => x64!(self.ops ; ror Rd(r), n),
-            (Alu::Shl, Loc::M(b, o)) => x64!(self.ops ; shl DWORD [Rq(b) + o], n),
-            (Alu::Shr, Loc::M(b, o)) => x64!(self.ops ; shr DWORD [Rq(b) + o], n),
-            (Alu::Sar, Loc::M(b, o)) => x64!(self.ops ; sar DWORD [Rq(b) + o], n),
-            (Alu::Ror, Loc::M(b, o)) => x64!(self.ops ; ror DWORD [Rq(b) + o], n),
-            _ => self.fail(format!("shift_imm {op:?} {d:?}")),
-        }
+        let digit = match op {
+            Alu::Shl => 4,
+            Alu::Shr => 5,
+            Alu::Sar => 7,
+            Alu::Ror => 1,
+            _ => return self.fail(format!("shift_imm {op:?} {d:?}")),
+        };
+        self.enc(None, false, false, false, &[0xC1], digit, d);
+        self.ops.push_i8(n);
     }
 
     /// `r = r shift cl`.
@@ -500,17 +583,14 @@ impl X64 {
 
     /// `r = ext(s)` for the extensions of [`Un`]; `s` is a register or a memory word.
     fn ext(&mut self, op: Un, r: u8, s: Loc) {
-        match (op, s) {
-            (Un::ExtsB, Loc::R(x)) => x64!(self.ops ; movsx Rd(r), Rb(x)),
-            (Un::ExtsB, Loc::M(b, o)) => x64!(self.ops ; movsx Rd(r), BYTE [Rq(b) + o]),
-            (Un::ExtsW, Loc::R(x)) => x64!(self.ops ; movsx Rd(r), Rw(x)),
-            (Un::ExtsW, Loc::M(b, o)) => x64!(self.ops ; movsx Rd(r), WORD [Rq(b) + o]),
-            (Un::ExtuB, Loc::R(x)) => x64!(self.ops ; movzx Rd(r), Rb(x)),
-            (Un::ExtuB, Loc::M(b, o)) => x64!(self.ops ; movzx Rd(r), BYTE [Rq(b) + o]),
-            (Un::ExtuW, Loc::R(x)) => x64!(self.ops ; movzx Rd(r), Rw(x)),
-            (Un::ExtuW, Loc::M(b, o)) => x64!(self.ops ; movzx Rd(r), WORD [Rq(b) + o]),
-            _ => self.fail(format!("ext {op:?} of {s:?}")),
-        }
+        let code = match op {
+            Un::ExtsB => 0xBE,
+            Un::ExtsW => 0xBF,
+            Un::ExtuB => 0xB6,
+            Un::ExtuW => 0xB7,
+            _ => return self.fail(format!("ext {op:?} of {s:?}")),
+        };
+        self.enc(None, false, false, matches!(op, Un::ExtsB | Un::ExtuB), &[0x0F, code], r, s);
     }
 
     /// `d = a op b` for any operands: in eax/ecx, with both saved around it.
@@ -570,12 +650,12 @@ impl X64 {
             _ => (c, a, b),
         };
         match (a, b) {
-            (Loc::R(r), s) => op_rl!(self.ops, cmp, r, s),
-            (Loc::M(mb, mo), s @ (Loc::R(_) | Loc::I(_))) => op_ml!(self.ops, cmp, mb, mo, s),
+            (Loc::R(r), s) => self.arith(Arith::Cmp, r, s),
+            (Loc::M(mb, mo), s @ (Loc::R(_) | Loc::I(_))) => self.arith_mem(Arith::Cmp, mb, mo, s),
             (a, b) => {
                 self.push(RAX);
                 self.ld(RAX, a.shifted(8));
-                op_rl!(self.ops, cmp, RAX, b.shifted(8));
+                self.arith(Arith::Cmp, RAX, b.shifted(8));
                 self.pop(RAX);
             }
         }
@@ -593,13 +673,13 @@ impl X64 {
 
     /// `cmp a, b` (64-bit) for the forms that encode directly; false otherwise.
     fn cmpq(&mut self, a: Loc, b: Loc) -> bool {
-        let small = |v: u32| i32::try_from(v).is_ok();
         match (a, b) {
-            (Loc::R(r), Loc::R(x)) => x64!(self.ops ; cmp Rq(r), Rq(x)),
-            (Loc::R(r), Loc::M(mb, mo)) => x64!(self.ops ; cmp Rq(r), QWORD [Rq(mb) + mo]),
-            (Loc::M(mb, mo), Loc::R(x)) => x64!(self.ops ; cmp QWORD [Rq(mb) + mo], Rq(x)),
-            (Loc::R(r), Loc::I(v)) if small(v) => x64!(self.ops ; cmp Rq(r), v as i32),
-            (Loc::M(mb, mo), Loc::I(v)) if small(v) => x64!(self.ops ; cmp QWORD [Rq(mb) + mo], v as i32),
+            (Loc::R(r), Loc::R(_) | Loc::M(..)) => self.enc(None, true, false, false, &[0x3B], r, b),
+            (Loc::M(..), Loc::R(x)) => self.enc(None, true, false, false, &[0x39], x, a),
+            (Loc::R(_) | Loc::M(..), Loc::I(v)) => match i32::try_from(v) {
+                Ok(v) => self.arith_imm(true, Arith::Cmp, a, v),
+                Err(_) => return false,
+            },
             _ => return false,
         }
         true
@@ -656,29 +736,29 @@ impl X64 {
 
     /// `setcc r8` for condition `c`.
     fn setcc(&mut self, c: Cond, r: u8) {
-        macro_rules! set {
-            (e) => { x64!(self.ops ; sete Rb(r)) };
-            (ne) => { x64!(self.ops ; setne Rb(r)) };
-            (b) => { x64!(self.ops ; setb Rb(r)) };
-            (be) => { x64!(self.ops ; setbe Rb(r)) };
-            (a) => { x64!(self.ops ; seta Rb(r)) };
-            (ae) => { x64!(self.ops ; setae Rb(r)) };
-            (l) => { x64!(self.ops ; setl Rb(r)) };
-            (le) => { x64!(self.ops ; setle Rb(r)) };
-            (g) => { x64!(self.ops ; setg Rb(r)) };
-            (ge) => { x64!(self.ops ; setge Rb(r)) };
-        }
-        by_cond!(c, set);
+        let cc = match c {
+            Cond::Eq => 4,
+            Cond::Ne => 5,
+            Cond::Ult => 2,
+            Cond::Uge => 3,
+            Cond::Ule => 6,
+            Cond::Ugt => 7,
+            Cond::Slt => 0xC,
+            Cond::Sge => 0xD,
+            Cond::Sle => 0xE,
+            Cond::Sgt => 0xF,
+        };
+        self.enc(None, false, false, true, &[0x0F, 0x90 | cc], 0, Loc::R(r));
     }
 
     /// Point `t` at the visible row of `Cpu::fr` (`cpu.fpscr` selects it now).
     fn fr_row(&mut self, t: u8) {
         x64!(self.ops
-            ; mov Rd(t), DWORD [Rq(CPU) + FPSCR]
+            ; mov Rd(t), DWORD [Rq(CPU) + FPSCR - CPU_BIAS]
             ; shr Rd(t), FPSCR_FR_SHIFT as i8
             ; and Rd(t), 1
             ; shl Rd(t), 6
-            ; lea Rq(t), [Rq(CPU) + Rq(t) + FR]
+            ; lea Rq(t), [Rq(CPU) + Rq(t) + FR - CPU_BIAS]
         );
     }
 
@@ -702,9 +782,9 @@ impl X64 {
             }
             if let Home::Host(r) = home(g) {
                 if store {
-                    x64!(self.ops ; mov DWORD [Rq(CPU) + g.cpu_off()], Rd(r));
+                    self.st(Loc::M(CPU, g.cpu_off() - CPU_BIAS), r);
                 } else {
-                    x64!(self.ops ; mov Rd(r), DWORD [Rq(CPU) + g.cpu_off()]);
+                    self.ld(r, Loc::M(CPU, g.cpu_off() - CPU_BIAS));
                 }
             }
         }
@@ -727,8 +807,8 @@ impl X64 {
         x64!(self.ops
             ; mov Rd(t), Rd(r)
             ; and Rd(t), 1
-            ; and DWORD [Rq(CPU) + SR], -2
-            ; or DWORD [Rq(CPU) + SR], Rd(t)
+            ; and DWORD [Rq(CPU) + SR - CPU_BIAS], -2
+            ; or DWORD [Rq(CPU) + SR - CPU_BIAS], Rd(t)
         );
     }
 
@@ -736,7 +816,7 @@ impl X64 {
     fn load_t(&mut self) {
         let r = self.t_reg();
         x64!(self.ops
-            ; mov Rd(r), DWORD [Rq(CPU) + SR]
+            ; mov Rd(r), DWORD [Rq(CPU) + SR - CPU_BIAS]
             ; and Rd(r), 1
         );
     }
@@ -772,8 +852,8 @@ impl X64 {
     }
 
     fn add_counter(&mut self, r: u8, n: u32) {
-        if i32::try_from(n).is_ok() {
-            x64!(self.ops ; add Rq(r), n as i32);
+        if let Ok(n) = i32::try_from(n) {
+            self.arith_imm(true, Arith::Add, Loc::R(r), n);
         } else {
             self.push(RAX);
             x64!(self.ops ; mov eax, n as i32 ; add Rq(r), rax);
@@ -799,7 +879,7 @@ impl X64 {
         if let Some(pc) = pc {
             x64!(self.ops ; mov esi, pc as i32);
         } else {
-            x64!(self.ops ; mov esi, DWORD [Rq(CPU) + cpu_off::PC as i32]);
+            x64!(self.ops ; mov esi, DWORD [Rq(CPU) + cpu_off::PC as i32 - CPU_BIAS]);
         }
         x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
         self.load_counters();
@@ -903,6 +983,7 @@ impl X64 {
             ; sub rsp, FRAME
             ; mov Rq(CTX), rdi
             ; mov Rq(CPU), QWORD [Rq(CTX) + CTX_CPU]
+            ; add Rq(CPU), CPU_BIAS
             ; mov Rq(RAM_MAP), QWORD [Rq(CTX) + CTX_RAM_MAP]
         );
         e.load_counters();
@@ -946,6 +1027,21 @@ impl Emit for X64 {
     fn branch64(&mut self, c: Cond, a: V64, b: V64, l: Label) {
         let c = self.cmp64(c, a, b);
         self.branch_on(c, l);
+    }
+
+    /// The limit is a memory operand of the compare, the sum a `lea`.
+    fn branch_limit(&mut self, c: Cond, a: V64, extra: u32, off: i32, l: Label) {
+        let (Loc::R(r), Ok(k)) = (self.loc64(a), i32::try_from(extra)) else {
+            return self.fail(format!("limit test of {a:?} + {extra}"));
+        };
+        let r = if k == 0 {
+            r
+        } else {
+            self.enc(None, true, false, false, &[0x8D], RAX, Loc::M(r, k));
+            RAX
+        };
+        self.cmpq(Loc::R(r), Loc::M(CTX, off));
+        self.branch_on(Ok(c), l);
     }
 
     fn mov(&mut self, dst: V, src: V) {
@@ -1057,12 +1153,18 @@ impl Emit for X64 {
         // `xor` first: it changes the flags.
         x64!(self.ops ; xor Rd(d), Rd(d));
         match (x, y) {
-            (Loc::R(r), Loc::R(s)) => x64!(self.ops ; test Rd(r), Rd(s)),
-            (Loc::R(r), Loc::I(v)) => x64!(self.ops ; test Rd(r), v as i32),
-            (Loc::R(r), Loc::M(b, o)) | (Loc::M(b, o), Loc::R(r)) => {
-                x64!(self.ops ; test DWORD [Rq(b) + o], Rd(r));
+            (Loc::R(r), m) | (m, Loc::R(r)) if !matches!(m, Loc::I(_)) => {
+                self.enc(None, false, false, false, &[0x85], r, m);
             }
-            (Loc::M(b, o), Loc::I(v)) => x64!(self.ops ; test DWORD [Rq(b) + o], v as i32),
+            // The low byte decides ZF, the only flag used, when the constant has no other bits.
+            (m, Loc::I(v)) if v <= 0xFF => {
+                self.enc(None, false, false, true, &[0xF6], 0, m);
+                self.ops.push(v as u8);
+            }
+            (m, Loc::I(v)) => {
+                self.enc(None, false, false, false, &[0xF7], 0, m);
+                self.ops.push_i32(v as i32);
+            }
             _ => self.fail(format!("test of {x:?} and {y:?}")),
         }
         x64!(self.ops ; sete Rb(d));
@@ -1116,23 +1218,23 @@ impl Emit for X64 {
 
     fn load_cpu(&mut self, dst: V, off: i32) {
         if let Some(d) = self.dst(dst) {
-            self.mov_loc(d, Loc::M(CPU, off));
+            self.mov_loc(d, Loc::M(CPU, off - CPU_BIAS));
         }
     }
 
     fn store_cpu(&mut self, off: i32, src: V) {
         let s = self.loc(src);
-        self.mov_loc(Loc::M(CPU, off), s);
+        self.mov_loc(Loc::M(CPU, off - CPU_BIAS), s);
     }
 
     fn store_cpu8(&mut self, off: i32, src: V) {
         match self.loc(src) {
-            Loc::R(r) => x64!(self.ops ; mov BYTE [Rq(CPU) + off], Rb(r)),
-            Loc::I(v) => x64!(self.ops ; mov BYTE [Rq(CPU) + off], v as i8),
+            Loc::R(r) => x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], Rb(r)),
+            Loc::I(v) => x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], v as i8),
             s @ Loc::M(..) => {
                 self.push(RAX);
                 self.ld(RAX, s.shifted(8));
-                x64!(self.ops ; mov BYTE [Rq(CPU) + off], al);
+                x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], al);
                 self.pop(RAX);
             }
         }
@@ -1147,7 +1249,7 @@ impl Emit for X64 {
         match (fr_home(n), d) {
             (Home::Host(x), Loc::R(r)) => x64!(self.ops ; movd Rd(r), Rx(x)),
             (Home::Host(x), Loc::M(b, o)) => x64!(self.ops ; movd DWORD [Rq(b) + o], Rx(x)),
-            (Home::Cpu(off), d) => self.mov_loc(d, Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off)),
+            (Home::Cpu(off), d) => self.mov_loc(d, Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS)),
             (Home::Host(_), Loc::I(_)) => {}
         }
     }
@@ -1162,7 +1264,7 @@ impl Emit for X64 {
                 x64!(self.ops ; mov eax, v as i32 ; movd Rx(x), eax);
                 self.pop(RAX);
             }
-            (Home::Cpu(off), s) => self.mov_loc(Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off), s),
+            (Home::Cpu(off), s) => self.mov_loc(Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS), s),
         }
     }
 
@@ -1170,7 +1272,7 @@ impl Emit for X64 {
     /// for one in `Cpu`.
     fn fr_load_ptr(&mut self, n: u8, off: i32) {
         match self.floc(n) {
-            FLoc::X(x) => x64!(self.ops ; movss Rx(x), DWORD [rdx + off]),
+            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], x, Loc::M(RDX, off)),
             FLoc::M(o) => x64!(self.ops
                 ; mov eax, DWORD [rdx + off]
                 ; mov DWORD [Rq(CPU) + o], eax
@@ -1181,7 +1283,7 @@ impl Emit for X64 {
     /// `movss m32, xmm` for a pinned `FRn`, two `mov`s through eax for one in `Cpu`.
     fn fr_store_ptr(&mut self, n: u8, off: i32) {
         match self.floc(n) {
-            FLoc::X(x) => x64!(self.ops ; movss DWORD [rdx + off], Rx(x)),
+            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x11], x, Loc::M(RDX, off)),
             FLoc::M(o) => x64!(self.ops
                 ; mov eax, DWORD [Rq(CPU) + o]
                 ; mov DWORD [rdx + off], eax
@@ -1207,14 +1309,20 @@ impl Emit for X64 {
 
     fn fbin(&mut self, op: FBin, n: u8, m: u8) {
         let (a, b) = (self.floc(n), self.floc(m));
-        self.fld(0, a);
+        let fix = !HOST_FIRST_NAN && matches!(op, FBin::Add | FBin::Mul);
+        // In place where nothing needs FRn's old value after the operation.
+        let x = match a {
+            FLoc::X(x) if !fix => x,
+            _ => 0,
+        };
+        self.fld(x, a);
         match op {
-            FBin::Add => op_xf!(self.ops, addss, 0, b),
-            FBin::Sub => op_xf!(self.ops, subss, 0, b),
-            FBin::Mul => op_xf!(self.ops, mulss, 0, b),
-            FBin::Div => op_xf!(self.ops, divss, 0, b),
+            FBin::Add => op_xf!(self.ops, addss, x, b),
+            FBin::Sub => op_xf!(self.ops, subss, x, b),
+            FBin::Mul => op_xf!(self.ops, mulss, x, b),
+            FBin::Div => op_xf!(self.ops, divss, x, b),
         }
-        if matches!(op, FBin::Add | FBin::Mul) {
+        if fix {
             let (at, back) = (self.label(), self.label());
             x64!(self.ops
                 ; ucomiss xmm0, xmm0
@@ -1223,24 +1331,26 @@ impl Emit for X64 {
             self.bind(back);
             self.fp_fixes.push(FpFix::FirstNan { at, back, a, b });
         }
-        self.fst(a, 0);
+        self.fst(a, x);
     }
 
     fn fmac(&mut self, n: u8, m: u8) {
         let (fr0, b, c) = (self.floc(0), self.floc(m), self.floc(n));
         let (at, back) = (self.label(), self.label());
-        op_xf!(self.ops, cvtss2sd, 0, fr0);
-        op_xf!(self.ops, cvtss2sd, 1, b);
+        self.fwiden(0, fr0);
+        self.fwiden(1, b);
         x64!(self.ops ; mulsd xmm0, xmm1);
-        op_xf!(self.ops, cvtss2sd, 2, c);
+        self.fwiden(2, c);
         x64!(self.ops
             ; addsd xmm0, xmm2
             ; ucomisd xmm0, xmm0
             ; jp =>at
         );
         self.bind(back);
-        x64!(self.ops ; cvtsd2ss xmm0, xmm0);
-        self.fst(c, 0);
+        // Packed, as in `fwiden`: the lanes above the result become zero.
+        let x = if let FLoc::X(x) = c { x } else { 0 };
+        x64!(self.ops ; cvtpd2ps Rx(x), xmm0);
+        self.fst(c, x);
         self.fp_fixes.push(FpFix::Fmac { at, back, fr0 });
     }
 
@@ -1330,8 +1440,8 @@ impl Emit for X64 {
             (RAX, 8)
         };
         self.ld64(w, a.shifted(pushed));
-        if i32::try_from(k).is_ok() {
-            x64!(self.ops ; add Rq(w), k as i32);
+        if let Ok(k) = i32::try_from(k) {
+            self.arith_imm(true, Arith::Add, Loc::R(w), k);
         } else {
             let t = if w == RAX { RCX } else { RAX };
             self.push(t);
@@ -1391,16 +1501,16 @@ impl Emit for X64 {
             return;
         };
         match width {
-            1 => x64!(self.ops ; movzx Rd(d), BYTE [Rq(b) + off]),
-            4 => x64!(self.ops ; mov Rd(d), DWORD [Rq(b) + off]),
-            8 => x64!(self.ops ; mov Rq(d), QWORD [Rq(b) + off]),
+            1 => self.ext(Un::ExtuB, d, Loc::M(b, off)),
+            4 => self.ld(d, Loc::M(b, off)),
+            8 => self.ld64(d, Loc::M(b, off)),
             _ => self.fail(format!("load of {width} bytes")),
         }
     }
 
     fn store_mem64(&mut self, base: V, off: i32, src: V) {
         if let (Some(b), Some(s)) = (self.reg64(base), self.reg64(src)) {
-            x64!(self.ops ; mov QWORD [Rq(b) + off], Rq(s));
+            self.mov_loc64(Loc::M(b, off), Loc::R(s));
         }
     }
 
@@ -1425,15 +1535,14 @@ impl Emit for X64 {
             self.fail(format!("access of {width} bytes"));
             return;
         }
-        // The zero-extended address in rcx (kept for the out-of-line page check), the map entry's
-        // index in rax, the pointer in rdx.
-        match self.loc(addr) {
-            Loc::R(RCX) => x64!(self.ops ; mov ecx, ecx),
-            a => self.ld(RCX, a),
-        }
+        // The zero-extended address in rcx (a 32-bit move extends it, and one already in `S(1)` is
+        // zero-extended by the method's contract; the out-of-line page check uses it too), the map
+        // entry's index in rax, the pointer in rdx.
+        let a = self.loc(addr);
+        self.ld(RCX, a);
         if write {
+            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
             x64!(self.ops
-                ; mov rdx, QWORD [Rq(CTX) + CTX_WRITE_MAP]
                 ; mov eax, ecx
                 ; shr eax, 20
                 ; mov rdx, QWORD [rdx + rax * 8]
@@ -1504,11 +1613,11 @@ impl Emit for X64 {
         // the pointer in rdx.
         self.ld(RCX, b);
         if range.min_off != 0 {
-            x64!(self.ops ; add ecx, range.min_off);
+            self.arith_imm(false, Arith::Add, Loc::R(RCX), range.min_off);
         }
         let chunk_mask: i32 = if range.write {
+            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
             x64!(self.ops
-                ; mov rdx, QWORD [Rq(CTX) + CTX_WRITE_MAP]
                 ; mov eax, ecx
                 ; shr eax, 20
                 ; mov rdx, QWORD [rdx + rax * 8]
@@ -1546,19 +1655,19 @@ impl Emit for X64 {
             );
         }
         if range.min_off != 0 {
-            x64!(self.ops ; sub rdx, range.min_off);
+            self.arith_imm(true, Arith::Sub, Loc::R(RDX), range.min_off);
         }
-        x64!(self.ops ; mov QWORD [rsp + SLOTS + 8 * i32::from(slot)], rdx);
+        self.mov_loc64(Loc::M(RSP, SLOTS + 8 * i32::from(slot)), Loc::R(RDX));
     }
 
     fn slot_ptr(&mut self, slot: u8, off: i32) {
-        x64!(self.ops ; mov rdx, QWORD [rsp + SLOTS + 8 * i32::from(slot)]);
+        self.ld64(RDX, Loc::M(RSP, SLOTS + 8 * i32::from(slot)));
         self.ptr_add(off);
     }
 
     fn ptr_add(&mut self, off: i32) {
         if off != 0 {
-            x64!(self.ops ; add rdx, off);
+            self.arith_imm(true, Arith::Add, Loc::R(RDX), off);
         }
     }
 
@@ -1570,11 +1679,11 @@ impl Emit for X64 {
         }
         let r = if let Loc::R(r) = d { r } else { RAX };
         match (width, signed) {
-            (1, true) => x64!(self.ops ; movsx Rd(r), BYTE [rdx]),
-            (1, false) => x64!(self.ops ; movzx Rd(r), BYTE [rdx]),
-            (2, true) => x64!(self.ops ; movsx Rd(r), WORD [rdx]),
-            (2, false) => x64!(self.ops ; movzx Rd(r), WORD [rdx]),
-            (4, _) => x64!(self.ops ; mov Rd(r), DWORD [rdx]),
+            (1, true) => self.ext(Un::ExtsB, r, Loc::M(RDX, 0)),
+            (1, false) => self.ext(Un::ExtuB, r, Loc::M(RDX, 0)),
+            (2, true) => self.ext(Un::ExtsW, r, Loc::M(RDX, 0)),
+            (2, false) => self.ext(Un::ExtuW, r, Loc::M(RDX, 0)),
+            (4, _) => self.ld(r, Loc::M(RDX, 0)),
             _ => self.fail(format!("load of {width} bytes")),
         }
         if d != Loc::R(r) {
@@ -1595,9 +1704,9 @@ impl Emit for X64 {
             s => s,
         };
         match (width, s) {
-            (1, Loc::R(r)) => x64!(self.ops ; mov BYTE [rdx], Rb(r)),
-            (2, Loc::R(r)) => x64!(self.ops ; mov WORD [rdx], Rw(r)),
-            (4, Loc::R(r)) => x64!(self.ops ; mov DWORD [rdx], Rd(r)),
+            (1, Loc::R(r)) => self.enc(None, false, true, false, &[0x88], r, Loc::M(RDX, 0)),
+            (2, Loc::R(r)) => self.enc(Some(0x66), false, false, false, &[0x89], r, Loc::M(RDX, 0)),
+            (4, Loc::R(r)) => self.st(Loc::M(RDX, 0), r),
             (1, Loc::I(v)) => x64!(self.ops ; mov BYTE [rdx], v as i8),
             (2, Loc::I(v)) => x64!(self.ops ; mov WORD [rdx], v as i16),
             (4, Loc::I(v)) => x64!(self.ops ; mov DWORD [rdx], v as i32),
