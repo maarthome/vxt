@@ -272,3 +272,6 @@ jobs:
           name: VXT Emulator ${{ needs.version.outputs.version }}
           files: dist/*.zip
           body_path: ${{ runner.temp }}/release-notes.md
+          # A version with a suffix (0.2.6-beta.1) is a pre-release and never becomes the latest one.
+          prerelease: ${{ contains(needs.version.outputs.version, '-') }}
+          make_latest: ${{ !contains(needs.version.outputs.version, '-') }}

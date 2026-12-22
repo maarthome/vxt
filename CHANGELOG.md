@@ -2,6 +2,23 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.2.6-beta.1
+
+### New
+
+- The HD editor has an ARP page that edits the patch's arpeggio: motif, grid, octave range, end point, velocity, duration and shuffle, and a pattern of 16 lines by 32 steps.
+- Paint steps with a velocity or tie brush, double-click a step to type its value, and Alt-click it to return to the loaded patch's value.
+- REAL REC records the notes and controllers you play into the pattern while the DAW plays, and STEP REC enters them one step at a time.
+- The ARP page marks the arpeggio's current step while the DAW plays with DAW SYNC on.
+
+### Changed
+
+- SETUP opens from the page bar of every HD editor.
+
+### Fixed
+
+- The HD editor shows a newly picked patch even when the DAW never reports the mouse button's release.
+
 ## 0.2.5
 
 ### New

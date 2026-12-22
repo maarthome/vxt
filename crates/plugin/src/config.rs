@@ -64,7 +64,9 @@ fn prune_caches_except(cache: &Path, keep: &str) {
         let Some(name) = name.to_str() else { continue };
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
-            let is_version = !name.is_empty() && name.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            // `0.2.6-beta.1` counts too: only the part before the dash has to be numbers.
+            let release = name.split_once('-').map_or(name, |(release, _)| release);
+            let is_version = release.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
             if is_version && name != keep {
                 let _ = fs::remove_dir_all(entry.path());
             }
@@ -204,7 +206,7 @@ mod tests {
     fn pruning_keeps_this_version_and_everything_not_generated() {
         let cache = std::env::temp_dir().join(format!("vxt-prune-test-{}", std::process::id())).join("cache");
         let _ = fs::remove_dir_all(&cache);
-        for dir in ["0.2.5", "0.2.4", "0.10.0", "mine"] {
+        for dir in ["0.2.5", "0.2.4", "0.10.0", "0.2.5-beta.1", "0.2.6-beta.1", "mine", "my-0.2.4"] {
             fs::create_dir_all(cache.join(dir)).unwrap();
             fs::write(cache.join(dir).join("a-v7-sealed.snap"), "x").unwrap();
         }
@@ -215,7 +217,7 @@ mod tests {
         let mut left: Vec<String> =
             fs::read_dir(&cache).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["0.2.5", "mine", "notes.txt"]);
+        assert_eq!(left, ["0.2.5", "mine", "my-0.2.4", "notes.txt"]);
         assert!(cache.join("0.2.5/a-v7-sealed.snap").exists(), "this version's cache is never touched");
         let _ = fs::remove_dir_all(cache.parent().unwrap());
     }
