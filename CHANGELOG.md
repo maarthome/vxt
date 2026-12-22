@@ -2,20 +2,7 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
-## 0.2.6-beta.2
-
-### Changed
-
-- The plugins' vendor name is now "Zerosize Audio" in the CLAP, VST3 and Audio Unit, so hosts that group plugins by vendor list them with the other Zerosize Audio plugins. The plugin IDs are unchanged, so existing projects keep loading them.
-- The emulator's x86-64 code runs faster.
-- On Windows, the editor draws only when something on screen has changed. The HD skin's 3D background moves 30 times a second.
-
-### Fixed
-
-- On Windows, the editor no longer keeps a CPU core busy waiting for the display's refresh, or draws while its window is hidden or minimised.
-- On Windows, the open editor no longer keeps a CPU core busy with NVIDIA's OpenGL driver.
-
-## 0.2.6-beta.1
+## 0.2.6
 
 ### New
 
@@ -27,9 +14,14 @@ Each release's notes. The section of a version also goes into its GitHub release
 ### Changed
 
 - SETUP opens from the page bar of every HD editor.
+- The plugins' vendor name is "Zerosize Audio" in every format, and the plugin IDs are unchanged, so existing projects keep loading them.
+- The emulator's x86-64 code runs faster.
+- On Windows, the editor draws only when something on screen has changed.
 
 ### Fixed
 
+- On Windows, the open editor no longer keeps a CPU core busy waiting for the display's refresh or with NVIDIA's OpenGL driver.
+- On Windows, the editor no longer draws while its window is hidden or minimised.
 - The HD editor shows a newly picked patch even when the DAW never reports the mouse button's release.
 
 ## 0.2.5
