@@ -174,6 +174,12 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   thread `close` still only sets the flag. Dropping the handle without `close` now closes the same way;
   before, nothing closed that window.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
+- `vendor/baseview/src/window.rs` and `src/win/window.rs` (`Window::is_visible`),
+  `vendor/egui-baseview/src/window.rs`: while the window, or the host window around it, is hidden or
+  minimised, frames are not drawn. The UI code still runs, since it also records notes and applies
+  edits, and texture changes are held until the next drawn frame. A minimised window cost 60 frames a
+  second, a whole core with NVIDIA's OpenGL driver (GTX 1060). Windows only: elsewhere
+  `is_visible` is always true.
 - `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the HD skin's 3D background.
 - `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
   vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);

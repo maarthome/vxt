@@ -17,6 +17,22 @@ use crate::{renderer::Renderer, GraphicsConfig};
 /// The most passes a frame runs when a pass asks to be discarded (see `on_frame`).
 const MAX_PASSES: usize = 3;
 
+/// Add the texture changes of a newer frame to those `held` back from frames that were not drawn.
+/// A whole image replaces what was held for its texture, and a freed texture's images are dropped,
+/// so that a window hidden for hours holds at most one whole image per texture. vxt-plugin.
+fn hold_textures(held: &mut egui::TexturesDelta, newer: egui::TexturesDelta) {
+    for (id, image) in newer.set {
+        if image.is_whole() {
+            held.set.retain(|(held_id, _)| *held_id != id);
+        }
+        held.set.push((id, image));
+    }
+    for id in newer.free {
+        held.set.retain(|(held_id, _)| *held_id != id);
+        held.free.push(id);
+    }
+}
+
 /// Shared bridge allowing host plugin wrappers (e.g. VST3 `IPlugView::onKeyDown`) to query
 /// whether egui currently wants keyboard input and inject translated keyboard events when a host
 /// intercepts keys before the native view receives them.
@@ -195,6 +211,8 @@ where
     bg_color: Rgba,
     close_requested: bool,
     repaint_after: Option<Instant>,
+    /// Texture changes of the frames not drawn since the last drawn one (see `hold_textures`).
+    held_textures: egui::TexturesDelta,
     keyboard_bridge: Option<Arc<KeyboardBridge>>,
     had_keyboard_input: bool,
 }
@@ -311,6 +329,7 @@ where
             bg_color,
             close_requested,
             repaint_after: Some(start_time),
+            held_textures: egui::TexturesDelta::default(),
             keyboard_bridge,
             had_keyboard_input: false,
         }
@@ -548,7 +567,18 @@ where
             viewport_output.repaint_delay.is_zero()
         };
 
-        if do_repaint_now {
+        if do_repaint_now && !window.is_visible() {
+            // vxt-plugin: nobody can see the frame, so it is not drawn. Presenting it costs CPU
+            // time, with some OpenGL drivers most of a core. The passes above still ran, since the
+            // user code does more than draw. The first tick after the window is back draws.
+            hold_textures(&mut self.held_textures, std::mem::take(&mut full_output.textures_delta));
+            self.repaint_after = Some(now);
+        } else if do_repaint_now {
+            if !self.held_textures.is_empty() {
+                let newer = std::mem::take(&mut full_output.textures_delta);
+                hold_textures(&mut self.held_textures, newer);
+                full_output.textures_delta = std::mem::take(&mut self.held_textures);
+            }
             // The pixels per point of the last pass: the one its shapes were laid out at.
             self.renderer.render(
                 #[cfg(feature = "opengl")]
@@ -1015,6 +1045,42 @@ fn pointer_needs_restating(reported_zoom: f32, zoom: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image(side: usize) -> egui::ImageData {
+        egui::ColorImage::new([side, side], egui::Color32::BLACK).into()
+    }
+
+    fn whole(id: u64, side: usize) -> (egui::TextureId, egui::epaint::ImageDelta) {
+        let delta = egui::epaint::ImageDelta::full(image(side), egui::TextureOptions::NEAREST);
+        (egui::TextureId::Managed(id), delta)
+    }
+
+    fn patch(id: u64) -> (egui::TextureId, egui::epaint::ImageDelta) {
+        let options = egui::TextureOptions::NEAREST;
+        (egui::TextureId::Managed(id), egui::epaint::ImageDelta::partial([0, 0], image(1), options))
+    }
+
+    #[test]
+    fn held_textures_keep_the_newest_image_and_the_patches_after_it() {
+        let mut held = egui::TexturesDelta::default();
+        for side in 1..=100 {
+            let set = vec![whole(1, side), patch(1), patch(2)];
+            hold_textures(&mut held, egui::TexturesDelta { set, free: vec![] });
+        }
+        let of = |id| held.set.iter().filter(move |(held, _)| *held == egui::TextureId::Managed(id));
+        let sizes: Vec<_> = of(1).map(|(_, delta)| delta.image.size()).collect();
+        assert_eq!(sizes, [[100, 100], [1, 1]], "the last whole image, then its patch");
+        assert_eq!(of(2).count(), 100, "patches of an image already uploaded all count");
+    }
+
+    #[test]
+    fn a_texture_freed_while_held_is_not_uploaded() {
+        let mut held = egui::TexturesDelta { set: vec![whole(1, 4), whole(2, 4)], free: vec![] };
+        let freed = egui::TextureId::Managed(1);
+        hold_textures(&mut held, egui::TexturesDelta { set: vec![], free: vec![freed] });
+        assert!(held.set == [whole(2, 4)], "only the live texture's image is left");
+        assert_eq!(held.free, [freed]);
+    }
 
     #[test]
     fn a_pointer_is_in_the_points_of_the_zoom_it_is_at() {

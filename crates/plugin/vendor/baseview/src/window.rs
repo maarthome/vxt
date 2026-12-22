@@ -106,6 +106,16 @@ impl<'a> Window<'a> {
         self.window.has_focus()
     }
 
+    /// Whether the window can be on screen: false while it, or the window it is embedded in, is
+    /// hidden or minimised. A window covered by others counts as visible. Only Windows tells;
+    /// elsewhere this is always true. Added by vxt-plugin (see crates/plugin/README.md).
+    pub fn is_visible(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.window.is_visible();
+        #[cfg(not(target_os = "windows"))]
+        true
+    }
+
     pub fn focus(&mut self) {
         self.window.focus()
     }

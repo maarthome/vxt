@@ -21,6 +21,8 @@ use winapi::um::winuser::{
 // vxt-plugin: for `WindowHandle::close`.
 use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::winuser::{GetWindowThreadProcessId, IsWindow};
+// vxt-plugin: for `Window::is_visible`.
+use winapi::um::winuser::{GetAncestor, IsIconic, IsWindowVisible, GA_ROOT};
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
@@ -869,6 +871,13 @@ impl Window<'_> {
     pub fn has_focus(&mut self) -> bool {
         let focused_window = unsafe { GetFocus() };
         focused_window == self.state.hwnd
+    }
+
+    /// `IsWindowVisible` covers this window and its parents being hidden. A minimised window stays
+    /// "visible" to it, and only the top-level one is iconic, so that one is asked too.
+    pub fn is_visible(&self) -> bool {
+        let hwnd = self.state.hwnd;
+        unsafe { IsWindowVisible(hwnd) != FALSE && IsIconic(GetAncestor(hwnd, GA_ROOT)) == FALSE }
     }
 
     pub fn focus(&mut self) {
