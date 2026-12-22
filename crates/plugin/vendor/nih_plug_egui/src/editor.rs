@@ -101,7 +101,10 @@ where
                     samples: None,
                     srgb: true,
                     double_buffer: true,
-                    vsync: true,
+                    // vxt-plugin: off on Windows, where Intel's OpenGL driver busy-waits for the
+                    // vertical blank in `SwapBuffers` and takes most of a core on the host's UI
+                    // thread. baseview's 15 ms frame timer paces the frames there.
+                    vsync: !cfg!(windows),
                     ..Default::default()
                 }),
             },

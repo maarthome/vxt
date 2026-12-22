@@ -175,6 +175,9 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
   before, nothing closed that window.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
 - `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the HD skin's 3D background.
+- `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
+  vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
+  baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is
   no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's
