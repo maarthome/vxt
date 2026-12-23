@@ -206,6 +206,8 @@ pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
         | Op::FmovPush
         | Op::FmovLoadR0
         | Op::FmovStoreR0 => mode.fpu,
+        // Only the x86-64 emitter has it.
+        Op::Fipr => mode.fpu && cfg!(target_arch = "x86_64"),
         // FRCHG and FSCHG: `inline::plan` runs them inline outside of `supported`.
         Op::LdsFpscr
         | Op::StsFpscr

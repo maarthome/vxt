@@ -305,7 +305,12 @@ fn table(op: Op, raw: u16, key: Key) -> (Footprint, bool) {
         Op::FcmpEq | Op::FcmpGt => (fr_n | fr_m, t, false),
         Op::Float => (fpul, fr_n, false),
         Op::Ftrc => (fr_n, fpul, false),
-        Op::Fipr | Op::Ftrv => (FR_ALL, FR_ALL, false),
+        Op::Fipr => {
+            let (vn, vm) = crate::inline::fipr_vectors(raw);
+            let read = (0..4).fold(0, |r, i| r | Reg::fr(bank, vn + i).bit() | Reg::fr(bank, vm + i).bit());
+            (read, Reg::fr(bank, vn + 3).bit(), false)
+        }
+        Op::Ftrv => (FR_ALL, FR_ALL, false),
         Op::Fcnvds => (FR_ALL, fpul, false),
         Op::Fcnvsd => (fpul, FR_ALL, false),
         Op::Frchg | Op::Fschg => (0, 0, false),

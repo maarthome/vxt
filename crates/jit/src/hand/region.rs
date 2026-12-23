@@ -854,6 +854,7 @@ impl Gen<'_> {
                     | Op::Fmul
                     | Op::Fdiv
                     | Op::Fmac
+                    | Op::Fipr
                     | Op::Fneg
                     | Op::Fabs
                     | Op::Fldi0

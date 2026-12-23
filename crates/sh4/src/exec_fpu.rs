@@ -338,13 +338,28 @@ impl Cpu {
         self.s_out(rn, r as f32);
     }
 
-    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, accumulated in f64.
+    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, accumulated in f64
+    /// from +0. A NaN result is the first NaN met: of the operands of a product (`FVm`'s first), then the
+    /// product, then the sum, element by element, as an x86 host gives for that order (see `fmac`).
     fn fipr(&mut self, raw: u16) {
         let vn = usize::from((raw >> 10) & 3) * 4;
         let vm = usize::from((raw >> 8) & 3) * 4;
         let mut acc = 0.0f64;
         for i in 0..4 {
-            acc += f64::from(self.s_in(vm + i)) * f64::from(self.s_in(vn + i));
+            let a = f64::from(self.s_in(vm + i));
+            let b = f64::from(self.s_in(vn + i));
+            let sum = acc + a * b;
+            acc = if !sum.is_nan() {
+                sum
+            } else if acc.is_nan() {
+                acc
+            } else if a.is_nan() {
+                a
+            } else if b.is_nan() {
+                b
+            } else {
+                sum
+            };
         }
         self.s_out(vn + 3, acc as f32);
     }

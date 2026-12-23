@@ -1140,6 +1140,7 @@ fn random_wide(rng: &mut Rng) -> u16 {
         8 => nm(FADD, n, m),
         9 => nm(FSUB, n, m),
         10 => nm(FMUL, n, m),
+        11 if n == m => 0xF0ED | (n & 15) << 8,                // fipr fvm,fvn
         11 => nm(FMAC, n, m),
         12 => nm(FMOV_RR, n, m),
         13 => nm(MOVB_ST, n, m),
@@ -4341,6 +4342,52 @@ fn fp_arithmetic_matches_interpreter_for_every_pair_of_edge_values() {
     }
 }
 
+/// FIPR of every pair of vectors, their elements from [`FP_EDGES`] in many combinations, DN set and
+/// clear, in both banks: which NaN comes out, signed zeros and denormals are the interpreter's.
+#[test]
+fn fipr_matches_interpreter_for_edge_values() {
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for pair in 0..16u16 {
+        // fipr fvm,fvn; bra (itself); nop.
+        let program = [(0x0001_0000, vec![0xF0ED | pair << 8, 0xAFFE, NOP])];
+        for start in [0, sh4::cpu::fpscr::DN, sh4::cpu::fpscr::FR, sh4::cpu::fpscr::DN | sh4::cpu::fpscr::FR] {
+            for case in 0..60 {
+                // Mostly plain numbers in the later cases, so that a sum gets far before it meets an edge.
+                let fr: [[u32; 16]; 2] = std::array::from_fn(|_| {
+                    std::array::from_fn(|_| {
+                        let v = next();
+                        if case < 20 || v % 8 == 0 {
+                            FP_EDGES[(v >> 8) as usize % FP_EDGES.len()]
+                        } else {
+                            ((v >> 40) as f32 / 1e6 - 8.0).to_bits()
+                        }
+                    })
+                });
+                for backend in [Backend::Hand, Backend::Cranelift] {
+                    // A Cranelift build takes long: a few cases.
+                    if backend == Backend::Hand || pair % 5 == 1 && case % 30 == 0 {
+                        compare_on(
+                            backend,
+                            &program,
+                            |cpu, _| {
+                                cpu.fpscr = start;
+                                cpu.fr = fr;
+                            },
+                            3,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// FR and XF banks full of signalling NaNs, denormals, signed zeros and infinities; an inline FRCHG
 /// between inline FADDs of one unit, so the pinned registers go to their bank and the other bank
 /// comes in mid-unit (and the x86-64 memory homes move to the other row); then 64-bit FMOVs
@@ -4571,7 +4618,7 @@ fn hand_fpu_ops_match_interpreter_on_adversarial_states() {
     let raws = fpu_samples(&mut rng, 4, 8);
     let ops: std::collections::BTreeSet<String> =
         raws.iter().map(|&r| format!("{:?}", sh4::decode::decode(r))).collect();
-    assert_eq!(ops.len(), 32, "FPU instructions sampled: {ops:?}");
+    assert_eq!(ops.len(), 32 + usize::from(cfg!(target_arch = "x86_64")), "FPU instructions sampled: {ops:?}");
     for &raw in &raws {
         for modes in 0..8u32 {
             let f = [SZ, FR, DN].iter().enumerate().fold(0, |f, (i, &b)| if modes & 1 << i != 0 { f | b } else { f });

@@ -228,6 +228,7 @@ const fn is_fpu_simple(op: Op) -> bool {
             | Op::Fmul
             | Op::Fdiv
             | Op::Fmac
+            | Op::Fipr
             | Op::FcmpEq
             | Op::FcmpGt
             | Op::Fabs
@@ -241,6 +242,11 @@ const fn is_fpu_simple(op: Op) -> bool {
             | Op::LdsFpul
             | Op::StsFpul
     )
+}
+
+/// The first registers of `FVn` and `FVm` of the FIPR `raw`.
+pub(crate) const fn fipr_vectors(raw: u16) -> (usize, usize) {
+    (((raw >> 10) & 3) as usize * 4, ((raw >> 8) & 3) as usize * 4)
 }
 
 /// FMOV-family memory instructions: 4-byte accesses with FPSCR.SZ = 0, 8-byte with SZ = 1.
@@ -549,6 +555,7 @@ impl<H: Copy> AddrTrack<H> {
             | Op::Fmul
             | Op::Fdiv
             | Op::Fmac
+            | Op::Fipr
             | Op::FcmpEq
             | Op::FcmpGt
             | Op::Fabs
@@ -1628,6 +1635,7 @@ pub(crate) fn scan_base_uses(
             | Op::Fmul
             | Op::Fdiv
             | Op::Fmac
+            | Op::Fipr
             | Op::FcmpEq
             | Op::FcmpGt
             | Op::Fabs
@@ -2752,6 +2760,45 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let r = b.ins().fdemote(types::F32, sum);
             let r = result_f32(b, dn, r);
             store_fr_f32(b, rc, bank, ni, r, dn);
+        }
+        Op::Fipr => {
+            // The interpreter's `Cpu::fipr`: a sum from +0 in f64, rounded to f32 at the end. A NaN result
+            // takes the first NaN met in the cold fix-up.
+            let (vn, vm) = fipr_vectors(raw);
+            let mut acc = b.ins().f64const(0.0);
+            let mut terms = Vec::with_capacity(4);
+            for i in 0..4 {
+                let x = fr_in(b, rc, bank, vm + i, dn);
+                let y = fr_in(b, rc, bank, vn + i, dn);
+                let x = b.ins().fpromote(types::F64, x);
+                let y = b.ins().fpromote(types::F64, y);
+                let product = b.ins().fmul(x, y);
+                acc = b.ins().fadd(acc, product);
+                terms.push((x, y, acc));
+            }
+            let fix = b.create_block();
+            let join = b.create_block();
+            b.append_block_param(join, types::F64);
+            b.set_cold_block(fix);
+            let nan = b.ins().fcmp(FloatCC::Unordered, acc, acc);
+            b.ins().brif(nan, fix, &[], join, &[acc.into()]);
+            b.switch_to_block(fix);
+            // Backwards, so that the first sum that is a NaN decides.
+            let mut pick = acc;
+            for (x, y, sum) in terms.into_iter().rev() {
+                let y_nan = b.ins().fcmp(FloatCC::Unordered, y, y);
+                let here = b.ins().select(y_nan, y, sum);
+                let x_nan = b.ins().fcmp(FloatCC::Unordered, x, x);
+                let here = b.ins().select(x_nan, x, here);
+                let sum_nan = b.ins().fcmp(FloatCC::Unordered, sum, sum);
+                pick = b.ins().select(sum_nan, here, pick);
+            }
+            b.ins().jump(join, &[pick.into()]);
+            b.switch_to_block(join);
+            let sum = b.block_params(join)[0];
+            let r = b.ins().fdemote(types::F32, sum);
+            let r = result_f32(b, dn, r);
+            store_fr_f32(b, rc, bank, vn + 3, r, dn);
         }
         Op::FcmpEq | Op::FcmpGt => {
             let a = fr_in(b, rc, bank, ni, dn);

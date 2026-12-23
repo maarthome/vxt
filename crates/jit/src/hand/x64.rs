@@ -1792,6 +1792,21 @@ impl Emit for X64 {
         self.fst(c, x);
     }
 
+    fn fipr(&mut self, n: u8, m: u8) {
+        // The first operand of each operation is the interpreter's first choice of NaN (see `fmac`).
+        x64!(self.ops ; xorps xmm0, xmm0);
+        for i in 0..4 {
+            let (a, b) = (self.floc(m + i), self.floc(n + i));
+            self.fwiden(1, a);
+            self.fwiden(2, b);
+            x64!(self.ops ; mulsd xmm1, xmm2 ; addsd xmm0, xmm1);
+        }
+        let d = self.floc(n + 3);
+        let x = if let FLoc::X(x) = d { x } else { 0 };
+        x64!(self.ops ; cvtpd2ps Rx(x), xmm0);
+        self.fst(d, x);
+    }
+
     fn fcmp(&mut self, gt: bool, n: u8, m: u8) {
         let (a, b) = (self.floc(n), self.floc(m));
         let x = if let FLoc::X(x) = a {

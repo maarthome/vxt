@@ -33,7 +33,7 @@ use sh4::decode::{Op, m, n};
 use super::emit::{Alu, Emit, FBin, Label, V};
 use super::lower;
 use super::regmap::{FPSCR, FR, Gr};
-use crate::inline::Mode;
+use crate::inline::{Mode, fipr_vectors};
 
 /// Whether `op` is one of the FPU memory instructions this module emits.
 pub(crate) const fn is_mem(op: Op) -> bool {
@@ -109,6 +109,10 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         Op::Fmul => e.fbin(FBin::Mul, ni, mi),
         Op::Fdiv => e.fbin(FBin::Div, ni, mi),
         Op::Fmac => e.fmac(ni, mi),
+        Op::Fipr => {
+            let (vn, vm) = fipr_vectors(raw);
+            e.fipr(vn as u8, vm as u8);
+        }
         Op::FcmpEq => e.fcmp(false, ni, mi),
         Op::FcmpGt => e.fcmp(true, ni, mi),
         // The sign bit alone, by bit operations: NaN payloads and denormals stay as they are.

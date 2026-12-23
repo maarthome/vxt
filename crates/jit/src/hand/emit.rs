@@ -539,6 +539,12 @@ pub(crate) trait Emit {
     /// CPUs give by themselves for these operand orders. May
     /// change `S(0)`, `S(1)` and the FP scratch registers.
     fn fmac(&mut self, n: u8, m: u8);
+    /// FIPR: `FR[n + 3] = FR[m..m + 4] . FR[n..n + 4]`, as the interpreter computes it: a sum of f64
+    /// products from +0 in the order of the elements, rounded to f32 once, a NaN result the first one met.
+    /// Only on a host whose `super::lowered` takes it. May change the FP scratch registers.
+    fn fipr(&mut self, _n: u8, _m: u8) {
+        unreachable!("FIPR runs on the helper on this host");
+    }
     /// FCMP/EQ (`gt` false) or FCMP/GT: `T = FRn == FRm` or `T = FRn > FRm`, an ordered comparison
     /// (a NaN gives 0). May change `S(0)`, `S(1)` and the FP scratch registers.
     fn fcmp(&mut self, gt: bool, n: u8, m: u8);

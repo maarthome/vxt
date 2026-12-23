@@ -313,6 +313,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
         | Op::Fmul
         | Op::Fdiv
         | Op::Fmac
+        | Op::Fipr
         | Op::FcmpEq
         | Op::FcmpGt
         | Op::Fabs
