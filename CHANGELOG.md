@@ -2,6 +2,13 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
+## 0.3.0-beta.1
+
+### Changed
+
+- The emulator uses less CPU under heavy load, most of all on x86-64.
+- On x86-64, the effects' code is compiled for the patch's current effect settings.
+
 ## 0.2.6
 
 ### New
