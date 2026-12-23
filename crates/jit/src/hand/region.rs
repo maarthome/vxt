@@ -8,7 +8,8 @@
 //! Steps that [`lower::hand_plan`] accepts are emitted inline; the others are one helper call each
 //! (`Emit::call_helper`), which runs the interpreter's step on the state in memory. An inline load
 //! or store whose access is not plain RAM jumps out of line, where the whole step runs on the helper
-//! from its state before the step and the run leaves.
+//! from its state before the step. The run then goes on through the link table, or leaves when the helper
+//! says so.
 //!
 //! **Run state.** The run counters live in host registers. The CPU's `pc`, `cur_pc`, `in_slot` and
 //! the context's `last_pc` live in memory, but inline steps defer them, as `inline::MetaState` does:

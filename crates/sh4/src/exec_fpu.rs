@@ -313,9 +313,9 @@ impl Cpu {
 
     /// `FMAC FR0, FRm, FRn`: `FRn = FR0 * FRm + FRn` (single precision only).
     ///
-    /// A NaN result is the first NaN of FR0, FRm, the product and FRn (quieted by the
-    /// widening): what an x86 or ARM host gives for a multiply and an add in that operand order. The host would pick one by the operand order the compiler emits, which differs
-    /// between compilers (the JIT computes the same, see `sh4_jit::inline`) and between x86 and ARM.
+    /// A NaN result is the first NaN of FR0, FRm, the product and FRn (quieted by the widening): what an
+    /// x86 host gives for a multiply and an add in that operand order. It is picked here because the order
+    /// the compiler emits differs between compilers. The JIT computes the same (see `sh4_jit::inline`).
     fn fmac(&mut self, rn: usize, rm: usize) {
         let a = f64::from(self.s_in(0));
         let b = f64::from(self.s_in(rm));

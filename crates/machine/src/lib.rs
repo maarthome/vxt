@@ -1231,9 +1231,10 @@ fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
 fn event_cap_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u64) -> u64 {
     let mut cap = event_cap_base_at(board, panel_seen, stop_at, at, now);
     if board.dreq_pending() {
-        // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may
-        // run past it (in block timing, past the frame that ends a transfer; see `Board::frames_due`). A block in block timing may; the frame then runs late, in the device
-        // advance at the end of the run (`exec_block`), before anything else is dispatched.
+        // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may run past
+        // it. In block timing that is the frame that ends a transfer (see `Board::frames_due`), and a block may
+        // run past it: the frame then runs late, in the device advance at the end of the run (`exec_block`),
+        // before anything else is dispatched.
         cap = cap.min(board.frames_due());
     }
     cap

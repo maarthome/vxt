@@ -535,7 +535,8 @@ pub(crate) trait Emit {
     fn fbin(&mut self, op: FBin, n: u8, m: u8);
     /// FMAC: `FRn = FR0 * FRm + FRn`, as the interpreter computes it: the three operands widened to
     /// f64, an f64 multiply, then an f64 add (never a fused multiply-add), then one rounding to f32.
-    /// A NaN sum becomes the first NaN of `FR0`, `FRm`, `FRn` (widened, so quieted), out of line. May
+    /// A NaN sum is the first NaN of `FR0`, `FRm`, the product and `FRn` (widened, so quieted), which x86
+    /// CPUs give by themselves for these operand orders. May
     /// change `S(0)`, `S(1)` and the FP scratch registers.
     fn fmac(&mut self, n: u8, m: u8);
     /// FCMP/EQ (`gt` false) or FCMP/GT: `T = FRn == FRm` or `T = FRn > FRm`, an ordered comparison

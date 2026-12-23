@@ -1,7 +1,8 @@
 //! The x86-64 emitter of the hand-written backend, and its entry stub. SSE2 only; System V on every
 //! OS (the `BlockFn` and `jit_step` convention).
 //!
-//! Most guest registers live in `Cpu` and are used as memory operands (see `regmap`). Where an
+//! The guest registers the code ahead uses most are in host registers (see `places`), the others are used
+//! as memory operands in `Cpu`. Where an
 //! instruction cannot take its operands as they are (two memory operands, a shift count that is not
 //! in `cl`), the emitter pushes rax (and rcx), works in them and pops them, so no value the caller
 //! holds is lost. Inside a fragment rsp is 16-byte aligned (the entry stub arranges it), so helper

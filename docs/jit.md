@@ -390,7 +390,8 @@ only.
 
 | | arm64 | x86-64 |
 |---|---|---|
-| context, CPU, RAM map | x19, x20, x21 | rbp, rbx, r12 |
+| context, CPU | x19, x20 | rbp, rbx |
+| RAM | x21, the RAM map | r12, the host address of the RAM window |
 | cycles, steps | x22, x23 | r13, r14 |
 | R15, R14, R0, R4, T | x24, x25, x26, x27, x28 (callee-saved) | r15, r10, rsi, rdi, r11 |
 | R5, R6 | x7, x8 | r8, r9 |
@@ -398,6 +399,11 @@ only.
 | FR0–FR15 of the visible bank | v16–v31 | FR0–FR11 in xmm4–xmm15, FR12–FR15 in `Cpu` |
 | scratch | x0–x3, and x30 as the emitter's temporary | rax, rcx, rdx, and a frame slot |
 | FP scratch | v0–v7 | xmm0–xmm3 |
+
+On x86-64 the table gives the homes: where registers are at unit heads, chains and exits. Inside a unit
+the emitter moves them (`hand/places.rs`): a register that the steps ahead use often gets a host
+register, and the one whose next use is farthest away gives its up. A native loop's back edge moves them to
+where the loop's head has them, an exit moves them home out of line.
 
 On arm64 x18 is never used and x29 holds the frame. The entry stub keeps the return point of its
 call in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`, so x30 is free for
@@ -407,6 +413,22 @@ where an instruction cannot take its operands as they are, the emitter pushes an
 rcx). Its integer instructions are encoded in their shortest form (`X64::enc`), and rbx points 128
 bytes into `Cpu`, so R0–R15 and both FR banks are in reach of an 8-bit displacement. Fragments and helper calls use the System V convention on every OS, Windows included, like
 `BlockFn` and `jit_step`.
+
+**T in the host's flags** (x86-64). A compare whose T feeds the branch a few steps on, with only
+instructions between that leave the flags alone, sets no register: the branch tests the flags
+(`Gen::feeds_branch`). After a conditional branch T is known, and it is written only when something may
+read it (`Emit::settle_t`): at loop heads, exits and helper calls.
+
+**RAM window** (x86-64). An inline access tests its address against one constant window, instead of
+loading a RAM map entry, and a store also tests one flag per 1 MiB that says whether the chunk, or the first
+4 KiB after it, holds compiled code. What fails goes to the helper as before.
+
+**Going on after a helper step.** An access the inline code does not make runs its step on the helper. When
+it reaches a device, the devices are brought up to its cycle first. The run then goes on through the link
+table if the access changed neither the next event nor the pending interrupt (`JitHost::event_state`);
+otherwise it leaves, and `runtime::resume` reads both again and enters the next block without a
+round trip to the dispatcher. An indirect jump looks in the jump table first (`BlockCtx::jumps`), which
+holds only links that need no further test.
 
 **Memory.** Code lives in `hand::arena`: on arm64 macOS one `MAP_JIT` mapping with a per-thread
 write window, on x86-64 macOS an RWX `MAP_JIT` mapping, on Linux and Windows two views of the same
@@ -700,7 +722,10 @@ DIV0/DIV1, the multiply-accumulate forms, TST #imm,R0, SHLL16 and friends).
 head reached with the same registers as at its previous visit is a candidate. The iteration from
 it is executed once through a recording bus and accepted only when it is state-idempotent: the
 architectural state is unchanged, no store reaches a device, the net RAM effect is nothing, every
-load is from RAM or flash, and no interrupt is acknowledged or due. The accepted iteration is then
+load is from RAM or flash, and no interrupt is acknowledged or due. An accepted head is a stop for
+good: regions that run through it are dropped, and form again without it. Every so often the dispatcher
+also runs one block at a time for a while (`idle::Search`), to find an idle loop inside code that
+compiled runs no longer leave. The accepted iteration is then
 repeated as a whole up to the next event (`Machine::skip_proven`): the clock, the step and retired
 counts and the devices advance by whole iterations.
 

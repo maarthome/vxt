@@ -2,13 +2,15 @@
 //!
 //! The entry stub loads every guest register with a host home from `Cpu`, the generated code works
 //! on the host registers, and the stub stores them back when the run ends. A guest register whose
-//! home is `Home::Cpu` stays in memory and is used there.
+//! home is `Home::Cpu` stays in memory and is used there. On x86-64 this holds at unit heads, chains and
+//! exits only: inside a unit the emitter moves registers (see `places`).
 //!
 //! The assignment is part of the code-cache key through [`REGMAP_VERSION`] (see
 //! `code_cache::code_key`): change the version with the tables.
 //!
 //! T lives in a host register as 0 or 1: generated code must keep it so. Storing it into `sr`
-//! copies bit 0 only, on both architectures.
+//! copies bit 0 only, on both architectures. Inside a unit x86-64 may have it in the flags, or know it, and
+//! not write it (see `Emit::settle_t`).
 //!
 //! **arm64**
 //! - infrastructure: x19 ctx, x20 cpu, x21 `ram_map`, x22 cycles, x23 steps (callee-saved)
@@ -20,7 +22,7 @@
 //! - FR0–FR15 of the visible bank in v16–v31; FP scratch v0–v7
 //!
 //! **x86-64** (System V on every OS)
-//! - infrastructure: rbx cpu, rbp ctx, r12 `ram_map`, r13 cycles, r14 steps (callee-saved)
+//! - infrastructure: rbx cpu, rbp ctx, r12 the RAM window, r13 cycles, r14 steps (callee-saved)
 //! - guest homes: r15 R15, rsi R0, rdi R4, r8 R5, r9 R6, r10 R14, r11 T; the other guest registers
 //!   live in `Cpu`
 //! - scratch rax, rcx, rdx (`S(0..=2)`); `S(3)` is a slot in the entry stub's frame
@@ -149,7 +151,7 @@ pub(crate) const CTX: u8 = 5;
 /// Host register of the `Cpu` pointer (rbx).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CPU: u8 = 3;
-/// Host register of the run's RAM map base (r12).
+/// Host register of the RAM window's host address (r12).
 #[cfg(target_arch = "x86_64")]
 pub(crate) const RAM_MAP: u8 = 12;
 /// Host register of the run's cycle counter (r13).

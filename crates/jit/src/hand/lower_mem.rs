@@ -68,8 +68,8 @@ pub(crate) fn pool_value(pool: &HashMap<(u32, u8), u32>, op: Op, pc: u32, raw: u
     }
 }
 
-/// The RAM check of the memory instruction `op` (raw `raw` at `pc`): its address (computed into
-/// `S(1)` where it is not a register), then [`Emit::access`], which jumps to `miss` when the access
+/// The RAM check of the memory instruction `op` (raw `raw` at `pc`): its address (left to
+/// the check as a register and an offset where it can be, else computed into `S(1)`), then [`Emit::access`], which jumps to `miss` when the access
 /// is not plain RAM and otherwise leaves the host pointer in `S(2)`. Nothing of the guest state
 /// changes. The FPU memory instructions go to `lower_fp::check`, in `mode`.
 pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, miss: Label) {
