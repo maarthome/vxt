@@ -105,6 +105,40 @@ pub const MAX_ITERATION_STEPS: u64 = 4096;
 /// Candidate visits skipped after a rejection, doubling per rejection up to `2^MAX_BACKOFF`.
 const MAX_BACKOFF: u32 = 12;
 
+/// Steps between two searches for an idle loop that compiled code runs without a stop.
+const SEARCH_EVERY: u64 = 1 << 23;
+
+/// Blocks run one at a time in a search: enough to pass a loop of half as many blocks twice.
+const SEARCH_BLOCKS: u32 = 64;
+
+/// When to look for an idle loop whose head is no stop of the compiled code (its stop was suppressed
+/// while the loop was active, or the loop goes on inside a region). Such a loop only shows itself when a
+/// run happens to end at its head twice in a row, so now and then a few runs end after every block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Search {
+    /// Steps run since the last search.
+    steps: u64,
+    /// Blocks left in this search.
+    blocks: u32,
+}
+
+impl Search {
+    /// Whether the next run is to end after one block.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.blocks > 0
+    }
+
+    /// Count a run of `steps` steps.
+    pub fn ran(&mut self, steps: u64) {
+        self.blocks = self.blocks.saturating_sub(1);
+        self.steps += steps;
+        if self.steps >= SEARCH_EVERY {
+            *self = Self { steps: 0, blocks: SEARCH_BLOCKS };
+        }
+    }
+}
+
 /// The CPU state that a loop iteration can read or change, apart from memory. The cheap
 /// candidate test compares these; the observation compares the full architectural state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

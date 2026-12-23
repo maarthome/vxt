@@ -60,7 +60,7 @@ use sh4::decode::{Op, decode, n};
 
 use super::HandCode;
 use super::emit::{
-    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_IRQ, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STOPS,
+    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_IRQ, CTX_JUMPS, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STOPS,
     Cond, Emit, HOIST_SLOTS, HostEmitter, Label, Range, Saves, Spot, V, V64,
 };
 use super::lower::{self, Target, hand_plan};
@@ -73,7 +73,7 @@ use crate::footprint::{Footprint, inline_op, of_inline};
 use crate::inline::{AddrForm, AddrTrack, Mode, Plan, ValidatedBase, access_form, branch_target, scan_base_uses};
 use crate::regcache::Reg;
 use crate::region::{Region, Unit};
-use crate::runtime::{Link, STOP_BITS};
+use crate::runtime::{Link, STOP_BITS, jump_slot};
 use crate::{DIRECT_SLOTS, Key};
 
 /// Alignment of a fragment in the arena.
@@ -204,6 +204,9 @@ struct Gen<'a> {
     /// What the code knows of the guest registers' values here, for the memory checks: constants,
     /// and validated base registers with their origin's frame slot.
     addr: AddrTrack<u8>,
+    /// The shared code that looks for the block at `cpu.pc` in the link table, for each key it is needed
+    /// under.
+    searches: Vec<(Key, Label)>,
     /// The RAM chunks (`addr >> 24`) a constant-address check validated here.
     known_chunks: Vec<u8>,
     /// The head of each unit's native loop, entered with the state settled.
@@ -280,6 +283,7 @@ fn generate(
         cold: Vec::new(),
         slow_tail,
         addr: AddrTrack::new(),
+        searches: Vec::new(),
         known_chunks: Vec::new(),
         loop_heads: vec![None; n],
         steady: Vec::new(),
@@ -334,6 +338,10 @@ fn generate(
                 helpers = true;
             }
         }
+    }
+    for (key, at) in std::mem::take(&mut g.searches) {
+        g.e.bind(at);
+        g.search(key);
     }
     if helpers {
         g.e.bind(g.slow_tail);
@@ -897,7 +905,7 @@ impl Gen<'_> {
             self.e.branch(Cond::Ne, V::S(0), V::Imm(target), no_loop);
         }
         self.cycles_fit(st.cycles + self.margin, no_loop);
-        self.stop_test(Some(target), no_loop);
+        self.stop_test(target, no_loop);
         let mut taken = st;
         self.settle_counts(&mut taken);
         let (head, to) = match taken.meta {
@@ -942,93 +950,123 @@ impl Gen<'_> {
         self.e.set_places(spot);
     }
 
-    /// Leave the unit for the CPU's PC under `key`: store the run state, chain to the linked block
-    /// when the budgets allow, otherwise store the rest and leave the run. `site` is its counter site.
+    /// Leave the unit for the CPU's PC under `key`: store the run state and chain to the linked block when
+    /// the budgets allow, at once if the jump table has it, else through the shared search with all the
+    /// state stored, which may leave the run. `site` is its counter site.
     fn leave_chain(&mut self, mut st: St, key: Key, site: usize) {
         self.store_state(&mut st, false);
         self.bump(site);
         self.e.go_home();
-        let no_chain = self.e.label();
-        self.chain(key, st.const_pc(), no_chain);
-        self.e.bind(no_chain);
+        let no_jump = self.e.label();
+        self.chain(key, st.const_pc(), no_jump);
+        self.e.bind(no_jump);
         self.store_tail_meta(st);
-        self.e.leave();
+        let at = match self.searches.iter().find(|(k, _)| *k == key) {
+            Some(&(_, at)) => at,
+            None => {
+                let at = self.e.label();
+                self.searches.push((key, at));
+                at
+            }
+        };
+        self.e.jump(at);
     }
 
-    /// Jump to `stop` when the stop bit of the PC (`pc`, or `cpu.pc` when `None`) is set: bit
-    /// `(pc >> 1) & (STOP_BITS - 1)` of `BlockCtx::stops`. Uses `S(0)` to `S(2)`.
-    fn stop_test(&mut self, pc: Option<u32>, stop: Label) {
-        let e = &mut self.e;
-        if let Some(pc) = pc {
-            let bit = (pc >> 1) & (STOP_BITS as u32 - 1);
-            e.load_ctx64(V::S(1), CTX_STOPS);
-            e.branch_bits(V::S(1), (bit >> 3) as i32, 1 << (bit & 7), stop);
-        } else {
-            e.load_cpu(V::S(0), PC);
-            e.alu(Alu::Shr, V::S(0), V::S(0), V::Imm(1));
-            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(STOP_BITS as u32 - 1));
-            e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(3));
-            e.load_ctx64(V::S(1), CTX_STOPS);
-            e.add_index64(V::S(1), V64::S(1), V::S(2), 0);
-            e.load_mem(1, V::S(2), V::S(1), 0);
-            e.alu(Alu::And, V::S(1), V::S(0), V::Imm(7));
-            e.alu(Alu::Shr, V::S(2), V::S(2), V::S(1));
-            e.alu(Alu::And, V::S(2), V::S(2), V::Imm(1));
-            e.branch(Cond::Ne, V::S(2), V::Imm(0), stop);
-        }
+    /// Jump to `stop` when the stop bit of `pc` is set: bit `(pc >> 1) & (STOP_BITS - 1)` of
+    /// `BlockCtx::stops`. Uses `S(1)` and `S(2)`.
+    fn stop_test(&mut self, pc: u32, stop: Label) {
+        let bit = (pc >> 1) & (STOP_BITS as u32 - 1);
+        self.e.load_ctx64(V::S(1), CTX_STOPS);
+        self.e.branch_bits(V::S(1), (bit >> 3) as i32, 1 << (bit & 7), stop);
     }
 
-    /// The chain: the stop test of the PC, the slot `((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS -
-    /// 1)`, its chain-attempt counter when `hot` is set (reaching `hot` leaves), then the link must
-    /// be the block at the PC under `key`, linked, with `cycles + margin < cycle_limit`: jump to
-    /// it. Anything else jumps to `no_chain`. `pc` is the CPU's
+    /// The chain: jump to the block at the CPU's PC under `key` if the jump table has it (see
+    /// `runtime::jump_slot`) and `cycles + margin < cycle_limit`; else jump to `no_jump`. `pc` is the CPU's
     /// PC when known at compile time; otherwise it is read from `cpu.pc`, where the state is stored.
-    fn chain(&mut self, key: Key, pc: Option<u32>, no_chain: Label) {
-        let k = u32::from(key.bits());
-        self.stop_test(pc, no_chain);
-        // The link's address goes to S(1).
-        if let Some(pc) = pc {
-            let slot = ((pc >> 1) ^ (pc >> 13) ^ k) & (DIRECT_SLOTS as u32 - 1);
-            if let Some(hot) = self.hot {
-                self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
-                self.e.add64(V::S(2), V64::S(2), 8 * slot);
-                self.count_attempt(hot, no_chain);
-            }
-            self.cycles_fit(self.margin, no_chain);
-            self.e.load_ctx64(V::S(1), CTX_LINKS);
-            self.e.add64(V::S(1), V64::S(1), 16 * slot);
-            self.e.branch_word(4, V::S(1), offset_of!(Link, pc) as i32, pc, false, no_chain);
+    fn chain(&mut self, key: Key, pc: Option<u32>, no_jump: Label) {
+        let e = &mut self.e;
+        // The entry's address goes to S(1).
+        let at = if let Some(pc) = pc {
+            e.load_ctx64(V::S(1), CTX_JUMPS);
+            let at = 16 * jump_slot(pc) as i32;
+            e.branch_word(4, V::S(1), at + offset_of!(Link, pc) as i32, pc, false, no_jump);
+            at
         } else {
-            let e = &mut self.e;
+            const { assert!(jump_slot(0x2468_ACE2) == ((0x2468_ACE2 ^ 0x24_68AC) & (2 * DIRECT_SLOTS - 2)) / 2) };
             e.load_cpu(V::S(0), PC);
-            e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(1));
-            e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(13));
-            e.alu(Alu::Xor, V::S(1), V::S(1), V::S(2));
-            e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(k));
-            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(DIRECT_SLOTS as u32 - 1));
-            if let Some(hot) = self.hot {
-                self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
-                self.e.add_index64(V::S(2), V64::S(2), V::S(1), 3);
-                self.count_attempt(hot, no_chain);
-            }
-            self.cycles_fit(self.margin, no_chain);
-            let e = &mut self.e;
-            e.load_ctx64(V::S(2), CTX_LINKS);
-            e.add_index64(V::S(1), V64::S(2), V::S(1), 4);
-            e.load_cpu(V::S(0), PC);
+            e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(8));
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::S(0));
+            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(2 * DIRECT_SLOTS as u32 - 2));
+            e.load_ctx64(V::S(2), CTX_JUMPS);
+            e.add_index64(V::S(1), V64::S(2), V::S(1), 3);
             e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
-            e.branch(Cond::Ne, V::S(2), V::S(0), no_chain);
-        }
+            e.branch(Cond::Ne, V::S(2), V::S(0), no_jump);
+            0
+        };
         // The key is in bits 0..8 of `key_steps`, its first byte.
-        self.e.branch_word(1, V::S(1), offset_of!(Link, key_steps) as i32, k, false, no_chain);
+        e.branch_word(1, V::S(1), at + offset_of!(Link, key_steps) as i32, u32::from(key.bits()), false, no_jump);
+        self.cycles_fit(self.margin, no_jump);
+        self.count_chain();
+        self.e.load_mem(8, V::S(0), V::S(1), at + offset_of!(Link, func) as i32);
+        self.e.jump_to(V::S(0));
+    }
+
+    /// Count a chain taken when profiling. Uses `S(0)`.
+    fn count_chain(&mut self) {
+        if self.counters != 0 {
+            self.e.load_ctx64(V::S(0), CTX_CHAINS);
+            self.e.add64(V::S(0), V64::S(0), 1);
+            self.e.store_ctx64(CTX_CHAINS, V::S(0));
+        }
+    }
+
+    /// The shared search for the block at the CPU's PC under `key`, all the state stored: the stop test
+    /// of the PC, the slot `((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS - 1)`, its chain-attempt counter
+    /// when `hot` is set (reaching `hot` leaves), then the link must be the block at the PC under `key`,
+    /// linked, with `cycles + margin < cycle_limit`: jump to it. Anything else leaves the run.
+    fn search(&mut self, key: Key) {
+        let k = u32::from(key.bits());
+        let no_chain = self.e.label();
+        let e = &mut self.e;
+        // The stop bit.
+        e.load_cpu(V::S(0), PC);
+        e.alu(Alu::Shr, V::S(0), V::S(0), V::Imm(1));
+        e.alu(Alu::And, V::S(0), V::S(0), V::Imm(STOP_BITS as u32 - 1));
+        e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(3));
+        e.load_ctx64(V::S(1), CTX_STOPS);
+        e.add_index64(V::S(1), V64::S(1), V::S(2), 0);
+        e.load_mem(1, V::S(2), V::S(1), 0);
+        e.alu(Alu::And, V::S(1), V::S(0), V::Imm(7));
+        e.alu(Alu::Shr, V::S(2), V::S(2), V::S(1));
+        e.alu(Alu::And, V::S(2), V::S(2), V::Imm(1));
+        e.branch(Cond::Ne, V::S(2), V::Imm(0), no_chain);
+        // The link's address goes to S(1).
+        e.load_cpu(V::S(0), PC);
+        e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(1));
+        e.alu(Alu::Shr, V::S(2), V::S(0), V::Imm(13));
+        e.alu(Alu::Xor, V::S(1), V::S(1), V::S(2));
+        e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(k));
+        e.alu(Alu::And, V::S(1), V::S(1), V::Imm(DIRECT_SLOTS as u32 - 1));
+        if let Some(hot) = self.hot {
+            self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
+            self.e.add_index64(V::S(2), V64::S(2), V::S(1), 3);
+            self.count_attempt(hot, no_chain);
+        }
+        self.cycles_fit(self.margin, no_chain);
+        let e = &mut self.e;
+        e.load_ctx64(V::S(2), CTX_LINKS);
+        e.add_index64(V::S(1), V64::S(2), V::S(1), 4);
+        e.load_cpu(V::S(0), PC);
+        e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
+        e.branch(Cond::Ne, V::S(2), V::S(0), no_chain);
+        // The key is in bits 0..8 of `key_steps`, its first byte.
+        e.branch_word(1, V::S(1), offset_of!(Link, key_steps) as i32, k, false, no_chain);
+        self.count_chain();
         self.e.load_mem(8, V::S(0), V::S(1), offset_of!(Link, func) as i32);
         self.e.branch64(Cond::Eq, V64::S(0), V64::Imm(0), no_chain);
-        if self.counters != 0 {
-            self.e.load_ctx64(V::S(1), CTX_CHAINS);
-            self.e.add64(V::S(1), V64::S(1), 1);
-            self.e.store_ctx64(CTX_CHAINS, V::S(1));
-        }
         self.e.jump_to(V::S(0));
+        self.e.bind(no_chain);
+        self.e.leave();
     }
 
     /// Add one to the chain-attempt counter at the address in `S(2)`, and jump to `no_chain` when it

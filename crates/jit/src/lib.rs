@@ -347,6 +347,9 @@ pub struct Jit {
     links: Vec<Link>,
     /// Chain-attempt counters parallel to `links`, touched only when `region_hot > 0`.
     link_hits: Vec<u64>,
+    /// The links chains may take at once (see [`runtime::jump_slot`]), kept by [`Jit::arm`] and
+    /// [`Jit::stop_at`].
+    jumps: Vec<Link>,
     /// The RAM map of the bus the last run used, rebuilt only when the bus's RAM banks change.
     ram: Option<RamMap>,
     by_page: HashMap<u32, Vec<u32>>,
@@ -500,6 +503,7 @@ impl Jit {
             direct: vec![Direct { pc: 0, key: Key(0), id: EMPTY }; DIRECT_SLOTS],
             links: vec![Link::default(); DIRECT_SLOTS],
             link_hits: vec![0; DIRECT_SLOTS],
+            jumps: vec![runtime::NO_JUMP; DIRECT_SLOTS],
             ram: None,
             by_page: HashMap::new(),
             live: 0,
@@ -597,8 +601,28 @@ impl Jit {
         }
         self.temp_stops = [a, b];
         for pc in self.temp_stops.into_iter().flatten() {
-            set_stop(&mut self.stops, pc);
+            self.stop_at(pc);
         }
+    }
+
+    /// Put the link at `slot` of the link table in the jump table if a chain may take it without a
+    /// further test (see [`runtime::jump_slot`]).
+    fn arm(&mut self, slot: usize) {
+        let link = self.links[slot];
+        let bit = (link.pc >> 1) as usize & (runtime::STOP_BITS - 1);
+        let Some(Some(entry)) = self.entries.get(self.direct[slot].id as usize) else {
+            return;
+        };
+        let settled = self.region_hot == 0 || entry.region || entry.no_region;
+        if settled && link.func != 0 && link.func == entry.func && self.stops[bit >> 3] >> (bit & 7) & 1 == 0 {
+            self.jumps[runtime::jump_slot(link.pc)] = link;
+        }
+    }
+
+    /// Set the stop bit of `pc` for the runs, and drop the jump that would pass it.
+    fn stop_at(&mut self, pc: u32) {
+        set_stop(&mut self.stops, pc);
+        self.jumps[runtime::jump_slot(pc)] = runtime::NO_JUMP;
     }
 
     /// Suppress `pc` from automatic `loop_stops` (used when the host observes `pc` changing state
@@ -614,11 +638,19 @@ impl Jit {
     }
 
     /// Mark `pc` as a proven idle loop head so it always stays in `stops` while `loop_stops` is on.
+    /// Regions that go on through it are dropped: their edges do not test the stops. They form again
+    /// without it.
     pub fn add_idle_stop(&mut self, pc: u32) {
         self.suppressed_stops.remove(&pc);
         if self.proven_idle_stops.insert(pc) && self.loop_stops {
             set_stop(&mut self.base_stops, pc);
-            set_stop(&mut self.stops, pc);
+            self.stop_at(pc);
+            let through = |e: &Entry| e.region && e.pc != pc && e.steps.iter().any(|s| s.pc == pc);
+            let ids = 0..self.entries.len() as u32;
+            let ids: Vec<u32> = ids.filter(|&i| self.entries[i as usize].as_ref().is_some_and(through)).collect();
+            for id in ids {
+                self.remove(id);
+            }
         }
     }
 
@@ -642,6 +674,10 @@ impl Jit {
         self.stops.copy_from_slice(&self.base_stops);
         for pc in self.temp_stops.into_iter().flatten() {
             set_stop(&mut self.stops, pc);
+        }
+        self.jumps.fill(runtime::NO_JUMP);
+        for slot in 0..DIRECT_SLOTS {
+            self.arm(slot);
         }
     }
 
@@ -841,6 +877,7 @@ impl Jit {
         if d.id != EMPTY && d.pc == pc && d.key == key {
             let entry = self.entries[d.id as usize].as_ref().expect("live entry");
             if self.region_hot == 0 || entry.region || entry.no_region {
+                self.arm(slot);
                 return Some(BlockId(d.id));
             }
         }
@@ -881,6 +918,7 @@ impl Jit {
             func: entry.func,
         };
         self.link_hits[slot] = hits;
+        self.arm(slot);
         Some(BlockId(id))
     }
 
@@ -1243,6 +1281,7 @@ impl Jit {
             chain,
             &mut self.links,
             &mut self.link_hits,
+            &self.jumps,
             map,
             write_map,
             &ram.window,
@@ -1363,7 +1402,7 @@ impl Jit {
             for pc in codegen::loop_heads(&steps) {
                 if !self.suppressed_stops.contains(&pc) {
                     set_stop(&mut self.base_stops, pc);
-                    set_stop(&mut self.stops, pc);
+                    self.stop_at(pc);
                 }
             }
         }
@@ -1390,6 +1429,7 @@ impl Jit {
             if self.direct[slot].pc == pc && self.direct[slot].key == key && self.direct[slot].id != EMPTY {
                 self.direct[slot].id = id;
                 self.links[slot] = Link { pc, key_steps: Link::pack(key.0, info.steps), func };
+                self.arm(slot);
             }
             self.stats.regions_formed += 1;
             self.stats.region_units += region.units.len() as u64;
@@ -1453,6 +1493,7 @@ impl Jit {
                     key_steps: Link::pack(u.key.0, alias_info.steps),
                     func,
                 };
+                self.arm(slot);
             }
             aliases.push(alias_id);
         }
@@ -1493,6 +1534,7 @@ impl Jit {
                 if self.links[aslot].func == alias.func {
                     self.links[aslot] = Link::default();
                 }
+                self.disarm(alias.pc, alias.func);
                 self.free.push(alias_id);
             }
         }
@@ -1507,6 +1549,7 @@ impl Jit {
         if self.links[slot].func == entry.func {
             self.links[slot] = Link::default();
         }
+        self.disarm(entry.pc, entry.func);
         for page in &entry.pages {
             if let Some(ids) = self.by_page.get_mut(page) {
                 ids.retain(|&x| x != id);
@@ -1517,6 +1560,14 @@ impl Jit {
         }
         self.free.push(id);
         self.live -= 1;
+    }
+
+    /// Drop the jump to `func` at `pc`, whose entry goes.
+    fn disarm(&mut self, pc: u32, func: usize) {
+        let jump = &mut self.jumps[runtime::jump_slot(pc)];
+        if jump.func == func {
+            *jump = runtime::NO_JUMP;
+        }
     }
 
     /// Forget the coverage of a request that is no longer pending.
@@ -1546,6 +1597,7 @@ impl Jit {
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());
         self.link_hits.fill(0);
+        self.jumps.fill(runtime::NO_JUMP);
         self.ram = None;
         self.live = 0;
     }

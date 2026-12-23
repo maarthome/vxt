@@ -1896,6 +1896,18 @@ impl Emit for X64 {
             return;
         }
         let i = self.loc(idx);
+        // A register holds a 32-bit value zero-extended, as every 32-bit operation leaves it.
+        if let Loc::R(x) = i
+            && shift < 4
+        {
+            match shift {
+                0 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(x)]),
+                1 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(x) * 2]),
+                2 => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(x) * 4]),
+                _ => x64!(self.ops ; lea Rq(d), [Rq(b) + Rq(x) * 8]),
+            }
+            return;
+        }
         // The zero-extended index in `t`: `d` itself unless `d` is the base.
         let t = if d == b { [RAX, RCX, RDX].into_iter().find(|&r| r != d && Loc::R(r) != i).unwrap_or(RAX) } else { d };
         if t != d {

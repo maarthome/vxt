@@ -91,6 +91,9 @@ pub struct Machine {
     /// Loop-head records, the proof counts and the profile. Transient.
     #[serde(skip)]
     pub idle: idle::Detector,
+    /// When to look for an idle loop that the compiled code does not stop at. Transient.
+    #[serde(skip)]
+    idle_search: idle::Search,
     /// The caller's step limit, as an absolute step count: neither the interpreter nor the
     /// skipper executes past it. Transient; `u64::MAX` for none.
     #[serde(skip, default = "no_step_limit")]
@@ -173,7 +176,7 @@ pub const HOT_PERIOD: u64 = 997;
 
 /// A JIT unit runs at most this many steps when idle skipping is on. Active compute loop heads
 /// are suppressed from `jit.stops` once observed changing state, while proven idle heads stay
-/// armed; this cap still catches any newly-entered idle loop that lacked a static stop.
+/// armed; an idle loop that runs without a stop is found by [`idle::Search`].
 const IDLE_UNIT: u64 = 1 << 16;
 
 const fn no_step_limit() -> u64 {
@@ -198,6 +201,7 @@ impl Machine {
             idle_profile: false,
             stop_at: u64::MAX,
             idle: idle::Detector::default(),
+            idle_search: idle::Search::default(),
             step_limit: u64::MAX,
             hot: None,
             jit: None,
@@ -989,7 +993,9 @@ impl Machine {
             jit.set_loop_stops(self.idle_skip);
         }
         if self.idle_skip {
-            max_steps = max_steps.min(IDLE_UNIT);
+            // No block is longer, and a run with no more steps than that ends after one.
+            let unit = if self.idle_search.active() { sh4_jit::MAX_BLOCK_STEPS as u64 } else { IDLE_UNIT };
+            max_steps = max_steps.min(unit);
             if let Some(steps) = self.try_idle_unit() {
                 return steps;
             }
@@ -1016,6 +1022,7 @@ impl Machine {
         if let Ok((id, cap)) = next {
             self.sample();
             let steps = self.exec_block(id, cap, max_steps);
+            self.idle_search.ran(steps);
             #[cfg(feature = "profiling")]
             {
                 self.dispatch.compiled_units += 1;

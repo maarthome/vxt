@@ -268,6 +268,17 @@ impl Link {
     }
 }
 
+/// An empty slot of the jump table: no key has these bits.
+pub const NO_JUMP: Link = Link { pc: 0, key_steps: 0xFF, func: 0 };
+
+/// The slot of `pc` in the jump table, which holds the links a chain may take without a further test:
+/// the target is live, its PC's stop bit is clear, and its chain attempts are no longer counted. The
+/// slot depends only on the bits of the PC that select its stop bit, so setting that bit can clear it.
+#[must_use]
+pub const fn jump_slot(pc: u32) -> usize {
+    ((pc ^ (pc >> 8)) >> 1) as usize & (DIRECT_SLOTS - 1)
+}
+
 /// The state shared between a run's compiled blocks and the host. Field offsets are used by the
 /// code generator; keep this `repr(C)`.
 #[repr(C)]
@@ -283,6 +294,9 @@ pub struct BlockCtx {
     /// Parallel chain-attempt counters (`crate::DIRECT_SLOTS` entries), touched only when hot
     /// region promotion is enabled.
     pub link_hits: *mut u64,
+    /// The jump table (`crate::DIRECT_SLOTS` entries, see [`jump_slot`]), which the hand-written
+    /// backend's chains look in first.
+    pub jumps: *const Link,
     /// Cycles of the completed steps of this run.
     pub cycles: u64,
     /// Completed steps of this run.
@@ -803,6 +817,7 @@ pub fn execute<H: JitHost>(
     chain: Chain,
     links: &mut [Link],
     link_hits: &mut [u64],
+    jumps: &[Link],
     ram_map: *const [u64; RAM_MAP_LEN],
     write_map: *const [u64; WRITE_MAP_LEN],
     window: &WindowMap,
@@ -819,6 +834,7 @@ pub fn execute<H: JitHost>(
         cpu: cpu_ptr,
         links: links.as_mut_ptr(),
         link_hits: link_hits.as_mut_ptr(),
+        jumps: jumps.as_ptr(),
         cycles: 0,
         steps: 0,
         cycle_limit: chain.cycle_limit.min(steps_as_cycles(chain.step_limit)),

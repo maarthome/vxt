@@ -90,6 +90,7 @@ mod tests {
                 chain,
                 &mut links,
                 &mut hits,
+                &[runtime::NO_JUMP],
                 &raw const map,
                 &raw const *write_map,
                 &window,
