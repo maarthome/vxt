@@ -1223,9 +1223,8 @@ impl Board {
         }
         // Everything but RAM and the flash array is a device (see `crate::lazy`).
         if addr >= 0xE000_0000 {
-            self.soc_access(addr, false);
             self.impure_ops += 1;
-            return self.soc.read(addr, size);
+            return self.soc_read(addr, size);
         }
         if self.is_latch(addr) {
             return self.io_read(addr, size);
@@ -1280,8 +1279,7 @@ impl Board {
                 self.ptea = v;
                 return;
             }
-            self.soc_access(addr, true);
-            self.soc.write(addr, size, v);
+            self.soc_write(addr, size, v);
             return;
         }
         if self.is_latch(addr) {

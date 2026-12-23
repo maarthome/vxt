@@ -151,9 +151,9 @@ fn straight(pc: u32) -> Meta {
 enum Cold {
     /// Store `st` and leave the run.
     Exit { at: Label, st: St, spot: Option<Spot> },
-    /// Store `st` (the state before the step at `pc`) and `cpu.pc = pc`, run that step on the
-    /// helper and leave the run, whatever the helper returns.
-    Helper { at: Label, st: St, pc: u32, spot: Option<Spot> },
+    /// Store `st` (the state before the step at `pc`) and `cpu.pc = pc`, and run that step on the
+    /// helper. Then chain on under `key`, or leave the run when the helper says so or there is no key.
+    Helper { at: Label, st: St, pc: u32, key: Option<Key>, spot: Option<Spot> },
     /// The way out of a unit with the PC of `st`, under `key`: the region edge if there is one, then the
     /// chain.
     Way { at: Label, st: St, key: Key, edge: Option<Edge>, exit: usize, spot: Option<Spot> },
@@ -198,9 +198,9 @@ struct Gen<'a> {
     /// The kind of each counter site so far: the units first, then edges and exits in emission order.
     kinds: Vec<u8>,
     cold: Vec<Cold>,
-    /// Runs the step at `cpu.pc` on the helper and leaves the run: the shared end of every
-    /// [`Cold::Helper`].
-    slow_tail: Label,
+    /// The shared ends of every [`Cold::Helper`], per key it goes on under: each runs the step at `cpu.pc`
+    /// on the helper.
+    slow_tails: Vec<(Option<Key>, Label)>,
     /// What the code knows of the guest registers' values here, for the memory checks: constants,
     /// and validated base registers with their origin's frame slot.
     addr: AddrTrack<u8>,
@@ -265,7 +265,6 @@ fn generate(
     let heads = (0..region.units.len()).map(|_| e.label()).collect();
     let (out, out_mem) = (e.label(), e.label());
     let looks = if HostEmitter::MOVES { region.units.iter().map(looks).collect() } else { Vec::new() };
-    let slow_tail = e.label();
     let n = region.units.len();
     let mut g = Gen {
         e,
@@ -281,7 +280,7 @@ fn generate(
         counters,
         kinds: vec![SITE_UNIT; n],
         cold: Vec::new(),
-        slow_tail,
+        slow_tails: Vec::new(),
         addr: AddrTrack::new(),
         searches: Vec::new(),
         known_chunks: Vec::new(),
@@ -300,7 +299,6 @@ fn generate(
         g.e.set_places(spot);
         g.steady_copy(u, meta, at);
     }
-    let mut helpers = false;
     for cold in std::mem::take(&mut g.cold) {
         match cold {
             Cold::Way { at, mut st, key, edge, exit, spot } => {
@@ -324,7 +322,7 @@ fn generate(
                 g.materialize(&mut st);
                 g.leave_home();
             }
-            Cold::Helper { at, mut st, pc, spot } => {
+            Cold::Helper { at, mut st, pc, key, spot } => {
                 // The helper needs `cpu.pc` at the step; materializing stores it when it is known.
                 let stored = st.const_pc() == Some(pc);
                 g.e.bind(at);
@@ -334,19 +332,33 @@ fn generate(
                 if !stored {
                     g.e.store_cpu(PC, V::Imm(pc));
                 }
-                g.e.jump(g.slow_tail);
-                helpers = true;
+                let tail = match g.slow_tails.iter().find(|(k, _)| *k == key) {
+                    Some(&(_, tail)) => tail,
+                    None => {
+                        let tail = g.e.label();
+                        g.slow_tails.push((key, tail));
+                        tail
+                    }
+                };
+                g.e.jump(tail);
             }
+        }
+    }
+    for (key, at) in std::mem::take(&mut g.slow_tails) {
+        g.e.bind(at);
+        g.e.call_helper_at_cpu_pc();
+        if let Some(key) = key {
+            g.e.alu(Alu::And, V::S(0), V::S(0), V::Imm(1));
+            g.e.branch(Cond::Ne, V::S(0), V::Imm(0), g.out);
+            let search = g.search_at(key);
+            g.e.jump(search);
+        } else {
+            g.e.leave();
         }
     }
     for (key, at) in std::mem::take(&mut g.searches) {
         g.e.bind(at);
         g.search(key);
-    }
-    if helpers {
-        g.e.bind(g.slow_tail);
-        g.e.call_helper_at_cpu_pc();
-        g.e.leave();
     }
     g.e.bind(g.out);
     g.e.leave();
@@ -463,11 +475,24 @@ impl Gen<'_> {
         st.meta = Meta::Mem;
     }
 
-    /// A label that runs the step at `pc` on the helper from `st`, the state before it, and leaves
-    /// the run: where an inline step goes when it cannot finish inline.
-    fn slow(&mut self, st: St, pc: u32) -> Label {
+    /// A label that runs `step` under `key` on the helper from `st`, the state before it: where an
+    /// inline step goes when it cannot finish inline. The run goes on after it unless the helper ends it,
+    /// or the step may have changed the key.
+    fn slow(&mut self, st: St, step: StepInfo, key: Key) -> Label {
         let at = self.e.label();
-        self.cold.push(Cold::Helper { at, st, pc, spot: self.e.places() });
+        let same = may_continue_after(step) && !matches!(decode(step.raw), Op::LdcSr | Op::LdsLFpscr);
+        let key = (same && self.margin == 0).then_some(key);
+        self.cold.push(Cold::Helper { at, st, pc: step.pc, key, spot: self.e.places() });
+        at
+    }
+
+    /// The label of the shared search under `key` (see [`Gen::search`]).
+    fn search_at(&mut self, key: Key) -> Label {
+        if let Some(&(_, at)) = self.searches.iter().find(|(k, _)| *k == key) {
+            return at;
+        }
+        let at = self.e.label();
+        self.searches.push((key, at));
         at
     }
 
@@ -486,7 +511,7 @@ impl Gen<'_> {
             return;
         }
         if lower_mem::is_mem(op) {
-            let miss = self.slow(st, pc);
+            let miss = self.slow(st, step, unit.keys[i]);
             self.mem_check(op, raw, pc, mode, miss, &unit.steps[i..], &unit.keys[i..]);
             self.define(u, i, used);
             lower_mem::effect(&mut self.e, op, raw, mode);
@@ -730,7 +755,7 @@ impl Gen<'_> {
                 let used = of_inline(step, key);
                 self.need(u, i, used);
                 if lower_mem::is_mem(slot) {
-                    let miss = self.slow(*st, step.pc);
+                    let miss = self.slow(*st, step, key);
                     self.mem_check(slot, step.slot, slot_pc, mode, miss, &[step], &[key]);
                 }
                 self.define(u, i, used);
@@ -915,7 +940,7 @@ impl Gen<'_> {
             let used = inline_op(slot, step.slot, key);
             self.need(u, i, used);
             if lower_mem::is_mem(slot) {
-                let miss = self.slow(st, step.pc);
+                let miss = self.slow(st, step, key);
                 self.mem_check(slot, step.slot, slot_pc, mode, miss, &[step], &[key]);
                 self.define(u, i, used);
                 lower_mem::effect(&mut self.e, slot, step.slot, mode);
@@ -1047,14 +1072,7 @@ impl Gen<'_> {
         self.chain(key, st.const_pc(), no_jump);
         self.e.bind(no_jump);
         self.store_tail_meta(st);
-        let at = match self.searches.iter().find(|(k, _)| *k == key) {
-            Some(&(_, at)) => at,
-            None => {
-                let at = self.e.label();
-                self.searches.push((key, at));
-                at
-            }
-        };
+        let at = self.search_at(key);
         self.e.jump(at);
     }
 
@@ -1133,13 +1151,9 @@ impl Gen<'_> {
         e.alu(Alu::Xor, V::S(1), V::S(1), V::S(2));
         e.alu(Alu::Xor, V::S(1), V::S(1), V::Imm(k));
         e.alu(Alu::And, V::S(1), V::S(1), V::Imm(DIRECT_SLOTS as u32 - 1));
-        if let Some(hot) = self.hot {
-            self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
-            self.e.add_index64(V::S(2), V64::S(2), V::S(1), 3);
-            self.count_attempt(hot, no_chain);
-        }
         self.cycles_fit(self.margin, no_chain);
         let e = &mut self.e;
+        e.mov(V::S(3), V::S(1));
         e.load_ctx64(V::S(2), CTX_LINKS);
         e.add_index64(V::S(1), V64::S(2), V::S(1), 4);
         e.load_cpu(V::S(0), PC);
@@ -1147,6 +1161,12 @@ impl Gen<'_> {
         e.branch(Cond::Ne, V::S(2), V::S(0), no_chain);
         // The key is in bits 0..8 of `key_steps`, its first byte.
         e.branch_word(1, V::S(1), offset_of!(Link, key_steps) as i32, k, false, no_chain);
+        if let Some(hot) = self.hot {
+            self.e.load_ctx64(V::S(2), CTX_LINK_HITS);
+            self.e.mov(V::S(0), V::S(3));
+            self.e.add_index64(V::S(2), V64::S(2), V::S(0), 3);
+            self.count_attempt(hot, no_chain);
+        }
         self.count_chain();
         self.e.load_mem(8, V::S(0), V::S(1), offset_of!(Link, func) as i32);
         self.e.branch64(Cond::Eq, V64::S(0), V64::Imm(0), no_chain);
@@ -1179,7 +1199,7 @@ impl Gen<'_> {
     fn ldc_sr_fast(&mut self, st: &mut St, step: StepInfo, u: usize, i: usize) {
         let rm = V::G(Gr::R(n(step.raw) as u8));
         self.need(u, i, ldc_sr_uses(step.raw));
-        let slow = self.slow(*st, step.pc);
+        let slow = self.slow(*st, step, self.region.units[u].keys[i]);
         self.define(u, i, ldc_sr_uses(step.raw));
         let e = &mut self.e;
         e.alu(Alu::And, V::S(0), rm, V::Imm(sr::VALID));

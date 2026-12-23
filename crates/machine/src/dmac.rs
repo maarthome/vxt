@@ -364,6 +364,17 @@ impl Dmac {
         self.countdown.iter().flatten().copied().min()
     }
 
+    /// What a write of the channel register at `addr` can change of this DMAC's events, interrupts and
+    /// paced transfers (see `Sh7750::event_key`): the channel's countdown, the queue, and the channel's
+    /// interrupt request and, while it may run, its pacing and count.
+    pub(crate) fn event_key(&self, addr: u32) -> Option<[u64; 3]> {
+        let (ch, _) = decode(addr)?;
+        let c = &self.channels[ch];
+        let run = if self.may_run(ch) { 1 | u64::from(c.external_request()) << 1 | u64::from(c.tcr) << 8 } else { 0 };
+        let te = u64::from(c.chcr & (CHCR_TE | CHCR_IE) == (CHCR_TE | CHCR_IE));
+        Some([self.countdown[ch].map_or(0, |c| c + 1), self.queue.len() as u64, run << 1 | te])
+    }
+
     /// Channels whose DMTE interrupt is requested (TE and IE both set), as `(channel, INTEVT)`.
     pub fn dmte_requests(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
         self.channels.iter().enumerate().filter_map(|(ch, c)| {

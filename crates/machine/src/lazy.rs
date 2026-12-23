@@ -41,7 +41,7 @@
 //! The caches are tagged with an epoch (`Lazy::epoch`), bumped by everything that may change
 //! what they depend on: every bus access that reaches a device (anything but RAM and flash reads;
 //! [`Board::device_access`]) except those known not to (plain latches, see `Board::is_latch`, and the
-//! registers [`Sh7750::changes_events`] rules out), every full advance, every interrupt acknowledge, and the start and
+//! on-chip registers whose access leaves [`Sh7750::event_key`]), every full advance, every interrupt acknowledge, and the start and
 //! end of every public run call of the machine (host-side inputs, snapshots and the engine only
 //! touch the board between those calls, when it is flushed). The device access also flushes the
 //! lag first, so the access sees the devices exactly at its cycle.
@@ -216,8 +216,10 @@ impl Board {
         self.flush_devices();
         if self.lazy.frames_behind {
             self.lazy.frames_behind = false;
-            self.lazy.epoch += 1;
-            self.run_audio_frames(self.lazy.to);
+            if self.dsp_enabled && self.dsp.frames_due(self.lazy.to) > 0 {
+                self.lazy.epoch += 1;
+                self.run_audio_frames(self.lazy.to);
+            }
         }
     }
 
@@ -256,20 +258,46 @@ impl Board {
         self.lazy.epoch += 1;
     }
 
-    /// An access to the on-chip register at `addr`: the devices it shows must be at the access's
-    /// cycle, and the caches stay valid when it cannot change what they depend on.
+    /// A read of the on-chip register at `addr`: the devices it shows must be at the access's cycle,
+    /// and the caches stay valid when it cannot change what they depend on.
     #[inline]
-    pub(crate) fn soc_access(&mut self, addr: u32, write: bool) {
-        if !write || crate::dmac::is_reg(addr) {
-            // The DSP frames move the paced channels, and a read may tell the CPU the time: it may then
-            // count on the frames before it having used their part of a DMA buffer.
+    pub(crate) fn soc_read(&mut self, addr: u32, size: u8) -> u32 {
+        // A read may tell the CPU the time: it may then count on the frames before it having used their
+        // part of a DMA buffer.
+        self.flush_lag();
+        if Sh7750::read_changes_events(addr) {
+            self.lazy.epoch += 1;
+        }
+        self.soc.read(addr, size)
+    }
+
+    /// A write of the on-chip register at `addr`. The caches stay valid when what they depend on is the
+    /// same after it.
+    pub(crate) fn soc_write(&mut self, addr: u32, size: u8, v: u32) {
+        if crate::dmac::is_reg(addr) {
+            // The DSP frames move the paced channels.
             self.flush_lag();
         } else {
             self.flush_devices();
         }
-        if Sh7750::changes_events(addr, write) {
+        let before = self.soc.event_key(addr);
+        self.soc.write(addr, size, v);
+        let same = match (before, self.soc.event_key(addr)) {
+            (Some(a), Some(b)) => a.state == b.state && (a.after == b.after || self.is_far(a.after) && self.is_far(b.after)),
+            _ => false,
+        };
+        if !same {
             self.lazy.epoch += 1;
         }
+    }
+
+    /// Whether an event `after` cycles from where the devices are is past the ones the caches hold, and
+    /// so none of theirs.
+    fn is_far(&self, after: Option<u64>) -> bool {
+        let lazy = &self.lazy;
+        lazy.due_epoch == lazy.epoch
+            && lazy.cap_epoch == lazy.epoch
+            && after.is_none_or(|c| lazy.from.saturating_add(c) > lazy.due.max(lazy.cap))
     }
 
     /// Something changed the device state outside an advance (an interrupt acknowledge).

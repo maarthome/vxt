@@ -130,6 +130,15 @@ impl Timer {
     }
 }
 
+/// What a register write can change of the pending interrupt and the next event (see
+/// [`Sh7750::event_key`]).
+pub(crate) struct EventKey {
+    /// Everything but the time of the WDT's overflow.
+    pub(crate) state: [u64; 3],
+    /// Cycles until the WDT overflows, for its own registers.
+    pub(crate) after: Option<u64>,
+}
+
 /// SH7750 on-chip peripheral block.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Sh7750 {
@@ -281,11 +290,34 @@ impl Sh7750 {
         }
     }
 
-    /// Whether an access to the register at `addr` may change the pending interrupt or the time of
-    /// the next event. Only a FIFO read among the reads; every write but those of the DMA addresses.
+    /// Whether a read of the register at `addr` may change the pending interrupt or the time of the
+    /// next event: only a FIFO's does.
     #[must_use]
-    pub(crate) fn changes_events(addr: u32, write: bool) -> bool {
-        if write { !dmac::is_address_reg(addr) } else { matches!(addr & !3, SCRDR1 | SCFRDR2) }
+    pub(crate) fn read_changes_events(addr: u32) -> bool {
+        matches!(addr & !3, SCRDR1 | SCFRDR2)
+    }
+
+    /// What a write of the register at `addr` can change of the pending interrupt and the time of the
+    /// next event: neither changes when this is the same after it. `None`: anything.
+    pub(crate) fn event_key(&self, addr: u32) -> Option<EventKey> {
+        let state = |state| Some(EventKey { state, after: None });
+        match addr {
+            WTCNT | WTCSR => Some(EventKey {
+                state: [u64::from(self.wdt_csr & (WTCSR_IOVF | WTCSR_WT_IT)), 0, 0],
+                after: self.wdt_pclks().map(|p| p * STEPS_PER_PCLK - self.pclk_frac),
+            }),
+            0xFFD8_0010 | 0xFFD8_001C | 0xFFD8_0028 => state([u64::from(self.timers[Self::tmu_ch(addr)].tcr), 0, 0]),
+            _ if dmac::is_address_reg(addr) => state([0; 3]),
+            _ => self.dmac.event_key(addr).and_then(state),
+        }
+    }
+
+    /// Peripheral clocks until the running WDT overflows.
+    fn wdt_pclks(&self) -> Option<u64> {
+        (self.wdt_csr & WTCSR_TME != 0).then(|| {
+            let shift = 5 + u32::from(self.wdt_csr & WTCSR_CKS);
+            ((256 - u64::from(self.wdt_cnt)) << shift) - self.wdt_frac
+        })
     }
 
     /// Port A pins configured as outputs: bit n is set when PCTRA.PBnIO (bit 2n) is 1.
@@ -569,9 +601,8 @@ impl Sh7750 {
                 consider(((u64::from(t.tcnt) + 1) << shift) - t.frac);
             }
         }
-        if self.wdt_csr & WTCSR_TME != 0 {
-            let shift = 5 + u32::from(self.wdt_csr & WTCSR_CKS);
-            consider(((256 - u64::from(self.wdt_cnt)) << shift) - self.wdt_frac);
+        if let Some(pclks) = self.wdt_pclks() {
+            consider(pclks);
         }
         // Serial character completions: TDRE/TEND (SCI) and TDFE/TEND (SCIF) change then.
         if self.sci_tx_pclks > 0 {

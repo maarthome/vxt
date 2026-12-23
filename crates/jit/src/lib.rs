@@ -112,6 +112,11 @@ pub trait JitHost {
         let _ = (cpu, now);
         None
     }
+    /// A number that changes whenever the next device event or the pending interrupt may have: a run
+    /// goes on after a device access that leaves it. `None`: such a run always ends or resumes.
+    fn event_state(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The budget of a run that goes on (see [`JitHost::resume`]).

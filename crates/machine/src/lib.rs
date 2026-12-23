@@ -1387,6 +1387,9 @@ impl JitHost for Host<'_> {
         let limit = event_cap_cached(self.board, *self.panel_seen, self.stop_at, now);
         (now < limit).then_some(Resume { limit, irq })
     }
+    fn event_state(&self) -> Option<u64> {
+        self.resumes.then_some(self.board.lazy.epoch)
+    }
 }
 
 #[cfg(test)]

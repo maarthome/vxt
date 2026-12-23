@@ -570,6 +570,10 @@ pub struct Clock {
     exit: bool,
     /// Why the run left early (`EXIT_*` bits), as far as it is known.
     pub kind: u8,
+    /// The host's [`JitHost::event_state`] the run's cycle limit and interrupt were read in.
+    events: Option<u64>,
+    /// The next device event as the run knows it, in cycles from the run's entry.
+    event_limit: u64,
 }
 
 /// Everything a step needs, reached through the thunk. Lives on [`execute`]'s stack. The CPU and
@@ -695,6 +699,12 @@ impl<H: JitHost> Env<H> {
         if result.ended_block {
             clk.kind |= EXIT_EXC;
         }
+        if clk.kind == EXIT_MMIO && !result.ended_block && clk.events.is_some() && host.event_state() == clk.events {
+            // The access changed nothing the run was started with: go on, with the budget `resume` gives.
+            clk.kind = 0;
+            clk.exit = false;
+            ctx.cycle_limit = cycle_limit(ctx, clk.event_limit);
+        }
         let exit = clk.exit || result.ended_block;
         (result.cycles << 1) | u32::from(exit)
     }
@@ -753,6 +763,13 @@ fn steps_as_cycles(step_limit: u64) -> u64 {
     step_limit.saturating_sub(crate::discover::MAX_BLOCK_STEPS as u64)
 }
 
+/// The cycle limit of a run that goes on from here with the next event at `event_limit`. The steps left are
+/// counted from here: a step may take more than one cycle, so the run may have met the old limit with
+/// most of its steps still to go.
+fn cycle_limit(ctx: &BlockCtx, event_limit: u64) -> u64 {
+    event_limit.min(ctx.cycles.saturating_add(steps_as_cycles(ctx.step_limit.saturating_sub(ctx.steps))))
+}
+
 /// The hand-written backend's code left the run. Set it up to go on at the CPU's PC, as the
 /// dispatcher would start the next run: true when it does, with the block to enter in `ctx.entry`.
 /// After a device access or at the cycle limit the devices are brought up to date first; a step that
@@ -771,14 +788,13 @@ fn resume<H: JitHost>(ctx: &mut BlockCtx, clk: &mut Clock, cpu: &Cpu, host: &mut
         let Some(budget) = host.resume(cpu, now) else {
             return false;
         };
-        // The steps left, counted from here: a step may take more than one cycle, so the run may have
-        // met the old limit with most of its steps still to go.
-        let steps = ctx.cycles.saturating_add(steps_as_cycles(ctx.step_limit.saturating_sub(ctx.steps)));
-        ctx.cycle_limit = (budget.limit - clk.start_cycles).min(steps);
+        clk.event_limit = budget.limit - clk.start_cycles;
+        ctx.cycle_limit = cycle_limit(ctx, clk.event_limit);
         if ctx.cycles >= ctx.cycle_limit {
             return false;
         }
         ctx.irq = budget.irq;
+        clk.events = host.event_state();
     } else if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < ctx.irq || host.bus().code_pages_dirty() {
         return false;
     }
@@ -799,8 +815,10 @@ fn resume<H: JitHost>(ctx: &mut BlockCtx, clk: &mut Clock, cpu: &Cpu, host: &mut
         return false;
     }
     if hot > 0 {
+        // Compiled code that counted up to `hot` left for the dispatcher to see it.
+        let reached = *hits == hot;
         *hits += 1;
-        if *hits == hot {
+        if reached || *hits == hot {
             return false;
         }
     }
@@ -863,6 +881,7 @@ pub fn execute<H: JitHost>(
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };
     let _dn_pause = HwDnPause::pause(hw_dn_scoped, dn);
+    let events = host.event_state();
     let mut env = Env {
         cpu: cpu_ptr,
         host: std::ptr::from_mut(host),
@@ -875,6 +894,8 @@ pub fn execute<H: JitHost>(
             step_synced: false,
             exit: false,
             kind: 0,
+            events,
+            event_limit: chain.cycle_limit,
         },
     };
     ctx.env = (&raw mut env).cast::<c_void>();
