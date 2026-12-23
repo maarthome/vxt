@@ -2923,6 +2923,99 @@ fn block_timing_side_exits_match_interpreter_at_every_stop() {
     assert!(regions > 0, "no region was formed");
 }
 
+/// Every instruction that sets T, then each one that may come between it and a conditional branch
+/// that takes T from the host's flags, then every such branch, which goes both ways: the instructions
+/// in between must leave the flags alone, or T must be saved first.
+#[test]
+fn a_branch_sees_t_across_the_instructions_before_it() {
+    let sets: [(&str, u16); 16] = [
+        ("tst r4,r4", 0x2448),
+        ("tst #1,r0", 0xC801),
+        ("cmp/eq r3,r4", 0x3430),
+        ("cmp/hs r3,r4", 0x3432),
+        ("cmp/hi r3,r4", 0x3436),
+        ("cmp/ge r3,r4", 0x3433),
+        ("cmp/gt r3,r4", 0x3437),
+        ("cmp/eq #3,r0", 0x8803),
+        ("cmp/pz r7", 0x4711),
+        ("cmp/pl r7", 0x4715),
+        ("dt r4", 0x4410),
+        ("shll r7", 0x4700),
+        ("shal r7", 0x4720),
+        ("shlr r7", 0x4701),
+        ("shar r7", 0x4721),
+        ("fcmp/gt fr2,fr1", 0xF125),
+    ];
+    let mut between = vec![
+        NOP,
+        0x6983, // mov r8,r9
+        0xE905, // mov #5,r9
+        0xC701, // mova @(4,pc),r0
+        0x7901, // add #1,r9
+        0x7F01, // add #1,r15
+        0x698C, // extu.b r8,r9
+        0x698D, // extu.w r8,r9
+        0x698E, // exts.b r8,r9
+        0x698F, // exts.w r8,r9
+        0xF4ED, // fipr fv0,fv4
+    ];
+    // FP operands with a home in a host register and without one.
+    for (n, m) in [(3, 4), (4, 15), (14, 3), (14, 15)] {
+        between.extend([FADD, FSUB, FMUL, 0xF003, FMAC, FMOV_RR].map(|op| nm(op, n, m)));
+        between.extend([0xF04D, 0xF05D, 0xF08D, 0xF09D].map(|op| op | n << 8)); // fneg, fabs, fldi0, fldi1
+    }
+    for (set, raw) in sets {
+        for &op in &between {
+            for branch in [0x8900u16, 0x8B00, 0x8D00, 0x8F00] {
+                let code = vec![
+                    0x7A01, // add #1,r10       0x10000
+                    0x60A3, // mov r10,r0
+                    0xC903, // and #3,r0
+                    0x6403, // mov r0,r4
+                    0x4104, // rotl r1
+                    0x6713, // mov r1,r7
+                    0xF14D, // fneg fr1
+                    raw,
+                    op,
+                    branch | 3, // to 0x1001C
+                    0x7B01,     // add #1,r11   (the slot of BT/S and BF/S)
+                    0x7501,     // add #1,r5
+                    0xAFF2,     // bra 0x10000
+                    NOP,
+                    0x7601, // add #1,r6        0x1001C
+                    0xAFEF, // bra 0x10000
+                    NOP,
+                ];
+                for nan in [false, true] {
+                    let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+                        cpu.r[1] = 0x96A5_C3F1;
+                        cpu.r[3] = 2;
+                        cpu.r[8] = 0x1234_89AB;
+                        cpu.fpscr = 0x0004_0001;
+                        cpu.fr[0] = std::array::from_fn(|i| (i as f32 * 0.5 - 2.25).to_bits());
+                        if nan {
+                            cpu.fr[0][15] = 0x7FBF_FFFF;
+                        }
+                    };
+                    let program = [(0x1_0000, code.clone())];
+                    let (mut cpu, mut bus) = start_state(&program, &setup);
+                    for _ in 0..200 {
+                        cpu.step(&mut bus);
+                    }
+                    assert!(cpu.r[5] > 0 && cpu.r[6] > 0, "{set}, {op:#06x}, {branch:#06x}: one way only");
+                    for region_hot in [0, TEST_REGION_HOT] {
+                        let seed = u64::from(raw) << 32 | u64::from(op) << 16 | u64::from(branch);
+                        let what = std::panic::catch_unwind(|| {
+                            compare_block_timed(Backend::Hand, &program, setup, 200, region_hot, None, seed);
+                        });
+                        assert!(what.is_ok(), "{set}, then {op:#06x}, then the branch {branch:#06x}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A test host that records every board position a run sets (`JitHost::set_position`): the
 /// device sync of a helper step that touches a device sets the previous step's PC (`ctx.last_pc`),
 /// then its own.
@@ -3680,6 +3773,8 @@ fn hand_lowers_every_op_plan_inlines() {
                 seen.push((op, raw));
             }
         }
+        // Only the x86-64 emitter has FIPR: on aarch64 the helper runs it.
+        seen.retain(|&(op, _)| op != Op::Fipr || cfg!(target_arch = "x86_64"));
         seen
     };
     let same = |a: Option<Plan>, b: Option<Plan>| format!("{a:?}") == format!("{b:?}");

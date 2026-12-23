@@ -1767,6 +1767,8 @@ impl Emit for X64 {
             FBin::Div => op_xf!(self.ops, divss, x, b),
         }
         if fix {
+            // The NaN test changes the flags, which may hold T for a branch.
+            self.save_flags();
             let (at, back) = (self.label(), self.label());
             x64!(self.ops
                 ; ucomiss xmm0, xmm0
