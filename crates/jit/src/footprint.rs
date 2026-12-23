@@ -119,9 +119,47 @@ const fn is_privileged(op: Op) -> bool {
 
 /// The footprint of one instruction (not counting a delay slot) run under `key`.
 #[must_use]
+pub fn of_op(op: Op, raw: u16, key: Key) -> Footprint {
+    let (fp, raises) = table(op, raw, key);
+    if raises { Footprint::FULL } else { fp }
+}
+
+/// The registers `step` (its slot included) reads and writes when it completes without an exception:
+/// what its inline code uses.
+#[must_use]
+pub fn of_inline(step: StepInfo, key: Key) -> Footprint {
+    let fp = inline_op(decode(step.raw), step.raw, key);
+    if !step.delayed {
+        return fp;
+    }
+    let sfp = inline_op(decode(step.slot), step.slot, key);
+    Footprint { read: fp.read | sfp.read, write: fp.write | sfp.write }
+}
+
+/// [`of_inline`] of one instruction.
+#[must_use]
+pub fn inline_op(op: Op, raw: u16, key: Key) -> Footprint {
+    let bits = key.bits();
+    let bank = usize::from(bits & 4 != 0);
+    let (rn, rm, r0) = (rr(n(raw)), rr(m(raw)), rr(0));
+    let fr = |i: usize| if bits & 2 != 0 { fr_pair(bank, i) } else { Reg::fr(bank, i).bit() };
+    let (read, write) = match op {
+        Op::FmovLoad => (rm, fr(n(raw))),
+        Op::FmovLoadR0 => (rm | r0, fr(n(raw))),
+        Op::FmovPop => (rm, rm | fr(n(raw))),
+        Op::FmovStore => (rn | fr(m(raw)), 0),
+        Op::FmovStoreR0 => (rn | r0 | fr(m(raw)), 0),
+        Op::FmovPush => (rn | fr(m(raw)), rn),
+        _ => return table(op, raw, key).0,
+    };
+    Footprint { read, write }
+}
+
+/// The registers an instruction reads and writes when it raises no exception (none for the FMOV
+/// family's memory forms, see [`inline_op`]), and whether it may raise one.
 #[allow(clippy::too_many_lines, reason = "one arm per instruction, which is the table")]
 #[allow(clippy::match_same_arms, reason = "one arm per opcode, so that the table reads by opcode")]
-pub fn of_op(op: Op, raw: u16, key: Key) -> Footprint {
+fn table(op: Op, raw: u16, key: Key) -> (Footprint, bool) {
     let bits = key.bits();
     let pr = bits & 1 != 0;
     let sz = bits & 2 != 0;
@@ -282,11 +320,7 @@ pub fn of_op(op: Op, raw: u16, key: Key) -> Footprint {
     // Group::Fpu raises FPU-disabled when SR.FD is set; in user mode a privileged op raises too.
     let fpu_disabled = fd && op.group() == Group::Fpu;
     let privileged = is_privileged(op) && !md;
-    if faults || fpu_disabled || privileged {
-        Footprint::FULL
-    } else {
-        Footprint { read, write }
-    }
+    (Footprint { read, write }, faults || fpu_disabled || privileged)
 }
 
 #[cfg(test)]

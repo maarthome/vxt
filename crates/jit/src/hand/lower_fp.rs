@@ -30,7 +30,7 @@
 use sh4::cpu::fpscr;
 use sh4::decode::{Op, m, n};
 
-use super::emit::{Alu, Emit, FBin, Label, V, V64};
+use super::emit::{Alu, Emit, FBin, Label, V};
 use super::lower;
 use super::regmap::{FPSCR, FR, Gr};
 use crate::inline::Mode;
@@ -127,6 +127,10 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         Op::Fmov if mode.fmov_pairs => {
             let (sb, si) = pair(mode.bank, mi);
             let (db, di) = pair(mode.bank, ni);
+            if e.places().is_some() {
+                e.fr_word_copy((db, di), (sb, si));
+                return e.fr_word_copy((db, di + 1), (sb, si + 1));
+            }
             get_word(e, mode, sb, si, V::S(0));
             get_word(e, mode, sb, si + 1, V::S(1));
             set_word(e, mode, db, di, V::S(0));
@@ -144,11 +148,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
         Op::StsFpscr => lower::load_cpu(e, rn, FPSCR),
         // The banks are the key's and the other one: both rows are known at compile time.
         Op::Frchg => {
-            e.load_cpu(V::S(0), FPSCR);
-            e.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(fpscr::FR));
-            e.spill_fr();
-            e.store_cpu(FPSCR, V::S(0));
-            e.reload_fr_bank(mode.bank as u8 ^ 1);
+            e.frchg(mode.bank as u8);
         }
         Op::Fschg => {
             e.load_cpu(V::S(0), FPSCR);
@@ -207,11 +207,8 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
                 e.fr_load_ptr(i + 1, 4);
             } else if mode.fmov_pairs {
                 let (b, i) = pair(mode.bank, ni);
-                e.load_ptr(4, false, V::S(0));
-                set_word(e, mode, b, i, V::S(0));
-                e.add64(V::S(2), V64::S(2), 4);
-                e.load_ptr(4, false, V::S(0));
-                set_word(e, mode, b, i + 1, V::S(0));
+                e.fr_word_load(b, i, 0);
+                e.fr_word_load(b, i + 1, 4);
             } else {
                 e.fr_load_ptr(ni, 0);
             }
@@ -226,11 +223,8 @@ pub(crate) fn effect(e: &mut impl Emit, op: Op, raw: u16, mode: Mode) {
                 e.fr_store_ptr(i + 1, 4);
             } else if mode.fmov_pairs {
                 let (b, i) = pair(mode.bank, mi);
-                get_word(e, mode, b, i, V::S(0));
-                e.store_ptr(4, V::S(0));
-                e.add64(V::S(2), V64::S(2), 4);
-                get_word(e, mode, b, i + 1, V::S(0));
-                e.store_ptr(4, V::S(0));
+                e.fr_word_store(b, i, 0);
+                e.fr_word_store(b, i + 1, 4);
             } else {
                 e.fr_store_ptr(mi, 0);
             }

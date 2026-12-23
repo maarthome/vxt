@@ -23,9 +23,11 @@ use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
     Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
-    FBin, HOIST_SLOTS, Label, Range, Saves, T_BIT, Un, V, V64, set_test_generic,
+    FBin, HOIST_SLOTS, Label, Range, Saves, Spot, T_BIT, Un, V, V64, set_test_generic,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
+use super::places::{self, Act, Look, Places, Pool};
+use crate::regcache::NREG;
 use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
 
 macro_rules! x64 {
@@ -88,6 +90,37 @@ const HOST_FIRST_NAN: bool = !cfg!(target_os = "macos");
 /// The register holding the `Cpu` pointer points this many bytes into it, so that an 8-bit
 /// displacement reaches the FR banks and R0-R15.
 const CPU_BIAS: i32 = 128;
+
+/// The host registers guest registers move between inside a unit, and their homes.
+const POOL: Pool = Pool {
+    gpr: &[6, 7, 8, 9, 10, 11, 15],
+    xmm: &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    scratch: (RAX, 0),
+    home: pool_home,
+};
+
+/// The home of the guest register with index `g` (of `regcache::Reg`), an FR register's in the
+/// visible bank.
+fn pool_home(g: usize) -> Option<u8> {
+    let h = if places::is_fr(g) { fr_home(((g - places::FR0) % 16) as u8) } else { home(Gr::ALL[g]) };
+    match h {
+        Home::Host(r) => Some(r),
+        Home::Cpu(_) => None,
+    }
+}
+
+/// The index (of `regcache::Reg`) of an integer register: its position in `Gr::ALL`.
+fn index(g: Gr) -> usize {
+    match g {
+        Gr::R(n) => usize::from(n & 15),
+        Gr::T => places::T,
+        Gr::Pr => 17,
+        Gr::Fpul => 18,
+    }
+}
+
+/// The FR registers of both banks, as a mask.
+const FR_MASK: u64 = ((1 << NREG) - 1) & !((1 << places::FR0) - 1);
 
 /// The `/n` of the two-operand integer instructions: `n * 8` is their opcode block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +199,8 @@ struct RangeCheck {
 pub(crate) struct X64 {
     ops: VecAssembler<X64Relocation>,
     fr_bank: u8,
+    /// Where the guest registers are inside a region's unit; `None` for the fixed homes.
+    places: Option<Places>,
     err: Option<String>,
     code_checks: Vec<CodeCheck>,
     range_checks: Vec<RangeCheck>,
@@ -177,6 +212,7 @@ impl X64 {
         Self {
             ops: VecAssembler::new(0),
             fr_bank: 0,
+            places: None,
             err: None,
             code_checks: Vec::new(),
             range_checks: Vec::new(),
@@ -186,9 +222,77 @@ impl X64 {
 
     /// Where `FRn` of the visible bank is (the bank of [`Emit::set_fr_bank`]).
     fn floc(&self, n: u8) -> FLoc {
-        match fr_home(n) {
-            Home::Host(x) => FLoc::X(x),
-            Home::Cpu(off) => FLoc::M(FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS),
+        self.floc_of(self.fr_bank, n)
+    }
+
+    /// Where word `n` of FR bank `bank` is.
+    fn floc_of(&self, bank: u8, n: u8) -> FLoc {
+        let host = match &self.places {
+            Some(p) => p.host(places::FR0 + 16 * usize::from(bank) + usize::from(n & 15)),
+            None if bank == self.fr_bank => pool_home(places::FR0 + usize::from(n & 15)),
+            None => None,
+        };
+        host.map_or(FLoc::M(FR + 64 * i32::from(bank) + 4 * i32::from(n & 15) - CPU_BIAS), FLoc::X)
+    }
+
+    /// Where the integer register `g` is.
+    fn gloc(&self, g: Gr) -> Loc {
+        let i = index(g);
+        let host = match &self.places {
+            Some(p) => p.host(i),
+            None => pool_home(i),
+        };
+        host.map_or(Loc::M(CPU, g.cpu_off() - CPU_BIAS), Loc::R)
+    }
+
+    /// Emit the moves of `acts`.
+    fn acts(&mut self, acts: &[Act]) {
+        for &a in acts {
+            match a {
+                Act::Store { g: places::T, r } => {
+                    // Bit 0 of the register goes into `sr`.
+                    self.ld(RAX, Loc::R(r));
+                    self.arith_imm(false, Arith::And, Loc::R(RAX), 1);
+                    self.arith_imm(false, Arith::And, Loc::M(CPU, SR - CPU_BIAS), -2);
+                    self.arith_mem(Arith::Or, CPU, SR - CPU_BIAS, Loc::R(RAX));
+                }
+                Act::Load { g: places::T, r } => {
+                    self.ld(r, Loc::M(CPU, SR - CPU_BIAS));
+                    self.arith_imm(false, Arith::And, Loc::R(r), 1);
+                }
+                Act::Store { g, r } => {
+                    let m = Self::word(g);
+                    if places::is_fr(g) {
+                        self.enc(Some(0xF3), false, false, false, &[0x0F, 0x11], r, m);
+                    } else {
+                        self.st(m, r);
+                    }
+                }
+                Act::Load { g, r } => {
+                    let m = Self::word(g);
+                    if places::is_fr(g) {
+                        self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], r, m);
+                    } else {
+                        self.ld(r, m);
+                    }
+                }
+                Act::Move { fp: true, from, to } => x64!(self.ops ; movaps Rx(to), Rx(from)),
+                Act::Move { fp: false, from, to } => self.ld(to, Loc::R(from)),
+            }
+        }
+    }
+
+    /// The word in `Cpu` of the guest register with index `g`.
+    fn word(g: usize) -> Loc {
+        let off = if places::is_fr(g) { FR + 4 * (g - places::FR0) as i32 } else { Gr::ALL[g].cpu_off() };
+        Loc::M(CPU, off - CPU_BIAS)
+    }
+
+    /// Change the places with `f` and emit the moves it gives.
+    fn place(&mut self, f: impl FnOnce(&mut Places) -> Vec<Act>) {
+        if let Some(p) = &mut self.places {
+            let acts = f(p);
+            self.acts(&acts);
         }
     }
 
@@ -324,10 +428,14 @@ impl X64 {
 
     fn loc(&mut self, v: V) -> Loc {
         match v {
-            V::G(g) => match home(g) {
-                Home::Host(r) => Loc::R(r),
-                Home::Cpu(off) => Loc::M(CPU, off - CPU_BIAS),
-            },
+            V::G(g) => {
+                let l = self.gloc(g);
+                if g == Gr::T && matches!(l, Loc::M(..)) {
+                    self.fail("T is not in a host register".to_owned());
+                    return Loc::R(RAX);
+                }
+                l
+            }
             V::S(3) => Loc::M(RSP, S3_SLOT),
             V::S(n) => {
                 if let Some(&r) = SCRATCH.get(usize::from(n)) {
@@ -862,7 +970,15 @@ impl X64 {
     }
 
     /// The helper call of [`Emit::call_helper`]: the step's PC is `pc`, or the one in `cpu.pc`.
+    ///
+    /// With [`Emit::places`], every guest register goes to `Cpu` first and stays there after the call.
     fn helper(&mut self, pc: Option<u32>, saves: Saves) {
+        if self.places.is_some() && pc.is_some() {
+            self.place(|p| p.flush(u64::MAX >> (64 - NREG)));
+            self.store_counters();
+            self.call_step(pc);
+            return self.load_counters();
+        }
         let keep = Self::caller_saved();
         // T comes back from `sr` when it went there, else (a caller-saved home) from its slot.
         let t_in_sr = (saves.stored | saves.reloaded) & T_BIT != 0;
@@ -875,13 +991,7 @@ impl X64 {
         }
         self.store_fr(saves.bank, RAX);
         self.store_counters();
-        x64!(self.ops ; mov rdi, Rq(CTX));
-        if let Some(pc) = pc {
-            x64!(self.ops ; mov esi, pc as i32);
-        } else {
-            x64!(self.ops ; mov esi, DWORD [Rq(CPU) + cpu_off::PC as i32 - CPU_BIAS]);
-        }
-        x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
+        self.call_step(pc);
         self.load_counters();
         self.move_guest(saves.reloaded | keep, false);
         if t_in_sr && (saves.reloaded | keep) & T_BIT != 0 {
@@ -891,6 +1001,17 @@ impl X64 {
             x64!(self.ops ; mov Rd(r), DWORD [rsp + T_SLOT]);
         }
         self.load_fr(if saves.bank_changes { None } else { saves.bank }, RCX);
+    }
+
+    /// Call `ctx.helper(ctx, pc)`; no `pc` is the one in `cpu.pc`.
+    fn call_step(&mut self, pc: Option<u32>) {
+        x64!(self.ops ; mov rdi, Rq(CTX));
+        if let Some(pc) = pc {
+            x64!(self.ops ; mov esi, pc as i32);
+        } else {
+            x64!(self.ops ; mov esi, DWORD [Rq(CPU) + cpu_off::PC as i32 - CPU_BIAS]);
+        }
+        x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
     }
 
     /// The out-of-line part of a range check that writes (see [`RangeCheck`]): the pages of `base +
@@ -1007,6 +1128,8 @@ impl X64 {
 }
 
 impl Emit for X64 {
+    const MOVES: bool = true;
+
     fn label(&mut self) -> Label {
         self.ops.new_dynamic_label()
     }
@@ -1132,7 +1255,7 @@ impl Emit for X64 {
 
     fn in_memory(&self, v: V) -> bool {
         match v {
-            V::G(g) => matches!(home(g), Home::Cpu(_)),
+            V::G(g) => matches!(self.gloc(g), Loc::M(..)),
             V::S(n) => n == 3,
             V::Imm(_) => false,
         }
@@ -1246,32 +1369,37 @@ impl Emit for X64 {
 
     fn fr_bits(&mut self, dst: V, n: u8) {
         let Some(d) = self.dst(dst) else { return };
-        match (fr_home(n), d) {
-            (Home::Host(x), Loc::R(r)) => x64!(self.ops ; movd Rd(r), Rx(x)),
-            (Home::Host(x), Loc::M(b, o)) => x64!(self.ops ; movd DWORD [Rq(b) + o], Rx(x)),
-            (Home::Cpu(off), d) => self.mov_loc(d, Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS)),
-            (Home::Host(_), Loc::I(_)) => {}
+        match (self.floc(n), d) {
+            (FLoc::X(x), Loc::R(r)) => x64!(self.ops ; movd Rd(r), Rx(x)),
+            (FLoc::X(x), Loc::M(b, o)) => x64!(self.ops ; movd DWORD [Rq(b) + o], Rx(x)),
+            (FLoc::M(o), d) => self.mov_loc(d, Loc::M(CPU, o)),
+            (FLoc::X(_), Loc::I(_)) => {}
         }
     }
 
     fn set_fr_bits(&mut self, n: u8, src: V) {
         let s = self.loc(src);
-        match (fr_home(n), s) {
-            (Home::Host(x), Loc::R(r)) => x64!(self.ops ; movd Rx(x), Rd(r)),
-            (Home::Host(x), Loc::M(b, o)) => x64!(self.ops ; movd Rx(x), DWORD [Rq(b) + o]),
-            (Home::Host(x), Loc::I(v)) => {
+        match (self.floc(n), s) {
+            (FLoc::X(x), Loc::R(r)) => x64!(self.ops ; movd Rx(x), Rd(r)),
+            (FLoc::X(x), Loc::M(b, o)) => x64!(self.ops ; movd Rx(x), DWORD [Rq(b) + o]),
+            (FLoc::X(x), Loc::I(0)) => x64!(self.ops ; xorps Rx(x), Rx(x)),
+            (FLoc::X(x), Loc::I(v)) => {
                 self.push(RAX);
                 x64!(self.ops ; mov eax, v as i32 ; movd Rx(x), eax);
                 self.pop(RAX);
             }
-            (Home::Cpu(off), s) => self.mov_loc(Loc::M(CPU, FR + 64 * i32::from(self.fr_bank) + off - CPU_BIAS), s),
+            (FLoc::M(o), s) => self.mov_loc(Loc::M(CPU, o), s),
         }
     }
 
     /// `movss xmm, m32` for a pinned `FRn` (a move: MXCSR does not apply), two `mov`s through eax
     /// for one in `Cpu`.
     fn fr_load_ptr(&mut self, n: u8, off: i32) {
-        match self.floc(n) {
+        self.fr_word_load(usize::from(self.fr_bank), n, off);
+    }
+
+    fn fr_word_load(&mut self, bank: usize, n: u8, off: i32) {
+        match self.floc_of(bank as u8, n) {
             FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], x, Loc::M(RDX, off)),
             FLoc::M(o) => x64!(self.ops
                 ; mov eax, DWORD [rdx + off]
@@ -1282,7 +1410,11 @@ impl Emit for X64 {
 
     /// `movss m32, xmm` for a pinned `FRn`, two `mov`s through eax for one in `Cpu`.
     fn fr_store_ptr(&mut self, n: u8, off: i32) {
-        match self.floc(n) {
+        self.fr_word_store(usize::from(self.fr_bank), n, off);
+    }
+
+    fn fr_word_store(&mut self, bank: usize, n: u8, off: i32) {
+        match self.floc_of(bank as u8, n) {
             FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x11], x, Loc::M(RDX, off)),
             FLoc::M(o) => x64!(self.ops
                 ; mov eax, DWORD [Rq(CPU) + o]
@@ -1293,7 +1425,12 @@ impl Emit for X64 {
 
     /// `movaps` or `movss` (moves), or two `mov`s through eax between two homes in `Cpu`.
     fn fr_copy(&mut self, d: u8, s: u8) {
-        match (self.floc(d), self.floc(s)) {
+        let b = usize::from(self.fr_bank);
+        self.fr_word_copy((b, d), (b, s));
+    }
+
+    fn fr_word_copy(&mut self, d: (usize, u8), s: (usize, u8)) {
+        match (self.floc_of(d.0 as u8, d.1), self.floc_of(s.0 as u8, s.1)) {
             (FLoc::X(x), f) => self.fld(x, f),
             (f, FLoc::X(x)) => self.fst(f, x),
             (FLoc::M(a), FLoc::M(b)) => {
@@ -1418,11 +1555,78 @@ impl Emit for X64 {
     }
 
     fn spill_fr(&mut self) {
+        if self.places.is_some() {
+            return self.place(|p| p.flush(FR_MASK));
+        }
         self.store_fr(Some(self.fr_bank), RCX);
     }
 
     fn reload_fr(&mut self) {
         self.load_fr(None, RCX);
+        // The homes hold the bank `cpu.fpscr` selects. The unit goes on only when that is the key's
+        // (see `region`); any other way out needs the registers just where they are.
+        if let Some(p) = &mut self.places {
+            p.adopt(&Places::pinned(&POOL, self.fr_bank), FR_MASK);
+        }
+    }
+
+    fn places(&self) -> Option<Spot> {
+        self.places.clone().map(|p| (p, self.fr_bank))
+    }
+
+    fn set_places(&mut self, spot: Option<Spot>) {
+        if let Some((places, bank)) = spot {
+            self.places = Some(places);
+            self.fr_bank = bank;
+        }
+    }
+
+    fn homes(bank: u8) -> u64 {
+        Places::pinned(&POOL, bank).held()
+    }
+
+    fn load_homes(&mut self) {
+        self.load_guest(RAX);
+    }
+
+    fn at_homes(&mut self, bank: u8) {
+        self.fr_bank = bank & 1;
+        self.places = Some(Places::pinned(&POOL, bank));
+    }
+
+    fn is_home(&self) -> bool {
+        self.places.as_ref().is_none_or(|p| *p == Places::pinned(&POOL, self.fr_bank))
+    }
+
+    fn go_home(&mut self) {
+        let to = Places::pinned(&POOL, self.fr_bank);
+        self.place(|p| p.shuffle(&POOL, &to));
+    }
+
+    fn go_to(&mut self, to: &Places) {
+        self.place(|p| p.shuffle(&POOL, to));
+    }
+
+    fn need(&mut self, reads: u64, writes: u64, now: &Look, after: &Look) {
+        self.place(|p| p.need(&POOL, reads, writes, now, after));
+    }
+
+    fn define(&mut self, reads: u64, writes: u64, now: &Look, after: &Look) {
+        self.place(|p| p.define(&POOL, reads, writes, now, after));
+    }
+
+    /// With [`Emit::places`] the registers stay where they are: each belongs to its bank.
+    fn frchg(&mut self, bank: u8) {
+        if self.places.is_some() {
+            self.arith_imm(false, Arith::Xor, Loc::M(CPU, FPSCR - CPU_BIAS), sh4::cpu::fpscr::FR as i32);
+            self.fr_bank = bank ^ 1;
+            return;
+        }
+        self.load_cpu(V::S(0), FPSCR);
+        self.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(sh4::cpu::fpscr::FR));
+        self.spill_fr();
+        self.store_cpu(FPSCR, V::S(0));
+        self.reload_fr_bank(bank ^ 1);
     }
 
     fn reload_fr_bank(&mut self, bank: u8) {

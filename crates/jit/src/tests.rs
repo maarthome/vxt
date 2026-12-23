@@ -4957,7 +4957,10 @@ fn hand_helper_call_saves_only_the_footprint() {
     ];
     let narrow = hand_unit_len(&code[..7], &NO_NARROW, false);
     let full = hand_unit_len(&code[..7], &NO_NARROW, true);
-    assert!(narrow < full, "narrowed {narrow} bytes, full saves {full}");
+    // Where registers move inside a unit (x86-64), a helper step finds them all in `Cpu` anyway.
+    if cfg!(target_arch = "aarch64") {
+        assert!(narrow < full, "narrowed {narrow} bytes, full saves {full}");
+    }
     for seed in 1..=40u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let regs = random_regs(&mut rng);

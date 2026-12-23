@@ -18,6 +18,9 @@ mod region;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod regmap;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code, reason = "every arm64 home is a host register"))]
+pub(crate) mod places;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) mod stubs;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x64;

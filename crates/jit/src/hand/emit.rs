@@ -10,7 +10,10 @@
 
 use std::mem::offset_of;
 
-use super::regmap::Gr;
+use sh4::cpu::fpscr;
+
+use super::places::{Look, Places};
+use super::regmap::{FPSCR, FR, Gr};
 use crate::runtime::BlockCtx;
 
 /// A dynamic label of the emitted code.
@@ -255,9 +258,15 @@ pub(crate) struct Range {
 /// Frame slots for the origins of [`Emit::check_range`]: one per guest register is always enough.
 pub(crate) const HOIST_SLOTS: u8 = 16;
 
+/// Where the guest registers are, and the visible FR bank.
+pub(crate) type Spot = (Places, u8);
+
 /// Code generation for one fragment. Fragments run between the entry stub's call and their `leave`;
 /// see `regmap` for where every register lives and `stubs` for the calling convention.
 pub(crate) trait Emit {
+    /// Whether guest registers move between host registers and `Cpu` inside a unit (x86-64, see
+    /// `places`). Where every register has a host register of its own they never do.
+    const MOVES: bool = false;
     /// A new, unbound label.
     fn label(&mut self) -> Label;
     /// Bind `l` to the current position.
@@ -341,6 +350,52 @@ pub(crate) trait Emit {
     /// (FRCHG, LDS or LDS.L to FPSCR), the lowering must call this again with the new bank or end
     /// the block. `call_helper` itself reloads the pinned FR from the bank in effect at run time.
     fn set_fr_bank(&mut self, bank: u8);
+    /// Where the guest registers are now and the visible FR bank, where they move inside a unit
+    /// ([`Emit::MOVES`]); `None` where every register stays in its home.
+    fn places(&self) -> Option<Spot> {
+        None
+    }
+    /// From here on the guest registers are where `spot` says (another path leads here): no code.
+    fn set_places(&mut self, _spot: Option<Spot>) {}
+    /// The guest registers with a home in a host register while FR bank `bank` is visible, as bits
+    /// of `regcache::Reg`.
+    fn homes(_bank: u8) -> u64
+    where
+        Self: Sized,
+    {
+        0
+    }
+    /// Load every guest register from `Cpu` into its home, FR from the row `cpu.fpscr` selects. Uses
+    /// `S(0)`.
+    fn load_homes(&mut self) {}
+    /// A unit head: the guest registers are in their homes, with FR bank `bank` visible. No code.
+    fn at_homes(&mut self, bank: u8) {
+        self.set_fr_bank(bank);
+    }
+    /// Whether every guest register is in its home, as unit heads, chains and exits need it.
+    fn is_home(&self) -> bool {
+        true
+    }
+    /// Move every guest register to its home. Uses `S(0)` and the FP scratch registers.
+    fn go_home(&mut self) {}
+    /// Move the guest registers to where `to` says. Uses `S(0)` and the FP scratch registers.
+    fn go_to(&mut self, _to: &Places) {}
+    /// Before an inline step that reads the guest registers `reads` and writes `writes` (bits of
+    /// `regcache::Reg`): bring those worth it into host registers. `now` and `after` are the accesses
+    /// ahead of the step and after it.
+    fn need(&mut self, _reads: u64, _writes: u64, _now: &Look, _after: &Look) {}
+    /// The second part of [`Emit::need`], once nothing can leave the step any more and before it
+    /// writes a guest register. Uses `S(0)`.
+    fn define(&mut self, _reads: u64, _writes: u64, _now: &Look, _after: &Look) {}
+    /// FRCHG from bank `bank`: flip `FPSCR.FR`, and the visible bank with it. Uses the scratch
+    /// registers.
+    fn frchg(&mut self, bank: u8) {
+        self.load_cpu(V::S(0), FPSCR);
+        self.alu(Alu::Xor, V::S(0), V::S(0), V::Imm(fpscr::FR));
+        self.spill_fr();
+        self.store_cpu(FPSCR, V::S(0));
+        self.reload_fr_bank(bank ^ 1);
+    }
     /// `dst = bits of FRn` (visible bank).
     fn fr_bits(&mut self, dst: V, n: u8);
     /// `FRn = bits of src` (visible bank).
@@ -361,6 +416,25 @@ pub(crate) trait Emit {
         self.fr_bits(V::S(0), n);
         self.store_ptr(4, V::S(0));
         self.ptr_add(-off);
+    }
+    /// [`Emit::fr_load_ptr`] into word `i` of FR bank `bank`, whichever bank is visible.
+    fn fr_word_load(&mut self, bank: usize, i: u8, off: i32) {
+        self.ptr_add(off);
+        self.load_ptr(4, false, V::S(0));
+        self.store_cpu(FR + 64 * bank as i32 + 4 * i32::from(i), V::S(0));
+        self.ptr_add(-off);
+    }
+    /// [`Emit::fr_store_ptr`] of word `i` of FR bank `bank`, whichever bank is visible.
+    fn fr_word_store(&mut self, bank: usize, i: u8, off: i32) {
+        self.ptr_add(off);
+        self.load_cpu(V::S(0), FR + 64 * bank as i32 + 4 * i32::from(i));
+        self.store_ptr(4, V::S(0));
+        self.ptr_add(-off);
+    }
+    /// Word `d.1` of FR bank `d.0` = word `s.1` of bank `s.0`, bit for bit. Only on a host with
+    /// [`Emit::places`].
+    fn fr_word_copy(&mut self, _d: (usize, u8), _s: (usize, u8)) {
+        debug_assert!(false, "no register places");
     }
     /// FABS (`abs`) or FNEG of `FRn` (visible bank): bit 31 cleared or flipped, every other bit as
     /// it was (NaN payloads included), never an FP operation. May use `S(0)` and the FP scratch
