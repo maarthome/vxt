@@ -153,8 +153,8 @@ impl Cond {
     pub(crate) const ALL: [Cond; 10] =
         [Cond::Eq, Cond::Ne, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge, Cond::Slt, Cond::Sle, Cond::Sgt, Cond::Sge];
 
-    /// The condition with its operands exchanged: `a c b == b c.swap() a`.
     /// The condition that holds when this one does not.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn invert(self) -> Cond {
         match self {
             Cond::Eq => Cond::Ne,
@@ -170,6 +170,7 @@ impl Cond {
         }
     }
 
+    /// The condition with its operands exchanged: `a c b == b c.swap() a`.
     pub(crate) fn swap(self) -> Cond {
         match self {
             Cond::Eq => Cond::Eq,
@@ -233,7 +234,9 @@ pub(crate) const CTX_WINDOW: i32 = (offset_of!(BlockCtx, window) + offset_of!(Wi
 pub(crate) const CTX_WINDOW_CODE: i32 = (offset_of!(BlockCtx, window) + offset_of!(WindowMap, code)) as i32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CTX_ONE: i32 = offset_of!(BlockCtx, one) as i32;
+#[cfg(target_arch = "x86_64")]
 pub(crate) const CTX_SIGN: i32 = offset_of!(BlockCtx, sign) as i32;
+#[cfg(target_arch = "x86_64")]
 pub(crate) const CTX_NO_SIGN: i32 = offset_of!(BlockCtx, no_sign) as i32;
 pub(crate) const CTX_WRITE_MAP: i32 = offset_of!(BlockCtx, write_map) as i32;
 pub(crate) const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
