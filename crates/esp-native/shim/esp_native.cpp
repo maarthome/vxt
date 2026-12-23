@@ -936,29 +936,40 @@ namespace
 				d.writeGRAM(extIn[1] >> 8, 0x12);
 			}
 			d.sync();
+			countEdges(outEdges, outFalls);
+		}
+		void countEdges(uint64_t& outEdges, uint64_t& outFalls)
+		{
 			const uint32_t n = d.dintEdgeCount();
 			outEdges = n;
-			uint64_t falls = 0;
-			if (n > 0)
+			outFalls = 0;
+			for (uint32_t i = 0; i < n; ++i)
 			{
-				for (uint32_t i = 0; i < n; ++i)
-				{
-					const auto& e = d.dintEdge(i);
-					falls += uint64_t((e.before & 1u) != 0 && (e.after & 1u) == 0);
-				}
-				d.drainDintEdges();
+				const auto& e = d.dintEdge(i);
+				outFalls += uint64_t((e.before & 1u) != 0 && (e.after & 1u) == 0);
 			}
-			outFalls = falls;
+			if (n > 0)
+				d.drainDintEdges();
 		}
 		void runAudioFrames(
 			uint32_t frames, uint32_t clocks, const int32_t* inWords, const int32_t* extIn,
 			int32_t* dacOuts, int32_t* dmaOuts, uint64_t& outEdges, uint64_t& outFalls) override
 		{
 			outEdges = outFalls = 0;
-			for (uint32_t f = 0; f < frames; ++f)
+			for (uint32_t f = 0; f < frames;)
 			{
+				const esp::AudioFrames io{inWords + 8 * f, extIn ? extIn + 2 * f : nullptr, dacOuts + 8 * f, dmaOuts + 8 * f};
+				// Most frames follow one that ran on a second-tier kernel, with no host access in between.
+				uint32_t n = f ? d.runSteady(frames - f, io) : 0;
 				uint64_t edges = 0, falls = 0;
-				runAudioFrame(clocks, inWords + 8 * f, extIn ? extIn + 2 * f : nullptr, dacOuts + 8 * f, dmaOuts + 8 * f, edges, falls);
+				if (n)
+					countEdges(edges, falls);
+				else
+				{
+					runAudioFrame(clocks, io.in, io.external, io.dac, io.dma, edges, falls);
+					n = 1;
+				}
+				f += n;
 				outEdges += edges;
 				outFalls += falls;
 			}

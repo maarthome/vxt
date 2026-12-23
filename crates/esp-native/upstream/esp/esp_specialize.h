@@ -35,6 +35,32 @@
 #include <unordered_map>
 #include <vector>
 
+namespace esp
+{
+	// The board's audio of a run of frames: per frame 8 input words and maybe 2 external ones, 24-bit
+	// samples in the high bits, and 8 words each for the converters and for the DMA.
+	struct AudioFrames
+	{
+		static constexpr unsigned kInputs = 8, kExternal = 2, kOutputs = 8;
+		const int32_t* in;
+		const int32_t* external;	// or null
+		int32_t* dac;
+		int32_t* dma;
+
+		static constexpr uint8_t input(unsigned i) { return uint8_t(0x20 + i * 2); }
+		static constexpr uint8_t externalInput(unsigned i) { return uint8_t(0x10 + i * 2); }
+		// `gram` is the ring at the frame's position.
+		void readOutputs(const int32_t* gram, uint32_t frame) const
+		{
+			for (unsigned i = 0; i < kOutputs; ++i)
+			{
+				dac[kOutputs * frame + i] = int32_t(uint32_t(gram[0xa0 + i * 2]) << 8);
+				dma[kOutputs * frame + i] = int32_t(uint32_t(gram[0x90 + i * 2]) << 8);
+			}
+		}
+	};
+}
+
 #if CHIPS_JIT_X86_64
 #include <asmjit/x86.h>
 
@@ -1860,6 +1886,66 @@ namespace esp
 				rt.eram.writePackedNext = packEram(rt.eram.writeLatchNext);
 			++m_stats.frames;
 			return true;
+		}
+
+		// Up to `frames` more frames after one that run() ran, with nothing but the board's audio in
+		// between: what run() and its callers check holds from frame to frame, except for what is
+		// checked here. Per frame the outputs are read, `inputs` written and the frame boundary done, as
+		// the board does it. Stops early after a frame that leaves something to do (an interrupt edge, an
+		// input that changed for the first time). Returns the frames run.
+		uint32_t runSteady(Ip& ip, uint32_t frames, const AudioFrames& io)
+		{
+			std::bitset<IRAM_SIZE> writing;
+			uint8_t slots[AudioFrames::kInputs + AudioFrames::kExternal];
+			unsigned count = 0;
+			// The frame ran, the rings have yet to turn: the slot an operand names in the next frame.
+			for (unsigned i = 0; i < AudioFrames::kInputs; ++i)
+				slots[count++] = uint8_t(AudioFrames::input(i) + 1);
+			if (io.external)
+				for (unsigned i = 0; i < AudioFrames::kExternal; ++i)
+					slots[count++] = uint8_t(AudioFrames::externalInput(i) + 1);
+			for (unsigned i = 0; i < count; ++i)
+				writing.set(slots[i]);
+			if (!m_kernel || !m_entered || m_compiler.inFlight() || m_frame + frames >= m_refresh || m_writing != writing ||
+				(m_assumedInputs & ~writing).any())
+				return 0;
+			bool variable[AudioFrames::kInputs + AudioFrames::kExternal];
+			for (unsigned i = 0; i < count; ++i)
+				variable[i] = m_inputs.varies[slots[i]];
+			auto& rt = ip.runtime();
+			const auto& eram = rt.eram;
+			const SpecFn kernel = m_kernel->kernel;
+			const bool transfers = m_kernel->transfers;
+			uint32_t f = 0;
+			while (f < frames && m_entered && !ip.dintEdgeCount() && !eram.active() && !eram.deferredCommand &&
+				eram.nextCommandCycle <= eram.cycle && ip.batchedFrameReady())
+			{
+				m_call.ring = rt.core[0].iram + rt.core[0].iramPos;
+				kernel(&m_call);
+				if (transfers)
+					rt.eram.writePackedNext = packEram(rt.eram.writeLatchNext);
+				ip.finishBatchedFrame(FRAME_CLOCKS);
+				int32_t* const gram = rt.gram + rt.core[0].iramPos;
+				io.readOutputs(gram, f);
+				for (unsigned i = 0; i < count; ++i)
+				{
+					// In range: a 32-bit word without its low 8 bits.
+					const int32_t value = i < AudioFrames::kInputs ? io.in[AudioFrames::kInputs * f + i] >> 8
+						: io.external[AudioFrames::kExternal * f + i - AudioFrames::kInputs] >> 8;
+					gram[slots[i] - 1] = value;
+					if (variable[i])
+						m_inputs.value[slots[i]] = value;
+					else
+						input(slots[i], value);
+				}
+				ip.sync();
+				++f;
+			}
+			m_inputs.written = m_writing = writing;
+			m_frame += f;
+			ip.setWordClock(m_frame);
+			m_stats.frames += f;
+			return f;
 		}
 
 	private:

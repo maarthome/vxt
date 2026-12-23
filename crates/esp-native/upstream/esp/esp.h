@@ -109,6 +109,7 @@ namespace esp
 		void runProgram(uint32_t clocks = FRAME_CLOCKS)
 		{
 			m_ranFrame = true;
+			m_steady = false;
 			if (m_engine == Engine::Jit)
 			{
 				adoptCompile(clocks);
@@ -123,6 +124,21 @@ namespace esp
 		{
 			m_interpreter.sync();
 			m_ranFrame = false;
+		}
+
+		// esp-native: more frames of the board's audio after one that ran, synced and left no interrupt
+		// edge, as many as need no other attention. Returns the frames run (see SecondTier::runSteady).
+		uint32_t runSteady(uint32_t frames, const AudioFrames& io)
+		{
+#if CHIPS_JIT_X86_64
+			if (m_steady)
+			{
+				const uint32_t n = m_second.runSteady(m_interpreter, frames, io);
+				m_stats.native += n;
+				return n;
+			}
+#endif
+			return 0;
 		}
 
 		// Board I/O on the shared image.
@@ -201,6 +217,7 @@ namespace esp
 		uint64_t m_seenStructure = ~0ull;
 		unsigned m_quietFrames = 0;
 		bool m_ranFrame = false;	// since the last sync()
+		bool m_steady = false;		// the last frame ran on a second-tier kernel
 #if CHIPS_JIT_X86_64
 		SecondTier<lg2eramSize> m_second;
 #endif
@@ -246,6 +263,7 @@ namespace esp
 					{
 						m_interpreter.finishBatchedFrame(clocks);
 						++m_stats.native;
+						m_steady = true;
 						return;
 					}
 #endif
