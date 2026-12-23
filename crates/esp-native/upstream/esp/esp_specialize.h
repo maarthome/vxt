@@ -279,6 +279,57 @@ namespace esp
 			int64_t offset = 0;	// from the cycle at the frame start
 		};
 
+		// The node of each operation on the same operands, in one open-addressed array: a compile looks up
+		// some hundred thousand of them.
+		class KnownNodes
+		{
+			struct Entry
+			{
+				int64_t imm = 0;
+				int a = 0, b = 0, id = -1;	// -1: free
+				Kind kind{};
+			};
+			std::vector<Entry> m_entries = std::vector<Entry>(4096);
+			size_t m_count = 0;
+
+			Entry& slot(Kind kind, int a, int b, int64_t imm)
+			{
+				uint64_t h = (uint64_t(uint32_t(a)) << 32 | uint32_t(b)) * 0x9e3779b97f4a7c15ull;
+				h = (h ^ (h >> 32) ^ uint64_t(imm) ^ uint64_t(kind) << 56) * 0xd6e8feb86659fd93ull;
+				size_t i = size_t(h >> 32);
+				for (;; ++i)
+				{
+					Entry& e = m_entries[i & (m_entries.size() - 1)];
+					if (e.id < 0 || (e.a == a && e.b == b && e.imm == imm && e.kind == kind))
+						return e;
+				}
+			}
+
+		public:
+			// The node known for the operation; `id`, noted for it now, if there was none.
+			int findOrAdd(Kind kind, int a, int b, int64_t imm, int id)
+			{
+				Entry& e = slot(kind, a, b, imm);
+				if (e.id >= 0)
+					return e.id;
+				e = {imm, a, b, id, kind};
+				if (++m_count * 2 > m_entries.size())
+				{
+					std::vector<Entry> old(m_entries.size() * 2);
+					old.swap(m_entries);
+					for (const Entry& o : old)
+						if (o.id >= 0)
+							slot(o.kind, o.a, o.b, o.imm) = o;
+				}
+				return id;
+			}
+			void clear()
+			{
+				std::fill(m_entries.begin(), m_entries.end(), Entry{});
+				m_count = 0;
+			}
+		};
+
 		const SpecRequest<N>& request;
 		const ProgramSnapshot& program;
 		const Slots& slots = Slots::get();
@@ -287,7 +338,7 @@ namespace esp
 		std::array<std::optional<int32_t>, Slots::Count> assumed;
 		std::vector<Node> nodes;
 		std::vector<Item> items;
-		std::map<std::tuple<Kind, int, int, int64_t>, int> known;
+		KnownNodes known;
 		std::array<int, Slots::Count> current;
 		std::array<int, Slots::Count> storeItem;	// the pending store of each slot
 		std::map<int, int> eramKnown;				// address node -> value
@@ -307,13 +358,9 @@ namespace esp
 		{
 			if (lo < kMin || hi > kMax)
 				lo = kMin, hi = kMax;	// may wrap
-			const auto key = std::make_tuple(kind, a, b, imm);
-			const auto found = known.find(key);
-			if (found != known.end())
-				return found->second;
-			const int id = raw({kind, a, b, imm, lo, hi});
-			known.emplace(key, id);
-			return id;
+			const int next = int(nodes.size());
+			const int id = known.findOrAdd(kind, a, b, imm, next);
+			return id == next ? raw({kind, a, b, imm, lo, hi}) : id;
 		}
 		int constant(int32_t v) { return make(Kind::Const, -1, -1, v, v, v); }
 		bool isConst(int v) const { return nodes[v].kind == Kind::Const; }
