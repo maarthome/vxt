@@ -430,6 +430,17 @@ struct RamMap {
     regions: [RamRegion; 2],
     map: Box<[u64; runtime::RAM_MAP_LEN]>,
     write_map: Box<[u64; runtime::WRITE_MAP_LEN]>,
+    /// The first part of RAM the code checks (see [`runtime::Window`]).
+    window: runtime::WindowMap,
+}
+
+impl RamMap {
+    /// Mark the 4 KiB physical page `page` as holding compiled code: stores into it take the full
+    /// check from now on.
+    fn mark_code_page(&mut self, page: u32) {
+        runtime::mark_write_map_code_page(&mut self.write_map, page);
+        self.window.mark_code_page(&self.regions, page);
+    }
 }
 
 impl Jit {
@@ -967,13 +978,13 @@ impl Jit {
         if self.live >= MAX_LIVE {
             self.flush();
         }
-        let region = Region::single(pc, key, steps);
+        let region = Region::single(pc, key, steps).on(bus);
         let (source, rejected) = self.source_for(&region);
         let pages = region_pages(&region);
         for &page in &pages {
             bus.mark_code_page(page << 12);
             if let Some(ram) = self.ram.as_mut() {
-                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+                ram.mark_code_page(page);
             }
         }
         let id = self.next_req;
@@ -1014,7 +1025,7 @@ impl Jit {
         for &page in &pages {
             bus.mark_code_page(page << 12);
             if let Some(ram) = self.ram.as_mut() {
-                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+                ram.mark_code_page(page);
             }
         }
         let id = self.next_req;
@@ -1217,6 +1228,7 @@ impl Jit {
                 regions,
                 map: Box::new(runtime::ram_map(&regions)),
                 write_map: runtime::write_map(&regions, code_bits),
+                window: runtime::WindowMap::of(&regions, code_bits),
             });
         }
         let ram = self.ram.as_ref().expect("built above");
@@ -1233,6 +1245,7 @@ impl Jit {
             &mut self.link_hits,
             map,
             write_map,
+            &ram.window,
             stops,
             self.hw_dn_scoped,
             entry,
@@ -1270,7 +1283,7 @@ impl Jit {
         if self.live >= MAX_LIVE {
             self.flush();
         }
-        let region = Region::single(pc, key, steps);
+        let region = Region::single(pc, key, steps).on(bus);
         self.define(bus, &region, false)
     }
 
@@ -1338,7 +1351,7 @@ impl Jit {
         for &page in &pages {
             bus.mark_code_page(page << 12);
             if let Some(ram) = self.ram.as_mut() {
-                runtime::mark_write_map_code_page(&mut ram.write_map, page);
+                ram.mark_code_page(page);
             }
         }
         let info = BlockInfo { steps: head.steps.len() as u32 };

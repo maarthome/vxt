@@ -123,7 +123,8 @@ pub(crate) struct A64 {
 }
 
 impl A64 {
-    pub(crate) fn new() -> Self {
+    /// The window is not used here: arm64 finds an address's bank in fewer instructions.
+    pub(crate) fn new(_window: Option<crate::runtime::Window>) -> Self {
         Self {
             ops: VecAssembler::new(0),
             fr_bank: 0,
@@ -752,7 +753,7 @@ impl A64 {
     /// pinned state, calls `ctx.entry` (with its return point in [`RA_SLOT`] for the fragments'
     /// `leave`), stores the pinned state back and returns 0.
     pub(crate) fn entry_stub() -> Result<Vec<u8>, String> {
-        let mut e = Self::new();
+        let mut e = Self::new(None);
         let frame = -(STUB_FRAME as i32);
         a64!(e.ops
             ; stp x29, x30, [sp, frame]!
@@ -1534,7 +1535,7 @@ mod tests {
         // movz or movn of a 32-bit constant into w30.
         let into_x30 = |w: u32| w & 0x1F == 30 && matches!(w & 0x7F80_0000, 0x5280_0000 | 0x1280_0000);
         for (what, body) in cases {
-            let mut e = A64::new();
+            let mut e = A64::new(None);
             body(&mut e);
             e.leave();
             let w = words(&e.finish().expect("fragment assembles"));
@@ -1563,7 +1564,7 @@ mod tests {
         let str_ra = 0xF900_0000 | (RA_SLOT / 8) << 10 | 31 << 5 | 1;
         assert!(w[adr..call].contains(&str_ra), "the return point is stored in the slot");
 
-        let mut e = A64::new();
+        let mut e = A64::new(None);
         e.leave();
         assert_eq!(words(&e.finish().expect("leave")), [LDR_RA, RET]);
     }

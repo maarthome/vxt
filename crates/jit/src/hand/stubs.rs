@@ -64,7 +64,7 @@ mod tests {
 
         /// Assemble a fragment compiled for FR bank `bank`.
         fn build(bank: u8, body: impl FnOnce(&mut HostEmitter)) -> Vec<u8> {
-            let mut e = HostEmitter::new();
+            let mut e = HostEmitter::new(None);
             e.set_fr_bank(bank);
             body(&mut e);
             e.finish().expect("fragment assembles")
@@ -76,6 +76,7 @@ mod tests {
             let regions = host.bus().ram_regions();
             let map = runtime::ram_map(&regions);
             let write_map = runtime::write_map(&regions, host.bus().code_page_bits());
+            let window = runtime::WindowMap::of(&regions, host.bus().code_page_bits());
             let mut links = vec![Link::default(); 1];
             let mut hits = vec![0u64; 1];
             let stops = vec![0u8; STOP_BYTES];
@@ -91,6 +92,7 @@ mod tests {
                 &mut hits,
                 &raw const map,
                 &raw const *write_map,
+                &window,
                 stops.as_ptr(),
                 false,
                 fragment,

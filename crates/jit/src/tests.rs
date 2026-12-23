@@ -2520,7 +2520,7 @@ fn block_stops_exactly_at_the_cycle_limit() {
     for region_hot in [0, TEST_REGION_HOT] {
         for cap in 1..=worst + 2 {
             let first =
-                compare_capped(Backend::from_env(), &[(0x1_0000, code.clone())], setup, cap, 100, region_hot, Some(&[0x1_0000]));
+                compare_capped(Backend::from_env(), &[(0x1_0000, code.clone())], setup, cap, 400, region_hot, Some(&[0x1_0000]));
             if cap <= MAX_STEP_CYCLES {
                 assert!(first.is_none(), "cap {cap}: the first step does not fit, so it is interpreted");
                 continue;
@@ -2832,7 +2832,7 @@ fn block_timing_runs_whole_units_past_the_cap() {
     };
     for (backend, region_hot) in backends_and_region_hot() {
         for cap in 1..=24 {
-            let run = compare_block_timed(backend, &[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
+            let run = compare_block_timed(backend, &[(0x1_0000, code.clone())], setup, 400, region_hot, Some(cap), cap);
             let out = run.first.expect("entered at cycle 0: compiled");
             assert_eq!(out.steps % 21, 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
             assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
@@ -4177,7 +4177,7 @@ fn literal_pool_loads_in_regions_read_the_folded_constant() {
         // region's head, which reads the pool from memory.
         let id = jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)).expect("compiled loop");
         assert!(jit.entries[id.0 as usize].as_ref().expect("live entry").region, "{backend:?}: no region");
-        let chain = Chain { cycle_limit: u64::MAX, step_limit: 8 };
+        let chain = Chain { cycle_limit: u64::MAX, step_limit: 8 + crate::discover::MAX_BLOCK_STEPS as u64 };
         let out = jit.run(id, &mut cpu, &mut host, Start { cycles: 0, steps: 0 }, chain);
         assert!(out.steps >= 4, "{backend:?}: the region ran {} steps, not a pass of the loop", out.steps);
         assert_eq!((cpu.r[1], cpu.r[2]), (0x8765_4321, 0xFFFF_8765), "{backend:?}: the pool loads were not folded");

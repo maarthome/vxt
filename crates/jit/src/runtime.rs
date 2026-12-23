@@ -293,7 +293,8 @@ pub struct BlockCtx {
     /// into while `cycles < cycle_limit`, and its steps do not check the limit (see
     /// `Jit::set_block_timing`).
     pub cycle_limit: u64,
-    /// A block may be chained into only while `steps + its steps <= step_limit`.
+    /// A block may be chained into only while `steps + its steps <= step_limit`. The run keeps
+    /// `cycle_limit` low enough for that (see [`steps_as_cycles`]).
     pub step_limit: u64,
     /// PC of the last completed step.
     pub last_pc: u32,
@@ -324,6 +325,82 @@ pub struct BlockCtx {
     /// Chains the hand-written backend's code took inside this run, counted only by code compiled
     /// with profile counters (see [`RunOutcome::entries`](crate::RunOutcome::entries)).
     pub chains: u64,
+    /// The window (see [`Window`]) of the run's RAM.
+    pub window: WindowMap,
+    /// 1.0, which FLDI1 loads.
+    pub one: f32,
+}
+
+/// The part of the guest's address space that compiled code checks first: one RAM bank, or its first
+/// 64 MiB, at the addresses the guest reads it at (P1, the cached and untranslated segment). Nearly
+/// every access of the V-Synth's code falls in it, and there one test of the address decides that; all
+/// others go through the maps. The code holds the window as constants, so it is part of what a region
+/// is compiled for ([`crate::Region::window`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    /// The guest address of the first byte, a multiple of `len`.
+    pub base: u32,
+    /// The length in bytes: a power of two, at least 16 MiB and at most `WINDOW_CHUNKS` MiB.
+    pub len: u32,
+}
+
+/// The most 1 MiB chunks a [`Window`] has.
+pub const WINDOW_CHUNKS: usize = 64;
+
+/// What a run knows of the [`Window`]'s memory.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WindowMap {
+    /// The host address of its first byte (null without a window).
+    pub host: *const u8,
+    /// Per 1 MiB chunk: not zero when it holds a compiled code page (the same chunks as
+    /// [`RAM_MAP_CODE`] flags).
+    pub code: [u8; WINDOW_CHUNKS],
+}
+
+/// The bank a [`Window`] covers: the last one that can hold it. On the V-Synth XT that is the RAM the
+/// expansion added, where its OS and data live.
+fn window_bank(ram: &[RamRegion; 2]) -> Option<(&RamRegion, u32)> {
+    ram.iter().rev().filter(|r| r.len >= 1 << 24 && r.ptr as usize & 7 == 0).find_map(|r| {
+        let len = (1 << r.len.ilog2()).min((WINDOW_CHUNKS as u32) << 20);
+        (r.phys_base & (len - 1) == 0).then_some((r, len))
+    })
+}
+
+impl Window {
+    /// The window of the RAM banks `ram`.
+    #[must_use]
+    pub fn of(ram: &[RamRegion; 2]) -> Option<Window> {
+        // The tests of this crate run in P0.
+        let segment = if cfg!(test) { 0 } else { 0x8000_0000 };
+        window_bank(ram).map(|(r, len)| Window { base: segment | r.phys_base, len })
+    }
+}
+
+impl WindowMap {
+    /// The window's memory in the RAM banks `ram`, with the code pages of `code_bits`.
+    #[must_use]
+    pub fn of(ram: &[RamRegion; 2], code_bits: &[u64]) -> WindowMap {
+        let mut map = WindowMap { host: std::ptr::null(), code: [0; WINDOW_CHUNKS] };
+        if let Some((r, len)) = window_bank(ram) {
+            map.host = r.ptr;
+            for (i, code) in map.code.iter_mut().enumerate().take((len >> 20) as usize) {
+                let word = ((r.phys_base >> 20) as usize + i) * 4;
+                *code = u8::from((word..word + 4).any(|w| code_bits.get(w).copied().unwrap_or(0) != 0));
+            }
+        }
+        map
+    }
+
+    /// Mark the chunk of the 4 KiB physical page `page`, which holds compiled code now.
+    pub fn mark_code_page(&mut self, ram: &[RamRegion; 2], page: u32) {
+        if let Some((r, len)) = window_bank(ram)
+            && let Some(off) = (page << 12).checked_sub(r.phys_base)
+            && off < len
+        {
+            self.code[(off >> 20) as usize] = 1;
+        }
+    }
 }
 
 /// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
@@ -648,6 +725,13 @@ pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
     unsafe { step_from(ctx, pc) }
 }
 
+/// A cycle limit that keeps a run within `step_limit`: every step takes at least one cycle, so while
+/// the cycles are below it, no block started brings the steps past the limit. The hand-written
+/// backend's code tests the cycles alone. A run may end up to a block's length before the step limit.
+fn steps_as_cycles(step_limit: u64) -> u64 {
+    step_limit.saturating_sub(crate::discover::MAX_BLOCK_STEPS as u64)
+}
+
 /// The hand-written backend's code left the run. Set it up to go on at the CPU's PC, as the
 /// dispatcher would start the next run: true when it does, with the block to enter in `ctx.entry`.
 /// After a device access or at the cycle limit the devices are brought up to date first; a step that
@@ -666,7 +750,7 @@ fn resume<H: JitHost>(ctx: &mut BlockCtx, clk: &mut Clock, cpu: &Cpu, host: &mut
         let Some(budget) = host.resume(cpu, now) else {
             return false;
         };
-        ctx.cycle_limit = budget.limit - clk.start_cycles;
+        ctx.cycle_limit = (budget.limit - clk.start_cycles).min(steps_as_cycles(ctx.step_limit));
         ctx.irq = budget.irq;
     } else if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < ctx.irq || host.bus().code_pages_dirty() {
         return false;
@@ -715,6 +799,7 @@ pub fn execute<H: JitHost>(
     link_hits: &mut [u64],
     ram_map: *const [u64; RAM_MAP_LEN],
     write_map: *const [u64; WRITE_MAP_LEN],
+    window: &WindowMap,
     stops: *const u8,
     hw_dn_scoped: bool,
     entry: usize,
@@ -730,7 +815,7 @@ pub fn execute<H: JitHost>(
         link_hits: link_hits.as_mut_ptr(),
         cycles: 0,
         steps: 0,
-        cycle_limit: chain.cycle_limit,
+        cycle_limit: chain.cycle_limit.min(steps_as_cycles(chain.step_limit)),
         step_limit: chain.step_limit,
         last_pc: 0,
         irq: host.bus().pending_interrupt().map_or(0, |(level, _)| u32::from(level) << 4),
@@ -741,6 +826,8 @@ pub fn execute<H: JitHost>(
         entry,
         helper: jit_step as *const () as usize,
         chains: 0,
+        window: *window,
+        one: 1.0,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };

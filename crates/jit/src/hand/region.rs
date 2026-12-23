@@ -46,7 +46,8 @@
 //! bank (see `Emit::call_helper`).
 //!
 //! **Budgets.** Region edges, native loop passes and chains enter only while `cycles + margin <
-//! cycle_limit` and `steps + their steps <= step_limit` (`codegen::entry_margin`); native loops and
+//! cycle_limit` (`codegen::entry_margin`), which the run keeps low enough for the step limit too (see
+//! `runtime::BlockCtx::step_limit`); native loops and
 //! chains also leave when the target's stop bit is set. In exact timing every step after a unit's
 //! first leaves before it runs when its worst case would reach the cycle limit
 //! (`codegen::emit_step_fits`).
@@ -59,7 +60,7 @@ use sh4::decode::{Op, decode, n};
 
 use super::HandCode;
 use super::emit::{
-    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_IRQ, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STEP_LIMIT, CTX_STOPS,
+    ALL_GR, Alu, CTX_CHAINS, CTX_CYCLE_LIMIT, CTX_IRQ, CTX_LAST_PC, CTX_LINK_HITS, CTX_LINKS, CTX_STOPS,
     Cond, Emit, HOIST_SLOTS, HostEmitter, Label, Range, Saves, Spot, V, V64,
 };
 use super::lower::{self, Target, hand_plan};
@@ -243,7 +244,7 @@ fn generate(
     margin: u32,
     counters: u64,
 ) -> Result<HandCode, String> {
-    let mut e = HostEmitter::new();
+    let mut e = HostEmitter::new(region.window);
     let heads = (0..region.units.len()).map(|_| e.label()).collect();
     let (out, out_mem) = (e.label(), e.label());
     let looks = if HostEmitter::MOVES { region.units.iter().map(looks).collect() } else { Vec::new() };
@@ -552,11 +553,6 @@ impl Gen<'_> {
         self.e.branch_limit(Cond::Uge, V64::Cycles, extra, CTX_CYCLE_LIMIT, fail);
     }
 
-    /// Jump to `fail` unless `steps + extra <= step_limit`. Uses `S(0)` and `S(2)`.
-    fn steps_fit(&mut self, extra: u32, fail: Label) {
-        self.e.branch_limit(Cond::Ugt, V64::Steps, extra, CTX_STEP_LIMIT, fail);
-    }
-
     /// Emit unit `u`: its steps, then its end (a native loop, region edges, or a chain or exit).
     fn unit(&mut self, u: usize) {
         self.e.bind(self.heads[u]);
@@ -815,8 +811,7 @@ impl Gen<'_> {
             && (const_pc.is_none() || const_pc == Some(unit.steps[j].pc))
         {
             let no_loop = self.e.label();
-            let pass = (unit.steps.len() - j) as u32;
-            self.loop_back(st, u, unit.steps[j].pc, pass, no_loop);
+            self.loop_back(st, u, unit.steps[j].pc, no_loop);
             self.e.bind(no_loop);
         }
         if let Some(pc) = const_pc {
@@ -841,16 +836,15 @@ impl Gen<'_> {
     }
 
     /// The native loop test at the end of unit `u`: when the CPU's PC is `target` (the start of the
-    /// loop's head step), the pass of `pass` steps fits both budgets of the run and `target` is not
+    /// loop's head step), another pass fits the budgets of the run and `target` is not
     /// a stop, add the counts and jump to the loop: its head when `st` has the fields in memory, else
     /// the steady copy that starts from them; otherwise jump to `no_loop` with `st` untouched.
-    fn loop_back(&mut self, st: St, u: usize, target: u32, pass: u32, no_loop: Label) {
+    fn loop_back(&mut self, st: St, u: usize, target: u32, no_loop: Label) {
         if st.const_pc() != Some(target) {
             self.e.load_cpu(V::S(0), PC);
             self.e.branch(Cond::Ne, V::S(0), V::Imm(target), no_loop);
         }
         self.cycles_fit(st.cycles + self.margin, no_loop);
-        self.steps_fit(st.steps + pass, no_loop);
         self.stop_test(Some(target), no_loop);
         let mut taken = st;
         self.settle_counts(&mut taken);
@@ -871,7 +865,7 @@ impl Gen<'_> {
     }
 
     /// The test of a region edge to unit `t` from `st` (its counts settled): when `pc` is given the
-    /// CPU's PC (in memory) must be it, and the unit must fit both budgets of the run. Taken, store
+    /// CPU's PC (in memory) must be it, and the unit must fit the budgets of the run. Taken, store
     /// what the head needs of `st` (see [`Meta::Head`]: `last_pc` when the head's first step may run
     /// on the helper, nothing else) and jump to the unit's head; otherwise jump to `fail`, where
     /// `st` is as it was. Region edges have no stop test.
@@ -882,8 +876,6 @@ impl Gen<'_> {
             self.e.branch(Cond::Ne, V::S(0), V::Imm(pc), fail);
         }
         self.cycles_fit(self.margin, fail);
-        let unit_steps = self.region.units[t].steps.len() as u32;
-        self.steps_fit(unit_steps, fail);
         self.bump(site);
         self.settle_counts(&mut st);
         match st.meta {
@@ -918,9 +910,7 @@ impl Gen<'_> {
         if let Some(pc) = pc {
             let bit = (pc >> 1) & (STOP_BITS as u32 - 1);
             e.load_ctx64(V::S(1), CTX_STOPS);
-            e.load_mem(1, V::S(1), V::S(1), (bit >> 3) as i32);
-            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(1 << (bit & 7)));
-            e.branch(Cond::Ne, V::S(1), V::Imm(0), stop);
+            e.branch_bits(V::S(1), (bit >> 3) as i32, 1 << (bit & 7), stop);
         } else {
             e.load_cpu(V::S(0), PC);
             e.alu(Alu::Shr, V::S(0), V::S(0), V::Imm(1));
@@ -938,8 +928,8 @@ impl Gen<'_> {
 
     /// The chain: the stop test of the PC, the slot `((pc >> 1) ^ (pc >> 13) ^ key) & (DIRECT_SLOTS -
     /// 1)`, its chain-attempt counter when `hot` is set (reaching `hot` leaves), then the link must
-    /// be the block at the PC under `key`, linked, with `cycles + margin < cycle_limit` and `steps +
-    /// its steps <= step_limit`: jump to it. Anything else jumps to `no_chain`. `pc` is the CPU's
+    /// be the block at the PC under `key`, linked, with `cycles + margin < cycle_limit`: jump to
+    /// it. Anything else jumps to `no_chain`. `pc` is the CPU's
     /// PC when known at compile time; otherwise it is read from `cpu.pc`, where the state is stored.
     fn chain(&mut self, key: Key, pc: Option<u32>, no_chain: Label) {
         let k = u32::from(key.bits());
@@ -955,8 +945,7 @@ impl Gen<'_> {
             self.cycles_fit(self.margin, no_chain);
             self.e.load_ctx64(V::S(1), CTX_LINKS);
             self.e.add64(V::S(1), V64::S(1), 16 * slot);
-            self.e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
-            self.e.branch(Cond::Ne, V::S(2), V::Imm(pc), no_chain);
+            self.e.branch_word(4, V::S(1), offset_of!(Link, pc) as i32, pc, false, no_chain);
         } else {
             let e = &mut self.e;
             e.load_cpu(V::S(0), PC);
@@ -978,14 +967,8 @@ impl Gen<'_> {
             e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, pc) as i32);
             e.branch(Cond::Ne, V::S(2), V::S(0), no_chain);
         }
-        // The key in bits 0..8 of `key_steps`, the block's steps above.
-        self.e.load_mem(4, V::S(2), V::S(1), offset_of!(Link, key_steps) as i32);
-        self.e.alu(Alu::And, V::S(0), V::S(2), V::Imm(0xFF));
-        self.e.branch(Cond::Ne, V::S(0), V::Imm(k), no_chain);
-        self.e.alu(Alu::Shr, V::S(2), V::S(2), V::Imm(8));
-        self.e.add_index64(V::S(0), V64::Steps, V::S(2), 0);
-        self.e.load_ctx64(V::S(2), CTX_STEP_LIMIT);
-        self.e.branch64(Cond::Ugt, V64::S(0), V64::S(2), no_chain);
+        // The key is in bits 0..8 of `key_steps`, its first byte.
+        self.e.branch_word(1, V::S(1), offset_of!(Link, key_steps) as i32, k, false, no_chain);
         self.e.load_mem(8, V::S(0), V::S(1), offset_of!(Link, func) as i32);
         self.e.branch64(Cond::Eq, V64::S(0), V64::Imm(0), no_chain);
         if self.counters != 0 {

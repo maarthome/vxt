@@ -27,6 +27,7 @@ use crate::Key;
 use crate::codegen::{key_after, key_after_slot, may_chain_after, may_continue_after};
 use crate::discover::{StepInfo, discover_with_stops};
 use crate::inline::branch_target;
+use crate::runtime::Window;
 
 /// Most units in one region.
 pub const MAX_REGION_UNITS: usize = 64;
@@ -167,6 +168,8 @@ pub struct Region {
     /// Return points of the calls in the region: the PC after a call's slot, with the key the call
     /// runs under. An RTS in the region is guarded by these.
     pub returns: Vec<(u32, Key)>,
+    /// The part of RAM the code checks first (see [`Window`]).
+    pub window: Option<Window>,
 }
 
 /// Whether a step is a call: a delayed BSR, JSR or BSRF, which returns to `pc + 4`.
@@ -209,9 +212,16 @@ impl Region {
         let unit = Unit::new(pc, key, steps);
         let mut index = HashMap::new();
         index.insert((pc, key), 0);
-        let mut region = Self { units: vec![unit], index, returns: Vec::new() };
+        let mut region = Self { units: vec![unit], index, returns: Vec::new(), window: None };
         region.collect_returns();
         region
+    }
+
+    /// The region for the RAM of `bus`.
+    #[must_use]
+    pub fn on<B: Bus>(mut self, bus: &mut B) -> Self {
+        self.window = Window::of(&bus.ram_regions());
+        self
     }
 
     /// The region formed from the block at `pc` under `key`, or `None` when fewer than two units
@@ -223,7 +233,8 @@ impl Region {
     /// Like [`Region::form`], but never inlines a non-entry unit at any PC in `stops` (so control
     /// always exits to the host dispatcher before entering those PCs).
     pub fn form_with_stops<B: Bus>(bus: &mut B, pc: u32, key: Key, stops: &[u32]) -> Option<Self> {
-        let mut region = Self { units: Vec::new(), index: HashMap::new(), returns: Vec::new() };
+        let window = Window::of(&bus.ram_regions());
+        let mut region = Self { units: Vec::new(), index: HashMap::new(), returns: Vec::new(), window };
         let mut total = 0;
         region.add(bus, pc, key, stops, &mut total)?;
         let mut next = 0;

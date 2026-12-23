@@ -15,6 +15,8 @@ use sh4::cpu::fpscr;
 use super::places::{Look, Places};
 use super::regmap::{FPSCR, FR, Gr};
 use crate::runtime::BlockCtx;
+#[cfg(target_arch = "x86_64")]
+use crate::runtime::WindowMap;
 
 /// A dynamic label of the emitted code.
 pub(crate) type Label = dynasmrt::DynamicLabel;
@@ -199,6 +201,7 @@ pub(crate) const CTX_HELPER: i32 = offset_of!(BlockCtx, helper) as i32;
 /// Offset of `BlockCtx::cycle_limit`, which the exact-timing step checks compare against.
 pub(crate) const CTX_CYCLE_LIMIT: i32 = offset_of!(BlockCtx, cycle_limit) as i32;
 /// Offsets of the `BlockCtx` fields the budget tests, the stop test and the chain read or write.
+#[cfg(all(test, target_arch = "aarch64"))]
 pub(crate) const CTX_STEP_LIMIT: i32 = offset_of!(BlockCtx, step_limit) as i32;
 pub(crate) const CTX_LAST_PC: i32 = offset_of!(BlockCtx, last_pc) as i32;
 pub(crate) const CTX_LINKS: i32 = offset_of!(BlockCtx, links) as i32;
@@ -207,6 +210,12 @@ pub(crate) const CTX_IRQ: i32 = offset_of!(BlockCtx, irq) as i32;
 pub(crate) const CTX_STOPS: i32 = offset_of!(BlockCtx, stops) as i32;
 pub(crate) const CTX_CHAINS: i32 = offset_of!(BlockCtx, chains) as i32;
 /// Offsets of the `BlockCtx` fields the store check reads: the write map and the code-page bitmap.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CTX_WINDOW: i32 = (offset_of!(BlockCtx, window) + offset_of!(WindowMap, host)) as i32;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CTX_WINDOW_CODE: i32 = (offset_of!(BlockCtx, window) + offset_of!(WindowMap, code)) as i32;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const CTX_ONE: i32 = offset_of!(BlockCtx, one) as i32;
 pub(crate) const CTX_WRITE_MAP: i32 = offset_of!(BlockCtx, write_map) as i32;
 pub(crate) const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
 
@@ -287,6 +296,19 @@ pub(crate) trait Emit {
             self.add64(V::S(0), a, extra);
             self.branch64(c, V64::S(0), V64::S(2), l);
         }
+    }
+    /// Jump to `l` if any bit of `bits` is set in the byte at `base + off` (the operands of
+    /// [`Emit::load_mem`]). May use `S(2)`.
+    fn branch_bits(&mut self, base: V, off: i32, bits: u8, l: Label) {
+        self.load_mem(1, V::S(2), base, off);
+        self.alu(Alu::And, V::S(2), V::S(2), V::Imm(u32::from(bits)));
+        self.branch(Cond::Ne, V::S(2), V::Imm(0), l);
+    }
+    /// Jump to `l` unless the `width` bytes (1, 4 or 8) at `base + off` (the operands of
+    /// [`Emit::load_mem`]) are `k`, or with `equal`, if they are. May use `S(2)`.
+    fn branch_word(&mut self, width: u8, base: V, off: i32, k: u32, equal: bool, l: Label) {
+        self.load_mem(width, V::S(2), base, off);
+        self.branch64(if equal { Cond::Eq } else { Cond::Ne }, V64::S(2), V64::Imm(k), l);
     }
     /// `dst = src`.
     fn mov(&mut self, dst: V, src: V);
@@ -525,7 +547,9 @@ pub(crate) trait Emit {
     /// As [`Emit::call_helper`] with [`Saves::ALL`], for the step at the PC in `cpu.pc`.
     fn call_helper_at_cpu_pc(&mut self);
     /// The RAM check of a guest access of `width` bytes (1, 2, 4 or 8) at the 32-bit address `addr`
-    /// (any operand), as `inline.rs` does it: a load takes `ptr = ram_map[addr >> 24] + addr` and
+    /// (any operand). Inside the region's window (see `runtime::Window`, x86-64 only) one test of the
+    /// address decides, and for a store one of its 1 MiB chunk's code flag. Elsewhere, as `inline.rs`
+    /// does it: a load takes `ptr = ram_map[addr >> 24] + addr` and
     /// tests `RAM_MAP_INVALID | (width - 1)`; a store (`write`) takes `ptr = write_map[addr >> 20] +
     /// addr` and tests `RAM_MAP_INVALID | RAM_MAP_CODE | (width - 1)`, and where only `RAM_MAP_CODE`
     /// is set, out of line, the address's 4 KiB page in `code_bits`. When the access is not plain

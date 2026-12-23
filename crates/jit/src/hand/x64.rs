@@ -22,12 +22,13 @@ use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
-    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_RAM_MAP, CTX_STEPS, CTX_WRITE_MAP, Cond, Emit,
+    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_ONE, CTX_RAM_MAP, CTX_STEPS, CTX_WINDOW, CTX_WINDOW_CODE, CTX_WRITE_MAP, Cond, Emit,
     FBin, HOIST_SLOTS, Label, Range, Saves, Spot, T_BIT, Un, V, V64, set_test_generic,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
 use super::places::{self, Act, Look, Places, Pool};
 use crate::regcache::NREG;
+use crate::runtime::Window;
 use crate::runtime::{RAM_MAP_CODE, RAM_MAP_INVALID};
 
 macro_rules! x64 {
@@ -139,6 +140,8 @@ enum Arith {
 enum Loc {
     R(u8),
     M(u8, i32),
+    /// `[base + index + disp]`.
+    X(u8, u8, i32),
     I(u32),
 }
 
@@ -195,10 +198,32 @@ struct RangeCheck {
     range: Range,
 }
 
+/// The out-of-line part of a check in the window (see [`X64::in_window`]), placed after the fragment:
+/// entered at `at` with the address's offset from the window's base in edx when it is not plain RAM in
+/// the window. It looks the address up in the maps: `miss` when they do not allow the access either;
+/// otherwise `back`, with the offset of its host address from the window's in rdx.
+struct WindowMiss {
+    at: Label,
+    back: Label,
+    miss: Label,
+    width: u8,
+    write: bool,
+}
+
+/// The register that holds the window's host address (the x86-64 use of `regmap::RAM_MAP`'s).
+const WINDOW: u8 = RAM_MAP;
+
 /// The x86-64 fragment emitter.
 pub(crate) struct X64 {
     ops: VecAssembler<X64Relocation>,
     fr_bank: u8,
+    /// The part of the guest's RAM checked first, at the host address in [`WINDOW`].
+    window: Option<Window>,
+    /// The memory the last RAM check or [`Emit::slot_ptr`] resolved (the pointer the interface calls
+    /// `S(2)`): in terms of rdx, and of [`WINDOW`] for an access in the window.
+    ptr: Loc,
+    window_misses: Vec<WindowMiss>,
+    range_misses: Vec<RangeCheck>,
     /// Where the guest registers are inside a region's unit; `None` for the fixed homes.
     places: Option<Places>,
     err: Option<String>,
@@ -208,10 +233,14 @@ pub(crate) struct X64 {
 }
 
 impl X64 {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(window: Option<Window>) -> Self {
         Self {
             ops: VecAssembler::new(0),
             fr_bank: 0,
+            window,
+            ptr: Loc::M(RDX, 0),
+            window_misses: Vec::new(),
+            range_misses: Vec::new(),
             places: None,
             err: None,
             code_checks: Vec::new(),
@@ -488,10 +517,13 @@ impl X64 {
     /// and bh).
     #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments, reason = "the parts of an encoding")]
     fn enc(&mut self, prefix: Option<u8>, wide: bool, low8: bool, rm8: bool, op: &[u8], reg: u8, rm: Loc) {
+        if let Loc::X(b, x, o) = rm {
+            return self.enc_index(prefix, wide, low8, op, reg, (b, x, o));
+        }
         let (base, off) = match rm {
             Loc::R(b) => (b, None),
             Loc::M(b, o) => (b, Some(o)),
-            Loc::I(_) => return self.fail("constant ModRM operand".to_owned()),
+            Loc::X(..) | Loc::I(_) => return self.fail("constant ModRM operand".to_owned()),
         };
         self.ops.extend(prefix);
         let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3 & 1) << 2 | (base >> 3 & 1);
@@ -520,6 +552,115 @@ impl X64 {
         }
     }
 
+    /// [`X64::enc`] with the memory operand `[b + x + o]`.
+    #[allow(clippy::too_many_arguments, reason = "the parts of an encoding")]
+    fn enc_index(&mut self, prefix: Option<u8>, wide: bool, low8: bool, op: &[u8], reg: u8, (b, x, o): (u8, u8, i32)) {
+        self.ops.extend(prefix);
+        let rex = 0x40 | u8::from(wide) << 3 | (reg >> 3 & 1) << 2 | (x >> 3 & 1) << 1 | (b >> 3 & 1);
+        if rex != 0x40 || (low8 && (4..8).contains(&reg)) {
+            self.ops.push(rex);
+        }
+        self.ops.extend(op.iter().copied());
+        let short = i8::try_from(o);
+        let form = match short {
+            Ok(0) if b & 7 != 5 => 0,
+            Ok(_) => 1,
+            Err(_) => 2,
+        };
+        self.ops.push(form << 6 | (reg & 7) << 3 | 4);
+        self.ops.push((x & 7) << 3 | (b & 7));
+        match (form, short) {
+            (0, _) => {}
+            (_, Ok(o)) => self.ops.push_i8(o),
+            (_, Err(_)) => self.ops.push_i32(o),
+        }
+    }
+
+    /// The operand [`X64::ptr`] moved by `off` bytes.
+    fn ptr_at(&self, off: i32) -> Loc {
+        match self.ptr {
+            Loc::M(b, o) => Loc::M(b, o + off),
+            Loc::X(b, x, o) => Loc::X(b, x, o + off),
+            l => l,
+        }
+    }
+
+    /// `edx = addr - window.base`, then jump to the returned label's code unless that is an aligned
+    /// address in the window. `addr` may be a sum in `S(1)`.
+    fn window_test(&mut self, w: Window, width: u8, addr: Loc) -> Label {
+        let at = self.label();
+        match addr {
+            Loc::R(r) => self.enc(None, false, false, false, &[0x8D], RDX, Loc::M(r, w.base.wrapping_neg() as i32)),
+            a => {
+                self.ld(RDX, a);
+                self.arith_imm(false, Arith::Sub, Loc::R(RDX), w.base as i32);
+            }
+        }
+        let outside = !(w.len - 1) | u32::from(width - 1);
+        x64!(self.ops
+            ; test edx, outside as i32
+            ; jnz =>at
+        );
+        at
+    }
+
+    /// Jump to `at` when the 1 MiB chunk of the window at offset edx holds compiled code.
+    fn window_code_test(&mut self, at: Label) {
+        x64!(self.ops
+            ; mov eax, edx
+            ; shr eax, 20
+            ; cmp BYTE [Rq(CTX) + rax + CTX_WINDOW_CODE], 0
+            ; jne =>at
+        );
+    }
+
+    /// The lookup of the address in ecx in the maps (see [`Emit::access`]): its host address in rdx,
+    /// or a jump to `miss`. Uses rax.
+    fn map_check(&mut self, width: u8, write: bool, miss: Label) {
+        if write {
+            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 20
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+        } else {
+            self.ld64(RDX, Loc::M(CTX, CTX_RAM_MAP));
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 24
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+        }
+        let code = if write { RAM_MAP_CODE } else { 0 };
+        let mask = RAM_MAP_INVALID | code | u64::from(width - 1);
+        x64!(self.ops
+            ; add rdx, rcx
+            ; mov rax, QWORD mask as i64
+            ; test rdx, rax
+        );
+        if write {
+            let (at, back) = (self.label(), self.label());
+            x64!(self.ops ; jnz =>at);
+            self.bind(back);
+            self.code_checks.push(CodeCheck { at, back, miss, width });
+        } else {
+            x64!(self.ops ; jnz =>miss);
+        }
+    }
+
+    /// The out-of-line part of a check in the window (see [`WindowMiss`]).
+    fn window_miss(&mut self, m: &WindowMiss) {
+        self.bind(m.at);
+        let base = self.window.map_or(0, |w| w.base);
+        x64!(self.ops ; lea ecx, [rdx + base as i32]);
+        self.map_check(m.width, m.write, m.miss);
+        x64!(self.ops
+            ; sub rdx, Rq(WINDOW)
+            ; jmp =>m.back
+        );
+    }
+
     /// `rm = rm op imm` (or `cmp rm, imm`), 32-bit or `wide` (the constant sign-extended).
     fn arith_imm(&mut self, wide: bool, op: Arith, rm: Loc, imm: i32) {
         if let Ok(v) = i8::try_from(imm) {
@@ -543,6 +684,7 @@ impl X64 {
     fn arith_mem(&mut self, op: Arith, b: u8, o: i32, s: Loc) {
         match s {
             Loc::R(x) => self.enc(None, false, false, false, &[(op as u8) << 3 | 1], x, Loc::M(b, o)),
+            Loc::X(..) => self.fail("indexed source of a memory destination".to_owned()),
             Loc::I(v) => self.arith_imm(false, op, Loc::M(b, o), v as i32),
             Loc::M(..) => self.fail("memory source of a memory destination".to_owned()),
         }
@@ -636,6 +778,7 @@ impl X64 {
                 Loc::R(x) => x64!(self.ops ; imul Rd(r), Rd(x)),
                 Loc::M(b, o) => x64!(self.ops ; imul Rd(r), DWORD [Rq(b) + o]),
                 Loc::I(v) => x64!(self.ops ; imul Rd(r), Rd(r), v as i32),
+                Loc::X(..) => self.fail("indexed factor".to_owned()),
             },
             Alu::Shl | Alu::Shr | Alu::Sar | Alu::Ror => self.fail("shift through op_reg".to_owned()),
         }
@@ -1014,6 +1157,60 @@ impl X64 {
         x64!(self.ops ; call QWORD [Rq(CTX) + CTX_HELPER]);
     }
 
+    /// The check of `range` off the register at `b` in the maps (see [`Emit::check_range`]): the host
+    /// address of the register's value in rdx, or a jump to `miss`.
+    fn range_map_check(&mut self, b: Loc, range: Range, miss: Label) {
+        // The lowest address of the range in ecx (zero-extended), the map entry's index in rax,
+        // the pointer in rdx.
+        self.ld(RCX, b);
+        if range.min_off != 0 {
+            self.arith_imm(false, Arith::Add, Loc::R(RCX), range.min_off);
+        }
+        let chunk_mask: i32 = if range.write {
+            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 20
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+            0x000F_FFFF
+        } else {
+            self.ld64(RDX, Loc::M(CTX, CTX_RAM_MAP));
+            x64!(self.ops
+                ; mov eax, ecx
+                ; shr eax, 24
+                ; mov rdx, QWORD [rdx + rax * 8]
+            );
+            0x00FF_FFFF
+        };
+        let code = if range.write { RAM_MAP_CODE } else { 0 };
+        let mask = RAM_MAP_INVALID | code | u64::from(range.align - 1);
+        x64!(self.ops
+            ; add rdx, rcx
+            ; mov rax, QWORD mask as i64
+            ; test rdx, rax
+        );
+        if range.write {
+            let (at, back) = (self.label(), self.label());
+            x64!(self.ops ; jnz =>at);
+            self.bind(back);
+            self.range_checks.push(RangeCheck { at, back, miss, base: b, range });
+        } else {
+            x64!(self.ops ; jnz =>miss);
+        }
+        if range.span > 0 {
+            // The range ends in the chunk it starts in.
+            x64!(self.ops
+                ; and ecx, chunk_mask
+                ; cmp ecx, chunk_mask - range.span as i32
+                ; ja =>miss
+            );
+        }
+        if range.min_off != 0 {
+            self.arith_imm(true, Arith::Sub, Loc::R(RDX), range.min_off);
+        }
+    }
+
     /// The out-of-line part of a range check that writes (see [`RangeCheck`]): the pages of `base +
     /// w_lo` and `base + w_hi` in `code_bits`, as [`X64::code_check`] reads them.
     fn range_check(&mut self, c: &RangeCheck) {
@@ -1093,7 +1290,7 @@ impl X64 {
     /// The entry stub (see `stubs`): a `BlockFn` that saves the callee-saved registers, loads the
     /// pinned state, calls `ctx.entry`, stores the pinned state back and returns 0.
     pub(crate) fn entry_stub() -> Result<Vec<u8>, String> {
-        let mut e = Self::new();
+        let mut e = Self::new(None);
         x64!(e.ops
             ; push rbx
             ; push rbp
@@ -1105,7 +1302,7 @@ impl X64 {
             ; mov Rq(CTX), rdi
             ; mov Rq(CPU), QWORD [Rq(CTX) + CTX_CPU]
             ; add Rq(CPU), CPU_BIAS
-            ; mov Rq(RAM_MAP), QWORD [Rq(CTX) + CTX_RAM_MAP]
+            ; mov Rq(WINDOW), QWORD [Rq(CTX) + CTX_WINDOW]
         );
         e.load_counters();
         e.load_guest(RAX);
@@ -1165,6 +1362,29 @@ impl Emit for X64 {
         };
         self.cmpq(Loc::R(r), Loc::M(CTX, off));
         self.branch_on(Ok(c), l);
+    }
+
+    fn branch_bits(&mut self, base: V, off: i32, bits: u8, l: Label) {
+        if let Some(b) = self.reg64(base) {
+            self.enc(None, false, false, false, &[0xF6], 0, Loc::M(b, off));
+            self.ops.push(bits);
+            self.branch_on(Ok(Cond::Ne), l);
+        }
+    }
+
+    fn branch_word(&mut self, width: u8, base: V, off: i32, k: u32, equal: bool, l: Label) {
+        let Some(b) = self.reg64(base) else { return };
+        let m = Loc::M(b, off);
+        match (width, i32::try_from(k)) {
+            (1, Ok(k)) => {
+                self.enc(None, false, false, false, &[0x80], Arith::Cmp as u8, m);
+                self.ops.push(k as u8);
+            }
+            (4, _) => self.arith_imm(false, Arith::Cmp, m, k as i32),
+            (8, Ok(k)) => self.arith_imm(true, Arith::Cmp, m, k),
+            _ => return self.fail(format!("compare of {width} bytes with {k:#x}")),
+        }
+        self.branch_on(Ok(if equal { Cond::Eq } else { Cond::Ne }), l);
     }
 
     fn mov(&mut self, dst: V, src: V) {
@@ -1248,7 +1468,7 @@ impl Emit for X64 {
             (true, Loc::M(mb, mo)) => x64!(self.ops ; imul DWORD [Rq(mb) + mo]),
             (false, Loc::R(x)) => x64!(self.ops ; mul Rd(x)),
             (false, Loc::M(mb, mo)) => x64!(self.ops ; mul DWORD [Rq(mb) + mo]),
-            (_, Loc::I(_)) => unreachable!("the constant is in ecx"),
+            (_, Loc::I(_) | Loc::X(..)) => unreachable!("a constant is in ecx, and guest state is not indexed"),
         }
         x64!(self.ops ; mov ecx, edx);
     }
@@ -1354,7 +1574,7 @@ impl Emit for X64 {
         match self.loc(src) {
             Loc::R(r) => x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], Rb(r)),
             Loc::I(v) => x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], v as i8),
-            s @ Loc::M(..) => {
+            s @ (Loc::M(..) | Loc::X(..)) => {
                 self.push(RAX);
                 self.ld(RAX, s.shifted(8));
                 x64!(self.ops ; mov BYTE [Rq(CPU) + off - CPU_BIAS], al);
@@ -1373,7 +1593,7 @@ impl Emit for X64 {
             (FLoc::X(x), Loc::R(r)) => x64!(self.ops ; movd Rd(r), Rx(x)),
             (FLoc::X(x), Loc::M(b, o)) => x64!(self.ops ; movd DWORD [Rq(b) + o], Rx(x)),
             (FLoc::M(o), d) => self.mov_loc(d, Loc::M(CPU, o)),
-            (FLoc::X(_), Loc::I(_)) => {}
+            (FLoc::X(_), Loc::I(_) | Loc::X(..)) => {}
         }
     }
 
@@ -1383,11 +1603,15 @@ impl Emit for X64 {
             (FLoc::X(x), Loc::R(r)) => x64!(self.ops ; movd Rx(x), Rd(r)),
             (FLoc::X(x), Loc::M(b, o)) => x64!(self.ops ; movd Rx(x), DWORD [Rq(b) + o]),
             (FLoc::X(x), Loc::I(0)) => x64!(self.ops ; xorps Rx(x), Rx(x)),
+            (FLoc::X(x), Loc::I(v)) if v == 1.0f32.to_bits() => {
+                self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], x, Loc::M(CTX, CTX_ONE));
+            }
             (FLoc::X(x), Loc::I(v)) => {
                 self.push(RAX);
                 x64!(self.ops ; mov eax, v as i32 ; movd Rx(x), eax);
                 self.pop(RAX);
             }
+            (FLoc::X(_), Loc::X(..)) => self.fail("indexed source of FRn".to_owned()),
             (FLoc::M(o), s) => self.mov_loc(Loc::M(CPU, o), s),
         }
     }
@@ -1400,11 +1624,11 @@ impl Emit for X64 {
 
     fn fr_word_load(&mut self, bank: usize, n: u8, off: i32) {
         match self.floc_of(bank as u8, n) {
-            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], x, Loc::M(RDX, off)),
-            FLoc::M(o) => x64!(self.ops
-                ; mov eax, DWORD [rdx + off]
-                ; mov DWORD [Rq(CPU) + o], eax
-            ),
+            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], x, self.ptr_at(off)),
+            FLoc::M(o) => {
+                self.ld(RAX, self.ptr_at(off));
+                self.st(Loc::M(CPU, o), RAX);
+            }
         }
     }
 
@@ -1415,11 +1639,11 @@ impl Emit for X64 {
 
     fn fr_word_store(&mut self, bank: usize, n: u8, off: i32) {
         match self.floc_of(bank as u8, n) {
-            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x11], x, Loc::M(RDX, off)),
-            FLoc::M(o) => x64!(self.ops
-                ; mov eax, DWORD [Rq(CPU) + o]
-                ; mov DWORD [rdx + off], eax
-            ),
+            FLoc::X(x) => self.enc(Some(0xF3), false, false, false, &[0x0F, 0x11], x, self.ptr_at(off)),
+            FLoc::M(o) => {
+                self.ld(RAX, Loc::M(CPU, o));
+                self.st(self.ptr_at(off), RAX);
+            }
         }
     }
 
@@ -1522,7 +1746,7 @@ impl Emit for X64 {
         match self.loc(V::G(Gr::Fpul)) {
             Loc::R(r) => x64!(self.ops ; cvtsi2ss xmm0, Rd(r)),
             Loc::M(b, o) => x64!(self.ops ; cvtsi2ss xmm0, DWORD [Rq(b) + o]),
-            Loc::I(_) => self.fail("constant FPUL".to_owned()),
+            Loc::I(_) | Loc::X(..) => self.fail("FPUL is in a register or `Cpu`".to_owned()),
         }
         self.fst(f, 0);
     }
@@ -1739,40 +1963,23 @@ impl Emit for X64 {
             self.fail(format!("access of {width} bytes"));
             return;
         }
-        // The zero-extended address in rcx (a 32-bit move extends it, and one already in `S(1)` is
-        // zero-extended by the method's contract; the out-of-line page check uses it too), the map
-        // entry's index in rax, the pointer in rdx.
         let a = self.loc(addr);
-        self.ld(RCX, a);
-        if write {
-            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
-            x64!(self.ops
-                ; mov eax, ecx
-                ; shr eax, 20
-                ; mov rdx, QWORD [rdx + rax * 8]
-            );
-        } else {
-            x64!(self.ops
-                ; mov eax, ecx
-                ; shr eax, 24
-                ; mov rdx, QWORD [Rq(RAM_MAP) + rax * 8]
-            );
-        }
-        let code = if write { RAM_MAP_CODE } else { 0 };
-        let mask = RAM_MAP_INVALID | code | u64::from(width - 1);
-        x64!(self.ops
-            ; add rdx, rcx
-            ; mov rax, QWORD mask as i64
-            ; test rdx, rax
-        );
-        if write {
-            let (at, back) = (self.label(), self.label());
-            x64!(self.ops ; jnz =>at);
+        if let Some(w) = self.window {
+            let at = self.window_test(w, width, a);
+            if write {
+                self.window_code_test(at);
+            }
+            let back = self.label();
             self.bind(back);
-            self.code_checks.push(CodeCheck { at, back, miss, width });
-        } else {
-            x64!(self.ops ; jnz =>miss);
+            self.window_misses.push(WindowMiss { at, back, miss, width, write });
+            self.ptr = Loc::X(WINDOW, RDX, 0);
+            return;
         }
+        // The zero-extended address in rcx (a 32-bit move extends it, and one already in `S(1)` is
+        // zero-extended by the method's contract; the out-of-line page check uses it too).
+        self.ld(RCX, a);
+        self.map_check(width, write, miss);
+        self.ptr = Loc::M(RDX, 0);
     }
 
     fn access_const(&mut self, width: u8, write: bool, addr: u32, known: bool, miss: Label) {
@@ -1780,7 +1987,21 @@ impl Emit for X64 {
             self.fail(format!("constant access of {width} bytes at {addr:#x} is misaligned"));
             return;
         }
-        x64!(self.ops ; mov rdx, QWORD [Rq(RAM_MAP) + (addr >> 24) as i32 * 8]);
+        if let Some(off) = self.window.and_then(|w| addr.checked_sub(w.base).filter(|&off| off < w.len)) {
+            if write {
+                let page = (addr & 0x1FFF_FFFF) >> 12;
+                x64!(self.ops
+                    ; mov rax, QWORD [Rq(CTX) + CTX_CODE_BITS]
+                    ; test BYTE [rax + (page >> 3) as i32], (1u8 << (page & 7)) as i8
+                    ; jnz =>miss
+                );
+            }
+            self.ptr = Loc::M(WINDOW, off as i32);
+            return;
+        }
+        self.ptr = Loc::M(RDX, 0);
+        self.ld64(RDX, Loc::M(CTX, CTX_RAM_MAP));
+        x64!(self.ops ; mov rdx, QWORD [rdx + (addr >> 24) as i32 * 8]);
         if !known {
             x64!(self.ops
                 ; test rdx, rdx
@@ -1813,66 +2034,51 @@ impl Emit for X64 {
             self.fail(format!("range base {base:?}"));
             return;
         }
-        // The lowest address of the range in ecx (zero-extended), the map entry's index in rax,
-        // the pointer in rdx.
-        self.ld(RCX, b);
-        if range.min_off != 0 {
-            self.arith_imm(false, Arith::Add, Loc::R(RCX), range.min_off);
-        }
-        let chunk_mask: i32 = if range.write {
-            self.ld64(RDX, Loc::M(CTX, CTX_WRITE_MAP));
-            x64!(self.ops
-                ; mov eax, ecx
-                ; shr eax, 20
-                ; mov rdx, QWORD [rdx + rax * 8]
-            );
-            0x000F_FFFF
-        } else {
-            x64!(self.ops
-                ; mov eax, ecx
-                ; shr eax, 24
-                ; mov rdx, QWORD [Rq(RAM_MAP) + rax * 8]
-            );
-            0x00FF_FFFF
-        };
-        let code = if range.write { RAM_MAP_CODE } else { 0 };
-        let mask = RAM_MAP_INVALID | code | u64::from(range.align - 1);
-        x64!(self.ops
-            ; add rdx, rcx
-            ; mov rax, QWORD mask as i64
-            ; test rdx, rax
-        );
-        if range.write {
+        self.ptr = Loc::M(RDX, 0);
+        let origin = Loc::M(RSP, SLOTS + 8 * i32::from(slot));
+        if let Some(w) = self.window {
+            // The offset of the lowest address in edx; the range ends in the window too.
             let (at, back) = (self.label(), self.label());
-            x64!(self.ops ; jnz =>at);
-            self.bind(back);
-            self.range_checks.push(RangeCheck { at, back, miss, base: b, range });
-        } else {
-            x64!(self.ops ; jnz =>miss);
-        }
-        if range.span > 0 {
-            // The range ends in the chunk it starts in.
+            self.ld(RDX, b);
+            self.arith_imm(false, Arith::Add, Loc::R(RDX), range.min_off.wrapping_sub(w.base as i32));
             x64!(self.ops
-                ; and ecx, chunk_mask
-                ; cmp ecx, chunk_mask - range.span as i32
-                ; ja =>miss
+                ; cmp edx, (w.len - 1 - range.span) as i32
+                ; ja =>at
             );
+            if range.align > 1 {
+                x64!(self.ops
+                    ; test dl, (range.align - 1) as i8
+                    ; jnz =>miss
+                );
+            }
+            if range.write {
+                self.window_code_test(at);
+                if range.span > 0 {
+                    x64!(self.ops
+                        ; lea eax, [rdx + range.span as i32]
+                        ; shr eax, 20
+                        ; cmp BYTE [Rq(CTX) + rax + CTX_WINDOW_CODE], 0
+                        ; jne =>at
+                    );
+                }
+            }
+            self.enc(None, true, false, false, &[0x8D], RDX, Loc::X(WINDOW, RDX, -range.min_off));
+            self.bind(back);
+            self.mov_loc64(origin, Loc::R(RDX));
+            self.range_misses.push(RangeCheck { at, back, miss, base: b, range });
+            return;
         }
-        if range.min_off != 0 {
-            self.arith_imm(true, Arith::Sub, Loc::R(RDX), range.min_off);
-        }
-        self.mov_loc64(Loc::M(RSP, SLOTS + 8 * i32::from(slot)), Loc::R(RDX));
+        self.range_map_check(b, range, miss);
+        self.mov_loc64(origin, Loc::R(RDX));
     }
 
     fn slot_ptr(&mut self, slot: u8, off: i32) {
         self.ld64(RDX, Loc::M(RSP, SLOTS + 8 * i32::from(slot)));
-        self.ptr_add(off);
+        self.ptr = Loc::M(RDX, off);
     }
 
     fn ptr_add(&mut self, off: i32) {
-        if off != 0 {
-            self.arith_imm(true, Arith::Add, Loc::R(RDX), off);
-        }
+        self.ptr = self.ptr_at(off);
     }
 
     fn load_ptr(&mut self, width: u8, signed: bool, dst: V) {
@@ -1883,11 +2089,11 @@ impl Emit for X64 {
         }
         let r = if let Loc::R(r) = d { r } else { RAX };
         match (width, signed) {
-            (1, true) => self.ext(Un::ExtsB, r, Loc::M(RDX, 0)),
-            (1, false) => self.ext(Un::ExtuB, r, Loc::M(RDX, 0)),
-            (2, true) => self.ext(Un::ExtsW, r, Loc::M(RDX, 0)),
-            (2, false) => self.ext(Un::ExtuW, r, Loc::M(RDX, 0)),
-            (4, _) => self.ld(r, Loc::M(RDX, 0)),
+            (1, true) => self.ext(Un::ExtsB, r, self.ptr),
+            (1, false) => self.ext(Un::ExtuB, r, self.ptr),
+            (2, true) => self.ext(Un::ExtsW, r, self.ptr),
+            (2, false) => self.ext(Un::ExtuW, r, self.ptr),
+            (4, _) => self.ld(r, self.ptr),
             _ => self.fail(format!("load of {width} bytes")),
         }
         if d != Loc::R(r) {
@@ -1907,13 +2113,23 @@ impl Emit for X64 {
             }
             s => s,
         };
+        let p = self.ptr;
         match (width, s) {
-            (1, Loc::R(r)) => self.enc(None, false, true, false, &[0x88], r, Loc::M(RDX, 0)),
-            (2, Loc::R(r)) => self.enc(Some(0x66), false, false, false, &[0x89], r, Loc::M(RDX, 0)),
-            (4, Loc::R(r)) => self.st(Loc::M(RDX, 0), r),
-            (1, Loc::I(v)) => x64!(self.ops ; mov BYTE [rdx], v as i8),
-            (2, Loc::I(v)) => x64!(self.ops ; mov WORD [rdx], v as i16),
-            (4, Loc::I(v)) => x64!(self.ops ; mov DWORD [rdx], v as i32),
+            (1, Loc::R(r)) => self.enc(None, false, true, false, &[0x88], r, p),
+            (2, Loc::R(r)) => self.enc(Some(0x66), false, false, false, &[0x89], r, p),
+            (4, Loc::R(r)) => self.st(p, r),
+            (1, Loc::I(v)) => {
+                self.enc(None, false, false, false, &[0xC6], 0, p);
+                self.ops.push(v as u8);
+            }
+            (2, Loc::I(v)) => {
+                self.enc(Some(0x66), false, false, false, &[0xC7], 0, p);
+                self.ops.extend((v as u16).to_le_bytes());
+            }
+            (4, Loc::I(v)) => {
+                self.enc(None, false, false, false, &[0xC7], 0, p);
+                self.ops.push_i32(v as i32);
+            }
             _ => self.fail(format!("store of {width} bytes from {s:?}")),
         }
     }
@@ -1935,6 +2151,14 @@ impl Emit for X64 {
     }
 
     fn finish(mut self) -> Result<Vec<u8>, String> {
+        for m in std::mem::take(&mut self.window_misses) {
+            self.window_miss(&m);
+        }
+        for m in std::mem::take(&mut self.range_misses) {
+            self.bind(m.at);
+            self.range_map_check(m.base, m.range, m.miss);
+            self.jump(m.back);
+        }
         for c in std::mem::take(&mut self.code_checks) {
             self.code_check(&c);
         }

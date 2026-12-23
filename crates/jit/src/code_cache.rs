@@ -208,6 +208,8 @@ fn layout_offsets() -> Vec<(&'static str, usize)> {
         ("BlockCtx.cpu", offset_of!(BlockCtx, cpu)),
         ("BlockCtx.ram_map", offset_of!(BlockCtx, ram_map)),
         ("BlockCtx.write_map", offset_of!(BlockCtx, write_map)),
+        ("BlockCtx.window", offset_of!(BlockCtx, window)),
+        ("BlockCtx.one", offset_of!(BlockCtx, one)),
         ("BlockCtx.code_bits", offset_of!(BlockCtx, code_bits)),
         ("BlockCtx.cycle_limit", offset_of!(BlockCtx, cycle_limit)),
         ("BlockCtx.step_limit", offset_of!(BlockCtx, step_limit)),
