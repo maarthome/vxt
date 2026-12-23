@@ -133,6 +133,9 @@ pub(crate) fn lowered(op: Op, mode: Mode) -> bool {
         | Op::MuluW
         | Op::Dmuls
         | Op::Dmulu
+        | Op::Div0u
+        | Op::Div0s
+        | Op::Div1
         | Op::LdsMach
         | Op::LdsMacl
         | Op::LdsPr

@@ -123,6 +123,9 @@ const fn is_int_simple(op: Op) -> bool {
             | Op::MuluW
             | Op::Dmuls
             | Op::Dmulu
+            | Op::Div0u
+            | Op::Div0s
+            | Op::Div1
             | Op::LdsMach
             | Op::LdsMacl
             | Op::LdsPr
@@ -536,6 +539,8 @@ impl<H: Copy> AddrTrack<H> {
             | Op::MuluW
             | Op::Dmuls
             | Op::Dmulu
+            | Op::Div0u
+            | Op::Div0s
             | Op::LdsMach
             | Op::LdsMacl
             | Op::LdsPr
@@ -1613,6 +1618,8 @@ pub(crate) fn scan_base_uses(
             | Op::MuluW
             | Op::Dmuls
             | Op::Dmulu
+            | Op::Div0u
+            | Op::Div0s
             | Op::LdsMach
             | Op::LdsMacl
             | Op::LdsPr
@@ -2545,6 +2552,58 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
                 _ => b.ins().ushr_imm_u(v, 16),
             };
             set_reg(b, rc, ni, r);
+        }
+        // Q and M are kept in SR in memory; its T bit there may be stale, as everywhere.
+        Op::Div0u => {
+            let sr = b.ins().load(types::I32, trusted, cpu, cpu_off::SR as i32);
+            let sr = b.ins().band_imm_u(sr, i64::from(!(sr::M | sr::Q)));
+            b.ins().store(trusted, sr, cpu, cpu_off::SR as i32);
+            let zero = b.ins().iconst(types::I32, 0);
+            set_t(b, rc, zero);
+        }
+        Op::Div0s => {
+            let (a, c) = (reg(b, rc, ni), reg(b, rc, mi));
+            let sr = b.ins().load(types::I32, trusted, cpu, cpu_off::SR as i32);
+            let sr = b.ins().band_imm_u(sr, i64::from(!(sr::M | sr::Q)));
+            let q = b.ins().ushr_imm_u(a, 31);
+            let m = b.ins().ushr_imm_u(c, 31);
+            let qs = b.ins().ishl_imm_u(q, i64::from(sr::Q.trailing_zeros()));
+            let ms = b.ins().ishl_imm_u(m, i64::from(sr::M.trailing_zeros()));
+            let sr = b.ins().bor(sr, qs);
+            let sr = b.ins().bor(sr, ms);
+            b.ins().store(trusted, sr, cpu, cpu_off::SR as i32);
+            let t = b.ins().bxor(q, m);
+            set_t(b, rc, t);
+        }
+        // As `Cpu::div1`. `add` is all ones when Q and M differ (Rm is added), else zero.
+        Op::Div1 => {
+            let (a, c) = (reg(b, rc, ni), reg(b, rc, mi));
+            let old_t = t_bit(b, rc);
+            let sr = b.ins().load(types::I32, trusted, cpu, cpu_off::SR as i32);
+            let old_q = b.ins().ushr_imm_u(sr, i64::from(sr::Q.trailing_zeros()));
+            let m = b.ins().ushr_imm_u(sr, i64::from(sr::M.trailing_zeros()));
+            let differ = b.ins().bxor(old_q, m);
+            let differ = b.ins().band_imm_u(differ, 1);
+            let add = b.ins().ineg(differ);
+            let shifted = b.ins().ishl_imm_u(a, 1);
+            let before = b.ins().bor(shifted, old_t);
+            let operand = b.ins().bxor(c, add);
+            let operand = b.ins().isub(operand, add);
+            let r = b.ins().isub(before, operand);
+            let (x, y) = (b.ins().bxor(r, add), b.ins().bxor(before, add));
+            let carry = b.ins().icmp(IntCC::UnsignedGreaterThan, x, y);
+            let carry = b.ins().uextend(types::I32, carry);
+            let sign = b.ins().ushr_imm_u(a, 31);
+            let q_m = b.ins().bxor(carry, sign);
+            let q = b.ins().bxor(q_m, m);
+            let q = b.ins().band_imm_u(q, 1);
+            let q = b.ins().ishl_imm_u(q, i64::from(sr::Q.trailing_zeros()));
+            let sr = b.ins().band_imm_u(sr, i64::from(!sr::Q));
+            let sr = b.ins().bor(sr, q);
+            b.ins().store(trusted, sr, cpu, cpu_off::SR as i32);
+            set_reg(b, rc, ni, r);
+            let t = b.ins().bxor_imm_u(q_m, 1);
+            set_t(b, rc, t);
         }
         Op::MulL => {
             let a = reg(b, rc, ni);

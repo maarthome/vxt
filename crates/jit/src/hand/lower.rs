@@ -17,7 +17,7 @@
 
 use std::mem::offset_of;
 
-use sh4::cpu::jit_layout as cpu_off;
+use sh4::cpu::{jit_layout as cpu_off, sr};
 use sh4::decode::{Op, decode, m, n, s8imm, u8imm};
 
 use super::emit::{Alu, Cond, Emit, Un, V};
@@ -248,6 +248,61 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
             e.mul_wide(op == Op::Dmuls, rn, rm);
             e.store_cpu(MACH, V::S(1));
             e.store_cpu(MACL, V::S(0));
+        }
+        // Q and M are kept in SR in memory; its T bit there may be stale, as everywhere.
+        Op::Div0u => {
+            e.load_cpu(V::S(0), SR);
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(!(sr::M | sr::Q)));
+            e.store_cpu(SR, V::S(0));
+            e.mov(t, V::Imm(0));
+        }
+        Op::Div0s => {
+            const { assert!(sr::M == sr::Q << 1) };
+            e.alu(Alu::Shr, V::S(1), rm, V::Imm(31));
+            e.alu(Alu::Shr, V::S(2), rn, V::Imm(31));
+            e.mov(t, V::S(1));
+            e.alu(Alu::Xor, t, t, V::S(2));
+            e.alu(Alu::Shl, V::S(1), V::S(1), V::Imm(1));
+            e.alu(Alu::Or, V::S(1), V::S(1), V::S(2));
+            e.alu(Alu::Shl, V::S(1), V::S(1), V::Imm(sr::Q.trailing_zeros()));
+            e.load_cpu(V::S(0), SR);
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(!(sr::M | sr::Q)));
+            e.alu(Alu::Or, V::S(0), V::S(0), V::S(1));
+            e.store_cpu(SR, V::S(0));
+        }
+        // As `Cpu::div1`: Rn:T shifted left, then Rm subtracted when Q and M are equal, else added.
+        Op::Div1 => {
+            // S(1): all ones to add, else zero. S(2): what to subtract, Rm or -Rm. S(0): the sign
+            // shifted out.
+            e.load_cpu(V::S(0), SR);
+            e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(1));
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::S(0));
+            e.alu(Alu::Shr, V::S(1), V::S(1), V::Imm(sr::Q.trailing_zeros()));
+            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(1));
+            e.un(Un::Neg, V::S(1), V::S(1));
+            e.alu(Alu::Xor, V::S(2), rm, V::S(1));
+            e.alu(Alu::Sub, V::S(2), V::S(2), V::S(1));
+            e.alu(Alu::Shr, V::S(0), rn, V::Imm(31));
+            e.alu(Alu::Shl, rn, rn, V::Imm(1));
+            e.alu(Alu::Or, rn, rn, t);
+            // The carry or borrow: the result passed the value before, up or down (S(1) flips both
+            // sides of the comparison for an addition).
+            e.mov(t, rn);
+            e.alu(Alu::Xor, t, t, V::S(1));
+            e.alu(Alu::Sub, rn, rn, V::S(2));
+            e.alu(Alu::Xor, V::S(2), rn, V::S(1));
+            e.set_cond(Cond::Ugt, t, V::S(2), t);
+            // T: the carry equals the sign shifted out. Q: M when T, else not M.
+            e.alu(Alu::Xor, t, t, V::S(0));
+            e.load_cpu(V::S(0), SR);
+            e.alu(Alu::Shr, V::S(1), V::S(0), V::Imm(1));
+            e.alu(Alu::Shl, V::S(2), t, V::Imm(sr::Q.trailing_zeros()));
+            e.alu(Alu::Xor, V::S(1), V::S(1), V::S(2));
+            e.alu(Alu::And, V::S(1), V::S(1), V::Imm(sr::Q));
+            e.alu(Alu::And, V::S(0), V::S(0), V::Imm(!sr::Q));
+            e.alu(Alu::Or, V::S(0), V::S(0), V::S(1));
+            e.store_cpu(SR, V::S(0));
+            e.alu(Alu::Xor, t, t, V::Imm(1));
         }
         Op::LdsMach => store_cpu(e, MACH, rn),
         Op::LdsMacl => store_cpu(e, MACL, rn),
