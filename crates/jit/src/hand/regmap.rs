@@ -33,7 +33,7 @@ use sh4::cpu::jit_layout as cpu_off;
 /// Version of the register assignment below and of the fragments' calling convention; part of the
 /// code-cache key. 2: arm64 fragments return through the entry stub's return slot, not x30. 3: the
 /// x86-64 `Cpu` pointer is biased (`x64::CPU_BIAS`).
-pub(crate) const REGMAP_VERSION: u32 = 6;
+pub(crate) const REGMAP_VERSION: u32 = 7;
 
 /// A guest integer register: R0–R15 of the visible bank, the T bit (always 0 or 1 in its home), PR or
 /// FPUL.

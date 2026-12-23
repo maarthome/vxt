@@ -154,6 +154,20 @@ enum Cold {
     /// Store `st` (the state before the step at `pc`) and `cpu.pc = pc`, run that step on the
     /// helper and leave the run, whatever the helper returns.
     Helper { at: Label, st: St, pc: u32, spot: Option<Spot> },
+    /// The way out of a unit with the PC of `st`, under `key`: the region edge if there is one, then the
+    /// chain.
+    Way { at: Label, st: St, key: Key, edge: Option<Edge>, exit: usize, spot: Option<Spot> },
+}
+
+/// A region edge to come.
+#[derive(Clone, Copy, Debug)]
+struct Edge {
+    /// The unit it goes to.
+    to: usize,
+    /// The PC it needs, when that is known at run time only.
+    pc: Option<u32>,
+    /// Its counter site.
+    site: usize,
 }
 
 /// The state of one emission of a region.
@@ -285,6 +299,18 @@ fn generate(
     let mut helpers = false;
     for cold in std::mem::take(&mut g.cold) {
         match cold {
+            Cold::Way { at, mut st, key, edge, exit, spot } => {
+                g.e.bind(at);
+                g.e.set_fr_bank(bank_of(key));
+                g.e.set_places(spot);
+                if let Some(edge) = edge {
+                    let fail = g.e.label();
+                    g.settle_counts(&mut st);
+                    g.edge(edge, st, fail, None);
+                    g.e.bind(fail);
+                }
+                g.leave_chain(st, key, exit);
+            }
             Cold::Exit { at, mut st, spot } => {
                 if matches!(st.meta, Meta::Head { .. }) {
                     g.fail("an exit from a unit head before its first step".to_owned());
@@ -600,6 +626,8 @@ impl Gen<'_> {
         let cur = unit.end;
         let last = steps[len - 1];
         let loop_head = unit_loop_head(unit);
+        // The unit whose code follows.
+        let after = (!copy && u + 1 < region.units.len()).then_some(u + 1);
         self.forget();
         for (i, &step) in steps.iter().enumerate().skip(from) {
             if loop_head == Some(i) {
@@ -632,7 +660,7 @@ impl Gen<'_> {
                 && let Some(Plan::Branch { op: br @ (Op::Bt | Op::Bf | Op::BtS | Op::BfS), slot }) =
                     hand_plan(step, key)
             {
-                self.conditional_end(st, u, step, key, br, slot);
+                self.conditional_end(st, u, step, key, br, slot, after);
                 return;
             } else if i + 1 == len && !step.delayed && op == Op::LdcSr && Mode::of(key).md {
                 self.ldc_sr_fast(&mut st, step, u, i);
@@ -660,7 +688,7 @@ impl Gen<'_> {
             let changed = self.exit_to(st);
             self.e.branch(Cond::Ne, V::S(0), V::Imm(same), changed);
         }
-        self.finish_unit_exit(st, u, cur);
+        self.finish_unit_exit(st, u, cur, after);
     }
 
     /// The exact-timing check before a step after a unit's first: leave with `st` when the step's
@@ -735,6 +763,18 @@ impl Gen<'_> {
         self.forget();
     }
 
+    /// Jump to `l` when the branch `op` (BT or BF) is taken.
+    fn if_taken(&mut self, op: Op, l: Label) {
+        self.e.branch(if op == Op::Bt { Cond::Ne } else { Cond::Eq }, V::G(Gr::T), V::Imm(0), l);
+    }
+
+    /// The label of a [`Cold::Way`] out of the unit from here.
+    fn way_out(&mut self, st: St, key: Key, edge: Option<Edge>) -> Label {
+        let (at, exit) = (self.e.label(), self.site(SITE_EXIT));
+        self.cold.push(Cold::Way { at, st, key, edge, exit, spot: self.e.places() });
+        at
+    }
+
     /// Jump to `l` when the branch `op` (BT, BF, BT/S or BF/S) is not taken.
     fn unless_taken(&mut self, op: Op, l: Label) {
         let c = if matches!(op, Op::Bt | Op::BtS) { Cond::Eq } else { Cond::Ne };
@@ -745,27 +785,31 @@ impl Gen<'_> {
     /// when the target is a unit of the region, otherwise the run chains or leaves under `key`. Not
     /// taken, the unit goes on.
     fn side_branch(&mut self, st: &mut St, step: StepInfo, op: Op, key: Key) {
-        let cont = self.e.label();
-        let spot = self.e.places();
-        self.unless_taken(op, cont);
         let target = branch_target(step.pc, step.raw, false);
-        let mut taken =
+        let taken =
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc });
-        if let Some(t) = self.region.target(target, key) {
-            self.settle_counts(&mut taken);
-            let fail = self.e.label();
-            self.edge(t, None, taken, fail);
-            self.e.bind(fail);
-        }
-        self.leave_chain(taken, key);
-        self.e.bind(cont);
-        self.e.set_places(spot);
+        // Most of these branches leave a path that was seen to go on: the way out is placed with the
+        // rest of the code that seldom runs.
+        let edge = self.region.target(target, key).map(|to| Edge { to, pc: None, site: self.site(SITE_EDGE) });
+        let at = self.way_out(taken, key, edge);
+        self.if_taken(op, at);
         *st = st.then(1, straight(step.pc));
     }
 
     /// A conditional branch (BT, BF, BT/S, BF/S) at the end of unit `u`: both sides have a PC known
     /// at compile time, and each goes on to the loop-back, region edge and chain tests of the end.
-    fn conditional_end(&mut self, st: St, u: usize, step: StepInfo, key: Key, op: Op, slot: Option<Op>) {
+    /// `after` is the unit placed next, if any.
+    #[allow(clippy::too_many_arguments, reason = "the step and its context, one value each")]
+    fn conditional_end(
+        &mut self,
+        st: St,
+        u: usize,
+        step: StepInfo,
+        key: Key,
+        op: Op,
+        slot: Option<Op>,
+        after: Option<usize>,
+    ) {
         let not_taken = self.e.label();
         let i = self.region.units[u].steps.len() - 1;
         self.need(u, i, inline_op(op, step.raw, key));
@@ -793,16 +837,16 @@ impl Gen<'_> {
         } else {
             st.then(1, Meta::Known { next: Pc::Const(target), cur_pc: step.pc, in_slot: false, last_pc: step.pc })
         };
-        self.finish_unit_exit(taken, u, self.region.units[u].end_taken);
+        self.finish_unit_exit(taken, u, self.region.units[u].end_taken, None);
         self.e.bind(not_taken);
         self.e.set_places(spot);
         self.forget();
-        self.finish_unit_exit(st.then(1, straight(step.pc)), u, self.region.units[u].end);
+        self.finish_unit_exit(st.then(1, straight(step.pc)), u, self.region.units[u].end, after);
     }
 
     /// The end of a path through unit `u` under the key `cur`: the native loop back, the region edges,
-    /// then the chain or the exit. Always ends in a jump.
-    fn finish_unit_exit(&mut self, mut st: St, u: usize, cur: Key) {
+    /// then the chain or the exit. Ends in a jump, or runs into the unit `after` when that is placed next.
+    fn finish_unit_exit(&mut self, mut st: St, u: usize, cur: Key, after: Option<usize>) {
         let region = self.region;
         let unit = &region.units[u];
         self.e.set_fr_bank(bank_of(cur));
@@ -810,29 +854,37 @@ impl Gen<'_> {
         if let Some(j) = unit_loop_head(unit)
             && (const_pc.is_none() || const_pc == Some(unit.steps[j].pc))
         {
+            if let Some(pc) = const_pc {
+                // Only a used-up budget or a stop goes on.
+                let edge = region.target(pc, cur).map(|to| Edge { to, pc: None, site: self.site(SITE_EDGE) });
+                let no_loop = self.way_out(st, cur, edge);
+                return self.loop_back(st, u, unit.steps[j].pc, no_loop);
+            }
             let no_loop = self.e.label();
             self.loop_back(st, u, unit.steps[j].pc, no_loop);
             self.e.bind(no_loop);
         }
         if let Some(pc) = const_pc {
-            if let Some(t) = region.target(pc, cur) {
+            if let Some(to) = region.target(pc, cur) {
                 self.settle_counts(&mut st);
-                let fail = self.e.label();
-                self.edge(t, None, st, fail);
-                self.e.bind(fail);
+                let edge = Edge { to, pc: None, site: self.site(SITE_EDGE) };
+                let fail = self.way_out(st, cur, None);
+                return self.edge(edge, st, fail, after);
             }
         } else {
             for pc in region.end_candidates(u) {
-                let Some(t) = region.target(pc, cur) else {
+                let Some(to) = region.target(pc, cur) else {
                     continue;
                 };
                 self.settle_counts(&mut st);
                 let fail = self.e.label();
-                self.edge(t, Some(pc), st, fail);
+                let edge = Edge { to, pc: Some(pc), site: self.site(SITE_EDGE) };
+                self.edge(edge, st, fail, None);
                 self.e.bind(fail);
             }
         }
-        self.leave_chain(st, cur);
+        let exit = self.site(SITE_EXIT);
+        self.leave_chain(st, cur, exit);
     }
 
     /// The native loop test at the end of unit `u`: when the CPU's PC is `target` (the start of the
@@ -864,36 +916,36 @@ impl Gen<'_> {
         self.e.set_places(spot);
     }
 
-    /// The test of a region edge to unit `t` from `st` (its counts settled): when `pc` is given the
+    /// The test of the region edge to unit `to` from `st`: when `pc` is given the
     /// CPU's PC (in memory) must be it, and the unit must fit the budgets of the run. Taken, store
     /// what the head needs of `st` (see [`Meta::Head`]: `last_pc` when the head's first step may run
     /// on the helper, nothing else) and jump to the unit's head; otherwise jump to `fail`, where
-    /// `st` is as it was. Region edges have no stop test.
-    fn edge(&mut self, t: usize, pc: Option<u32>, mut st: St, fail: Label) {
-        let site = self.site(SITE_EDGE);
+    /// `st` (its counts settled) is as it was. Region edges have no stop test. `after` is the unit placed
+    /// next, which needs no jump.
+    fn edge(&mut self, Edge { to, pc, site }: Edge, st: St, fail: Label, after: Option<usize>) {
         if let Some(pc) = pc {
             self.e.load_cpu(V::S(0), PC);
             self.e.branch(Cond::Ne, V::S(0), V::Imm(pc), fail);
         }
         self.cycles_fit(self.margin, fail);
         self.bump(site);
-        self.settle_counts(&mut st);
         match st.meta {
-            Meta::Known { last_pc, .. } if self.head_reads[t] => self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc)),
+            Meta::Known { last_pc, .. } if self.head_reads[to] => self.e.store_ctx(CTX_LAST_PC, V::Imm(last_pc)),
             Meta::Head { .. } => self.fail("a region edge from a unit head before its first step".to_owned()),
             _ => {}
         }
         let spot = self.e.places();
         self.e.go_home();
-        self.e.jump(self.heads[t]);
+        if after != Some(to) {
+            self.e.jump(self.heads[to]);
+        }
         self.e.set_places(spot);
     }
 
     /// Leave the unit for the CPU's PC under `key`: store the run state, chain to the linked block
-    /// when the budgets allow, otherwise store the rest and leave the run.
-    fn leave_chain(&mut self, mut st: St, key: Key) {
+    /// when the budgets allow, otherwise store the rest and leave the run. `site` is its counter site.
+    fn leave_chain(&mut self, mut st: St, key: Key, site: usize) {
         self.store_state(&mut st, false);
-        let site = self.site(SITE_EXIT);
         self.bump(site);
         self.e.go_home();
         let no_chain = self.e.label();
