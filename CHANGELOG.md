@@ -2,7 +2,7 @@
 
 Each release's notes. The section of a version also goes into its GitHub release.
 
-## 0.3.0-beta.1
+## 0.3.0
 
 ### Changed
 
