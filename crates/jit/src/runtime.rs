@@ -750,7 +750,13 @@ fn resume<H: JitHost>(ctx: &mut BlockCtx, clk: &mut Clock, cpu: &Cpu, host: &mut
         let Some(budget) = host.resume(cpu, now) else {
             return false;
         };
-        ctx.cycle_limit = (budget.limit - clk.start_cycles).min(steps_as_cycles(ctx.step_limit));
+        // The steps left, counted from here: a step may take more than one cycle, so the run may have
+        // met the old limit with most of its steps still to go.
+        let steps = ctx.cycles.saturating_add(steps_as_cycles(ctx.step_limit.saturating_sub(ctx.steps)));
+        ctx.cycle_limit = (budget.limit - clk.start_cycles).min(steps);
+        if ctx.cycles >= ctx.cycle_limit {
+            return false;
+        }
         ctx.irq = budget.irq;
     } else if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < ctx.irq || host.bus().code_pages_dirty() {
         return false;
