@@ -170,19 +170,12 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, mode: Mode, miss: Label
     let w = width(op, mode);
     let (addr, write) = match op {
         Op::FmovLoad | Op::FmovPop => (rm, false),
-        Op::FmovLoadR0 => {
-            e.alu(Alu::Add, V::S(1), r0, rm);
-            (V::S(1), false)
-        }
+        Op::FmovLoadR0 => return e.access_sum(w, false, r0, rm, miss),
         Op::FmovStore => (rn, true),
-        Op::FmovStoreR0 => {
-            e.alu(Alu::Add, V::S(1), r0, rn);
-            (V::S(1), true)
-        }
+        Op::FmovStoreR0 => return e.access_sum(w, true, r0, rn, miss),
         Op::LdsLFpul | Op::LdsLFpscr => (rn, false),
         Op::FmovPush | Op::StsLFpul | Op::StsLFpscr => {
-            e.alu(Alu::Sub, V::S(1), rn, V::Imm(u32::from(w)));
-            (V::S(1), true)
+            return e.access_sum(w, true, rn, V::Imm(u32::from(w).wrapping_neg()), miss);
         }
         _ => unreachable!("{op:?} is not an FPU memory instruction lower_fp emits"),
     };

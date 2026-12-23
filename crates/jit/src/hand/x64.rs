@@ -22,7 +22,7 @@ use dynasmrt::{DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use sh4::cpu::jit_layout as cpu_off;
 
 use super::emit::{
-    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_ONE, CTX_RAM_MAP, CTX_STEPS, CTX_WINDOW, CTX_WINDOW_CODE, CTX_WRITE_MAP, Cond, Emit,
+    Alu, CTX_CODE_BITS, CTX_CPU, CTX_CYCLES, CTX_ENTRY, CTX_HELPER, CTX_NO_SIGN, CTX_ONE, CTX_RAM_MAP, CTX_SIGN, CTX_STEPS, CTX_WINDOW, CTX_WINDOW_CODE, CTX_WRITE_MAP, Cond, Emit,
     FBin, HOIST_SLOTS, Label, Range, Saves, Spot, T_BIT, Un, V, V64, set_test_generic,
 };
 use super::regmap::{CPU, CTX, CYCLES, FPSCR, FPSCR_FR_SHIFT, FR, Gr, Home, RAM_MAP, SCRATCH, SR, STEPS, fr_home, home};
@@ -168,9 +168,6 @@ enum FpFix {
     /// FADD or FMUL: the result in xmm0 becomes the first NaN of `a` (`FRn`) and `b` (`FRm`),
     /// quieted, when either is one.
     FirstNan { at: Label, back: Label, a: FLoc, b: FLoc },
-    /// FMAC: the sum in xmm0 becomes the first NaN of `FR0` (`fr0`, widened again into xmm3), xmm1
-    /// (`FRm`) and xmm2 (`FRn`), when any is one.
-    Fmac { at: Label, back: Label, fr0: FLoc },
 }
 
 /// The out-of-line part of a store's RAM check (see [`Emit::access`]), placed after the fragment:
@@ -226,6 +223,10 @@ pub(crate) struct X64 {
     range_misses: Vec<RangeCheck>,
     /// Where the guest registers are inside a region's unit; `None` for the fixed homes.
     places: Option<Places>,
+    /// The next T goes to the flags alone (see [`Emit::t_to_flags`]).
+    want_flags: bool,
+    /// The condition that is T now, while T is in the flags alone.
+    flags: Option<Cond>,
     err: Option<String>,
     code_checks: Vec<CodeCheck>,
     range_checks: Vec<RangeCheck>,
@@ -242,6 +243,8 @@ impl X64 {
             window_misses: Vec::new(),
             range_misses: Vec::new(),
             places: None,
+            want_flags: false,
+            flags: None,
             err: None,
             code_checks: Vec::new(),
             range_checks: Vec::new(),
@@ -307,6 +310,11 @@ impl X64 {
                 }
                 Act::Move { fp: true, from, to } => x64!(self.ops ; movaps Rx(to), Rx(from)),
                 Act::Move { fp: false, from, to } => self.ld(to, Loc::R(from)),
+                Act::SetT { r, t } => self.ld(r, Loc::I(u32::from(t))),
+                Act::StoreT { t } => {
+                    let (op, k) = if t { (Arith::Or, 1) } else { (Arith::And, -2) };
+                    self.arith_imm(false, op, Loc::M(CPU, SR - CPU_BIAS), k);
+                }
             }
         }
     }
@@ -422,29 +430,6 @@ impl X64 {
                     ; =>quiet
                     ; or eax, 0x0040_0000
                     ; movd xmm0, eax
-                    ; jmp =>back
-                );
-            }
-            FpFix::Fmac { at, back, fr0 } => {
-                let (take3, take1, take2) = (self.label(), self.label(), self.label());
-                self.bind(at);
-                self.fwiden(3, fr0);
-                x64!(self.ops
-                    ; ucomisd xmm3, xmm3
-                    ; jp =>take3
-                    ; ucomisd xmm1, xmm1
-                    ; jp =>take1
-                    ; ucomisd xmm2, xmm2
-                    ; jp =>take2
-                    ; jmp =>back
-                    ; =>take3
-                    ; movapd xmm0, xmm3
-                    ; jmp =>back
-                    ; =>take1
-                    ; movapd xmm0, xmm1
-                    ; jmp =>back
-                    ; =>take2
-                    ; movapd xmm0, xmm2
                     ; jmp =>back
                 );
             }
@@ -585,23 +570,21 @@ impl X64 {
         }
     }
 
-    /// `edx = addr - window.base`, then jump to the returned label's code unless that is an aligned
-    /// address in the window. `addr` may be a sum in `S(1)`.
-    fn window_test(&mut self, w: Window, width: u8, addr: Loc) -> Label {
-        let at = self.label();
-        match addr {
-            Loc::R(r) => self.enc(None, false, false, false, &[0x8D], RDX, Loc::M(r, w.base.wrapping_neg() as i32)),
-            a => {
-                self.ld(RDX, a);
-                self.arith_imm(false, Arith::Sub, Loc::R(RDX), w.base as i32);
-            }
-        }
+    /// The check of an access of `width` bytes at the offset edx from the window's base (see
+    /// [`Emit::access`]): inline for an aligned address in the window.
+    fn window_access(&mut self, w: Window, width: u8, write: bool, miss: Label) {
+        let (at, back) = (self.label(), self.label());
         let outside = !(w.len - 1) | u32::from(width - 1);
         x64!(self.ops
             ; test edx, outside as i32
             ; jnz =>at
         );
-        at
+        if write {
+            self.window_code_test(at);
+        }
+        self.bind(back);
+        self.window_misses.push(WindowMiss { at, back, miss, width, write });
+        self.ptr = Loc::X(WINDOW, RDX, 0);
     }
 
     /// Jump to `at` when the 1 MiB chunk of the window at offset edx holds compiled code.
@@ -1002,6 +985,38 @@ impl X64 {
         self.enc(None, false, false, true, &[0x0F, 0x90 | cc], 0, Loc::R(r));
     }
 
+    /// T (`dst`) is `c` of the flags now: it stays there when asked for, else goes to its home.
+    fn set_flags(&mut self, c: Cond, dst: V) {
+        if std::mem::take(&mut self.want_flags)
+            && let Some(p) = &mut self.places
+        {
+            p.hold_t(true);
+            self.flags = Some(c);
+            return;
+        }
+        let Some(d) = self.dst(dst) else { return };
+        if let Loc::R(r) = d {
+            self.setcc(c, r);
+            x64!(self.ops ; movzx Rd(r), Rb(r));
+        } else {
+            self.push(RAX);
+            self.setcc(c, RAX);
+            x64!(self.ops ; movzx eax, al);
+            self.st(d.shifted(8), RAX);
+            self.pop(RAX);
+        }
+    }
+
+    /// Before an instruction that changes the flags: a T they hold goes to its home.
+    fn save_flags(&mut self) {
+        if let Some(c) = self.flags.take() {
+            if let Some(p) = &mut self.places {
+                p.hold_t(false);
+            }
+            self.set_flags(c, V::G(Gr::T));
+        }
+    }
+
     /// Point `t` at the visible row of `Cpu::fr` (`cpu.fpscr` selects it now).
     fn fr_row(&mut self, t: u8) {
         x64!(self.ops
@@ -1400,6 +1415,12 @@ impl Emit for X64 {
         if let (Loc::I(x), Loc::I(y)) = (a, b) {
             return self.mov_loc(d, Loc::I(op.eval(x, y)));
         }
+        if self.flags.is_some() {
+            if let (Alu::Add, Loc::R(r), Loc::R(x), Loc::I(k)) = (op, d, a, b) {
+                return self.enc(None, false, false, false, &[0x8D], r, Loc::M(x, k as i32));
+            }
+            self.save_flags();
+        }
         if op.shifts() {
             return self.shift(op, d, a, b);
         }
@@ -1483,18 +1504,24 @@ impl Emit for X64 {
 
     fn set_test(&mut self, dst: V, a: V, b: V) {
         let (la, lb) = (self.loc(a), self.loc(b));
+        self.save_flags();
         let d = match self.dst(dst) {
             Some(Loc::R(d)) if la != Loc::R(d) && lb != Loc::R(d) => d,
             _ => return set_test_generic(self, dst, a, b),
         };
         let (x, y) = match (la, lb) {
-            (Loc::I(x), Loc::I(y)) => return self.ld(d, Loc::I(u32::from(x & y == 0))),
+            (Loc::I(x), Loc::I(y)) => {
+                self.want_flags = false;
+                return self.ld(d, Loc::I(u32::from(x & y == 0)));
+            }
             (Loc::M(..), Loc::M(..)) => return set_test_generic(self, dst, a, b),
             (Loc::I(_), y) => (y, la),
             (x, y) => (x, y),
         };
         // `xor` first: it changes the flags.
-        x64!(self.ops ; xor Rd(d), Rd(d));
+        if !self.want_flags {
+            x64!(self.ops ; xor Rd(d), Rd(d));
+        }
         match (x, y) {
             (Loc::R(r), m) | (m, Loc::R(r)) if !matches!(m, Loc::I(_)) => {
                 self.enc(None, false, false, false, &[0x85], r, m);
@@ -1510,24 +1537,79 @@ impl Emit for X64 {
             }
             _ => self.fail(format!("test of {x:?} and {y:?}")),
         }
+        if self.want_flags {
+            return self.set_flags(Cond::Eq, dst);
+        }
         x64!(self.ops ; sete Rb(d));
     }
 
     fn set_cond(&mut self, c: Cond, dst: V, a: V, b: V) {
         let Some(d) = self.dst(dst) else { return };
+        self.save_flags();
         match self.cmp(c, a, b) {
-            Err(hit) => self.mov_loc(d, Loc::I(u32::from(hit))),
-            Ok(c) => {
-                if let Loc::R(r) = d {
-                    self.setcc(c, r);
-                    x64!(self.ops ; movzx Rd(r), Rb(r));
+            Err(hit) => {
+                self.want_flags = false;
+                self.mov_loc(d, Loc::I(u32::from(hit)));
+            }
+            Ok(c) => self.set_flags(c, dst),
+        }
+    }
+
+    fn t_to_flags(&mut self) {
+        self.want_flags = self.places.is_some();
+    }
+
+    fn t_in_flags(&self) -> bool {
+        self.flags.is_some()
+    }
+
+    fn branch_t(&mut self, set: bool, l: Label) {
+        if let Some(c) = self.flags.take() {
+            return self.branch_on(Ok(if set { c } else { c.invert() }), l);
+        }
+        self.branch(if set { Cond::Ne } else { Cond::Eq }, V::G(Gr::T), V::Imm(0), l);
+    }
+
+    fn know_t(&mut self, t: bool) {
+        if let Some(p) = &mut self.places {
+            p.know_t(t);
+        }
+    }
+
+    fn settle_t(&mut self) {
+        self.place(Places::settle_t);
+    }
+
+    fn shift_out(&mut self, left: bool, arith: bool, n: V, t: V) {
+        self.save_flags();
+        let Some(d) = self.dst(n) else { return };
+        // The carry is the bit shifted out.
+        self.enc(None, false, false, false, &[0xD1], if left { 4 } else if arith { 7 } else { 5 }, d);
+        self.set_flags(Cond::Ult, t);
+    }
+
+    fn count_down(&mut self, n: V, t: V) {
+        self.save_flags();
+        let Some(d) = self.dst(n) else { return };
+        self.arith_imm(false, Arith::Sub, d, 1);
+        self.set_flags(Cond::Eq, t);
+    }
+
+    fn fr_sign(&mut self, n: u8, clear: bool) {
+        match self.floc(n) {
+            FLoc::X(x) => {
+                let at = if clear { CTX_NO_SIGN } else { CTX_SIGN };
+                self.enc(Some(0xF3), false, false, false, &[0x0F, 0x10], 0, Loc::M(CTX, at));
+                if clear {
+                    x64!(self.ops ; andps Rx(x), xmm0);
                 } else {
-                    self.push(RAX);
-                    self.setcc(c, RAX);
-                    x64!(self.ops ; movzx eax, al);
-                    self.st(d.shifted(8), RAX);
-                    self.pop(RAX);
+                    x64!(self.ops ; xorps Rx(x), xmm0);
                 }
+            }
+            FLoc::M(o) => {
+                self.save_flags();
+                let (op, k) = if clear { (Arith::And, i32::MAX) } else { (Arith::Xor, i32::MIN) };
+                self.arith_imm(false, op, Loc::M(CPU, o), k);
             }
         }
     }
@@ -1697,22 +1779,16 @@ impl Emit for X64 {
 
     fn fmac(&mut self, n: u8, m: u8) {
         let (fr0, b, c) = (self.floc(0), self.floc(m), self.floc(n));
-        let (at, back) = (self.label(), self.label());
         self.fwiden(0, fr0);
         self.fwiden(1, b);
         x64!(self.ops ; mulsd xmm0, xmm1);
         self.fwiden(2, c);
-        x64!(self.ops
-            ; addsd xmm0, xmm2
-            ; ucomisd xmm0, xmm0
-            ; jp =>at
-        );
-        self.bind(back);
+        // A NaN result is the first operand's NaN of each operation, the interpreter's choice too.
+        x64!(self.ops ; addsd xmm0, xmm2);
         // Packed, as in `fwiden`: the lanes above the result become zero.
         let x = if let FLoc::X(x) = c { x } else { 0 };
         x64!(self.ops ; cvtpd2ps Rx(x), xmm0);
         self.fst(c, x);
-        self.fp_fixes.push(FpFix::Fmac { at, back, fr0 });
     }
 
     fn fcmp(&mut self, gt: bool, n: u8, m: u8) {
@@ -1723,18 +1799,18 @@ impl Emit for X64 {
             self.fld(0, a);
             0
         };
+        self.save_flags();
         op_xf!(self.ops, ucomiss, x, b);
         // Unordered sets ZF, PF and CF: EQ needs ZF without PF, GT neither ZF nor CF.
         if gt {
-            x64!(self.ops ; seta al);
-        } else {
-            x64!(self.ops
-                ; sete al
-                ; setnp cl
-                ; and al, cl
-            );
+            return self.set_flags(Cond::Ugt, V::G(Gr::T));
         }
-        x64!(self.ops ; movzx eax, al);
+        x64!(self.ops
+            ; sete al
+            ; setnp cl
+            ; and al, cl
+            ; movzx eax, al
+        );
         if let Some(t) = self.dst(V::G(Gr::T)) {
             self.st(t, RAX);
         }
@@ -1977,21 +2053,53 @@ impl Emit for X64 {
         }
         let a = self.loc(addr);
         if let Some(w) = self.window {
-            let at = self.window_test(w, width, a);
-            if write {
-                self.window_code_test(at);
+            match a {
+                Loc::R(r) => self.enc(None, false, false, false, &[0x8D], RDX, Loc::M(r, w.base.wrapping_neg() as i32)),
+                a => {
+                    self.ld(RDX, a);
+                    self.arith_imm(false, Arith::Sub, Loc::R(RDX), w.base as i32);
+                }
             }
-            let back = self.label();
-            self.bind(back);
-            self.window_misses.push(WindowMiss { at, back, miss, width, write });
-            self.ptr = Loc::X(WINDOW, RDX, 0);
-            return;
+            return self.window_access(w, width, write, miss);
         }
         // The zero-extended address in rcx (a 32-bit move extends it, and one already in `S(1)` is
         // zero-extended by the method's contract; the out-of-line page check uses it too).
         self.ld(RCX, a);
         self.map_check(width, write, miss);
         self.ptr = Loc::M(RDX, 0);
+    }
+
+    fn access_sum(&mut self, width: u8, write: bool, a: V, b: V, miss: Label) {
+        let Some(w) = self.window.filter(|_| matches!(width, 1 | 2 | 4 | 8)) else {
+            self.alu(Alu::Add, V::S(1), a, b);
+            return self.access(width, write, V::S(1), miss);
+        };
+        // The sum and the window's offset in one LEA where a register allows it.
+        let (la, lb) = match (self.loc(a), self.loc(b)) {
+            (la @ (Loc::M(..) | Loc::I(_)), lb) => (lb, la),
+            both => both,
+        };
+        let less = w.base.wrapping_neg();
+        match (la, lb) {
+            (Loc::R(x), Loc::R(y)) => self.enc(None, false, false, false, &[0x8D], RDX, Loc::X(x, y, less as i32)),
+            (Loc::R(x), Loc::I(k)) => {
+                self.enc(None, false, false, false, &[0x8D], RDX, Loc::M(x, less.wrapping_add(k) as i32));
+            }
+            (Loc::R(x), m) => {
+                self.ld(RDX, m);
+                self.enc(None, false, false, false, &[0x8D], RDX, Loc::X(x, RDX, less as i32));
+            }
+            (m, Loc::I(k)) | (Loc::I(k), m) => {
+                self.ld(RDX, m);
+                self.arith_imm(false, Arith::Add, Loc::R(RDX), less.wrapping_add(k) as i32);
+            }
+            (x, y) => {
+                self.ld(RDX, x);
+                self.arith(Arith::Add, RDX, y);
+                self.arith_imm(false, Arith::Add, Loc::R(RDX), less as i32);
+            }
+        }
+        self.window_access(w, width, write, miss);
     }
 
     fn access_const(&mut self, width: u8, write: bool, addr: u32, known: bool, miss: Label) {
@@ -2064,15 +2172,9 @@ impl Emit for X64 {
                 );
             }
             if range.write {
+                // The flag of the lowest address's chunk also covers the 4 KiB after the chunk.
+                debug_assert!(range.span < 1 << 12);
                 self.window_code_test(at);
-                if range.span > 0 {
-                    x64!(self.ops
-                        ; lea eax, [rdx + range.span as i32]
-                        ; shr eax, 20
-                        ; cmp BYTE [Rq(CTX) + rax + CTX_WINDOW_CODE], 0
-                        ; jne =>at
-                    );
-                }
             }
             self.enc(None, true, false, false, &[0x8D], RDX, Loc::X(WINDOW, RDX, -range.min_off));
             self.bind(back);

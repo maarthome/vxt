@@ -68,17 +68,6 @@ pub(crate) fn pool_value(pool: &HashMap<(u32, u8), u32>, op: Op, pc: u32, raw: u
     }
 }
 
-/// `R0 + r`, `r + k` or the like into `S(1)`.
-fn sum(e: &mut impl Emit, a: V, b: V) -> V {
-    e.alu(Alu::Add, V::S(1), a, b);
-    V::S(1)
-}
-
-/// `base + disp`: `base` itself when `disp` is zero, else the sum in `S(1)`.
-fn offset(e: &mut impl Emit, base: V, disp: i32) -> V {
-    if disp == 0 { base } else { sum(e, base, V::Imm(disp as u32)) }
-}
-
 /// The RAM check of the memory instruction `op` (raw `raw` at `pc`): its address (computed into
 /// `S(1)` where it is not a register), then [`Emit::access`], which jumps to `miss` when the access
 /// is not plain RAM and otherwise leaves the host pointer in `S(2)`. Nothing of the guest state
@@ -91,17 +80,18 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, mi
     let rm = V::G(Gr::R(m(raw) as u8));
     let r0 = V::G(Gr::R(0));
     let w = mem_width(op);
-    let disp = (d4(raw) * u32::from(w)) as i32;
-    let (addr, write) = match op {
-        Op::MovLPc | Op::MovWPc => (V::Imm(pc_relative(op, pc, raw)), false),
-        Op::MovBLoad | Op::MovWLoad | Op::MovLLoad | Op::MovBPop | Op::MovWPop | Op::MovLPop => (rm, false),
-        Op::MovBLoadDisp | Op::MovWLoadDisp | Op::MovLLoadDisp => (offset(e, rm, disp), false),
-        Op::MovBLoadR0 | Op::MovWLoadR0 | Op::MovLLoadR0 => (sum(e, r0, rm), false),
-        Op::MovBStore | Op::MovWStore | Op::MovLStore => (rn, true),
-        Op::MovLStoreDisp => (offset(e, rn, disp), true),
+    let disp = d4(raw) * u32::from(w);
+    let none = V::Imm(0);
+    let (base, add, write) = match op {
+        Op::MovLPc | Op::MovWPc => (V::Imm(pc_relative(op, pc, raw)), none, false),
+        Op::MovBLoad | Op::MovWLoad | Op::MovLLoad | Op::MovBPop | Op::MovWPop | Op::MovLPop => (rm, none, false),
+        Op::MovBLoadDisp | Op::MovWLoadDisp | Op::MovLLoadDisp => (rm, V::Imm(disp), false),
+        Op::MovBLoadR0 | Op::MovWLoadR0 | Op::MovLLoadR0 => (r0, rm, false),
+        Op::MovBStore | Op::MovWStore | Op::MovLStore => (rn, none, true),
+        Op::MovLStoreDisp => (rn, V::Imm(disp), true),
         // MOV.B and MOV.W R0,@(disp,Rn) keep Rn in the m field.
-        Op::MovBStoreDisp | Op::MovWStoreDisp => (offset(e, rm, disp), true),
-        Op::MovBStoreR0 | Op::MovWStoreR0 | Op::MovLStoreR0 => (sum(e, r0, rn), true),
+        Op::MovBStoreDisp | Op::MovWStoreDisp => (rm, V::Imm(disp), true),
+        Op::MovBStoreR0 | Op::MovWStoreR0 | Op::MovLStoreR0 => (r0, rn, true),
         Op::MovBLoadGbr
         | Op::MovWLoadGbr
         | Op::MovLLoadGbr
@@ -110,9 +100,9 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, mi
         | Op::MovLStoreGbr => {
             e.load_cpu(V::S(1), GBR);
             let write = matches!(op, Op::MovBStoreGbr | Op::MovWStoreGbr | Op::MovLStoreGbr);
-            (offset(e, V::S(1), (u8imm(raw) * u32::from(w)) as i32), write)
+            (V::S(1), V::Imm(u8imm(raw) * u32::from(w)), write)
         }
-        Op::MovBPush | Op::MovWPush | Op::MovLPush | Op::StsLPr => (offset(e, rn, -i32::from(w)), true),
+        Op::MovBPush | Op::MovWPush | Op::MovLPush | Op::StsLPr => (rn, V::Imm(u32::from(w).wrapping_neg()), true),
         Op::LdsLPr
         | Op::LdsLMach
         | Op::LdsLMacl
@@ -120,7 +110,7 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, mi
         | Op::LdcLSsr
         | Op::LdcLSpc
         | Op::LdcLVbr
-        | Op::LdcLDbr => (rn, false),
+        | Op::LdcLDbr => (rn, none, false),
         Op::StsLMach
         | Op::StsLMacl
         | Op::StcLGbr
@@ -128,10 +118,10 @@ pub(crate) fn check(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode, mi
         | Op::StcLSpc
         | Op::StcLVbr
         | Op::StcLDbr
-        | Op::StcLSgr => (offset(e, rn, -4), true),
+        | Op::StcLSgr => (rn, V::Imm(-4i32 as u32), true),
         _ => unreachable!("{op:?} is not a memory instruction lower_mem emits"),
     };
-    e.access(w, write, addr, miss);
+    if add == none { e.access(w, write, base, miss) } else { e.access_sum(w, write, base, add, miss) }
 }
 
 /// The access of the memory instruction `op` through the pointer [`check`] left in `S(2)`, and its

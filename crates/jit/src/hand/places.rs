@@ -95,6 +95,10 @@ pub(crate) enum Act {
     Load { g: usize, r: u8 },
     /// `to` = `from`.
     Move { fp: bool, from: u8, to: u8 },
+    /// `r` = T, which is known to be `t`.
+    SetT { r: u8, t: bool },
+    /// `Cpu`'s T = `t`.
+    StoreT { t: bool },
 }
 
 /// The host registers guest registers can live in, and the fixed home of each guest register.
@@ -113,11 +117,15 @@ pub(crate) struct Pool {
 pub(crate) struct Places {
     at: [u8; NREG],
     dirty: u64,
+    /// T's value, when a branch just showed it: its host register, which it keeps, does not hold it yet.
+    t: Option<bool>,
+    /// T is in the host's flags for a moment: it keeps its host register.
+    t_held: bool,
 }
 
 impl Places {
     /// Everything in `Cpu`.
-    pub(crate) const MEMORY: Places = Places { at: [NONE; NREG], dirty: 0 };
+    pub(crate) const MEMORY: Places = Places { at: [NONE; NREG], dirty: 0, t: None, t_held: false };
 
     /// The fixed homes, with FR bank `bank` visible.
     pub(crate) fn pinned(pool: &Pool, bank: u8) -> Places {
@@ -180,7 +188,7 @@ impl Places {
             let victim = regs
                 .iter()
                 .filter_map(|&r| self.owner(fp, r))
-                .filter(|v| keep >> v & 1 == 0)
+                .filter(|&v| keep >> v & 1 == 0 && !(v == T && self.t_held))
                 .max_by_key(|&v| (after.dist[v], self.dirty >> v & 1 == 0));
             let Some(v) = victim else { return };
             let store = if self.dirty >> v & 1 == 0 { 0 } else if v == T { 4 } else { 1 };
@@ -190,7 +198,7 @@ impl Places {
             }
             let r = self.at[v];
             if store != 0 {
-                acts.push(Act::Store { g: v, r });
+                acts.push(self.store(v));
             }
             self.at[v] = NONE;
             self.dirty &= !(1 << v);
@@ -202,10 +210,38 @@ impl Places {
         }
     }
 
+    /// The store of `g`, whose host register differs from `Cpu`.
+    fn store(&mut self, g: usize) -> Act {
+        match self.t {
+            Some(t) if g == T => {
+                self.t = None;
+                Act::StoreT { t }
+            }
+            _ => Act::Store { g, r: self.at[g] },
+        }
+    }
+
+    /// T's value is `t` from here on, with nothing in its host register. T must have one.
+    pub(crate) fn know_t(&mut self, t: bool) {
+        debug_assert!(self.at[T] != NONE && self.dirty >> T & 1 != 0, "T has no host register");
+        self.t = Some(t);
+        self.t_held = false;
+    }
+
+    /// Keep T's host register (`held`) while the host's flags hold T.
+    pub(crate) fn hold_t(&mut self, held: bool) {
+        self.t_held = held;
+    }
+
+    /// Put a known T into its host register.
+    pub(crate) fn settle_t(&mut self) -> Vec<Act> {
+        self.t.take().map(|t| Act::SetT { r: self.at[T], t }).into_iter().collect()
+    }
+
     /// Before a step that reads `reads` and writes `writes`: the registers it reads that are worth it
     /// go to host registers.
     pub(crate) fn need(&mut self, pool: &Pool, reads: u64, writes: u64, now: &Look, after: &Look) -> Vec<Act> {
-        let mut acts = Vec::new();
+        let mut acts = if reads >> T & 1 != 0 { self.settle_t() } else { Vec::new() };
         for g in (0..NREG).filter(|g| reads >> g & 1 != 0) {
             if self.at[g] == NONE {
                 let how = (true, writes >> g & 1 != 0, g == T);
@@ -228,6 +264,9 @@ impl Places {
             if self.at[g] != NONE {
                 self.dirty |= 1 << g;
             }
+            if g == T {
+                self.t = None;
+            }
         }
         acts
     }
@@ -237,7 +276,7 @@ impl Places {
         let mut acts = Vec::new();
         for g in (0..NREG).filter(|g| mask >> g & 1 != 0) {
             if self.dirty >> g & 1 != 0 {
-                acts.push(Act::Store { g, r: self.at[g] });
+                acts.push(self.store(g));
             }
             self.at[g] = NONE;
         }
@@ -255,16 +294,19 @@ impl Places {
 
     /// Go to the state `to`: stores first, then the moves between host registers, then the loads.
     pub(crate) fn shuffle(&mut self, pool: &Pool, to: &Places) -> Vec<Act> {
+        debug_assert!(to.t.is_none(), "no path leads to a point with T known");
         let mut acts = Vec::new();
         for g in 0..NREG {
             if self.dirty >> g & 1 != 0 && to.dirty >> g & 1 == 0 {
-                acts.push(Act::Store { g, r: self.at[g] });
+                acts.push(self.store(g));
             }
         }
+        let t = self.t.take();
         for fp in [false, true] {
             let range = if fp { FR0..NREG } else { 0..FR0 };
             let mut moves: Vec<(u8, u8)> = range
                 .filter(|&g| self.at[g] != NONE && to.at[g] != NONE && self.at[g] != to.at[g])
+                .filter(|&g| g != T || t.is_none())
                 .map(|g| (self.at[g], to.at[g]))
                 .collect();
             while !moves.is_empty() {
@@ -284,6 +326,9 @@ impl Places {
             if self.at[g] == NONE && to.at[g] != NONE {
                 acts.push(Act::Load { g, r: to.at[g] });
             }
+        }
+        if let Some(t) = t {
+            acts.push(Act::SetT { r: to.at[T], t });
         }
         self.clone_from(to);
         acts
@@ -326,11 +371,14 @@ mod tests {
                         let f = if fp { &mut self.xmm } else { &mut self.gpr };
                         f[usize::from(to)] = f[usize::from(from)];
                     }
+                    Act::SetT { r, t } => self.gpr[usize::from(r)] = u32::from(t),
+                    Act::StoreT { t } => self.mem[T] = u32::from(t),
                 }
             }
         }
         fn value(&self, p: &Places, g: usize) -> u32 {
             match p.host(g) {
+                Some(_) if g == T && p.t.is_some() => p.t.map_or(0, u32::from),
                 Some(r) if is_fr(g) => self.xmm[usize::from(r)],
                 Some(r) => self.gpr[usize::from(r)],
                 None => self.mem[g],
@@ -389,6 +437,16 @@ mod tests {
                 } else {
                     s.run(&p.flush(u64::MAX >> (64 - NREG)));
                     assert_eq!(p, Places::MEMORY);
+                }
+                // A branch shows T, whose host register then holds nothing.
+                if rng(4) == 0
+                    && let Some(r) = p.host(T)
+                    && p.dirty >> T & 1 != 0
+                {
+                    let t = rng(2) == 0;
+                    p.know_t(t);
+                    s.gpr[usize::from(r)] = 0xDEAD;
+                    want[T] = u32::from(t);
                 }
                 if rng(6) == 0 {
                     let to = if rng(2) == 0 { Places::pinned(&POOL, bank) } else { Places::MEMORY };

@@ -210,7 +210,7 @@ impl A64 {
                 );
             }
             FpFix::Fmac { at, back, fr0 } => {
-                let (take3, take1, take2) = (self.label(), self.label(), self.label());
+                let (take3, take1) = (self.label(), self.label());
                 self.bind(at);
                 a64!(self.ops
                     ; fcvt d3, S(fr0)
@@ -218,17 +218,13 @@ impl A64 {
                     ; b.vs =>take3
                     ; fcmp d1, d1
                     ; b.vs =>take1
-                    ; fcmp d2, d2
-                    ; b.vs =>take2
+                    // The product's NaN or FRn's, which the addition took in that order.
                     ; b =>back
                     ; =>take3
                     ; fmov d0, d3
                     ; b =>back
                     ; =>take1
                     ; fmov d0, d1
-                    ; b =>back
-                    ; =>take2
-                    ; fmov d0, d2
                     ; b =>back
                 );
             }

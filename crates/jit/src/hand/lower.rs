@@ -165,10 +165,7 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
             e.alu(Alu::Or, rn, rn, V::S(1));
         }
         Op::Movt => mov(e, rn, t),
-        Op::Dt => {
-            e.alu(Alu::Sub, rn, rn, V::Imm(1));
-            e.set_cond(Cond::Eq, t, rn, V::Imm(0));
-        }
+        Op::Dt => e.count_down(rn, t),
         Op::Tst => e.set_test(t, rn, rm),
         Op::TstI => e.set_test(t, r0, V::Imm(u8imm(raw))),
         Op::CmpEq | Op::CmpHs | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
@@ -186,14 +183,8 @@ pub(crate) fn simple(e: &mut impl Emit, op: Op, raw: u16, pc: u32, mode: Mode) {
         Op::CmpPz => e.set_cond(Cond::Sge, t, rn, V::Imm(0)),
         Op::CmpPl => e.set_cond(Cond::Sgt, t, rn, V::Imm(0)),
         // T takes the bit shifted (or rotated) out.
-        Op::Shll | Op::Shal => {
-            e.alu(Alu::Shr, t, rn, V::Imm(31));
-            e.alu(Alu::Shl, rn, rn, V::Imm(1));
-        }
-        Op::Shlr | Op::Shar => {
-            e.alu(Alu::And, t, rn, V::Imm(1));
-            e.alu(if op == Op::Shlr { Alu::Shr } else { Alu::Sar }, rn, rn, V::Imm(1));
-        }
+        Op::Shll | Op::Shal => e.shift_out(true, false, rn, t),
+        Op::Shlr | Op::Shar => e.shift_out(false, op == Op::Shar, rn, t),
         Op::Rotl => {
             e.alu(Alu::Shr, t, rn, V::Imm(31));
             e.alu(Alu::Ror, rn, rn, V::Imm(31));

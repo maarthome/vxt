@@ -2721,7 +2721,8 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             // FRn = FR0 * FRm + FRn, the product and sum in f64 and then rounded to f32, as the
             // interpreter computes it. A multiply and an add, not Cranelift's `fma`: on x86_64
             // without FMA3 `fma` becomes a call to the C runtime, and on aarch64 it measured no
-            // faster. A NaN result takes the first NaN of FR0, FRm, FRn in the cold fix-up.
+            // faster. A NaN result takes the first NaN of FR0, FRm, the product and FRn in
+            // the cold fix-up.
             let a = fr_in(b, rc, bank, 0, dn);
             let c = fr_in(b, rc, bank, mi, dn);
             let acc = fr_in(b, rc, bank, ni, dn);
@@ -2739,6 +2740,8 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             b.switch_to_block(fix);
             let c_nan = b.ins().fcmp(FloatCC::Unordered, acc, acc);
             let pick = b.ins().select(c_nan, acc, sum);
+            let p_nan = b.ins().fcmp(FloatCC::Unordered, product, product);
+            let pick = b.ins().select(p_nan, product, pick);
             let m_nan = b.ins().fcmp(FloatCC::Unordered, c, c);
             let pick = b.ins().select(m_nan, c, pick);
             let a_nan = b.ins().fcmp(FloatCC::Unordered, a, a);

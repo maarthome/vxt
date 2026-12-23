@@ -154,6 +154,22 @@ impl Cond {
         [Cond::Eq, Cond::Ne, Cond::Ult, Cond::Ule, Cond::Ugt, Cond::Uge, Cond::Slt, Cond::Sle, Cond::Sgt, Cond::Sge];
 
     /// The condition with its operands exchanged: `a c b == b c.swap() a`.
+    /// The condition that holds when this one does not.
+    pub(crate) fn invert(self) -> Cond {
+        match self {
+            Cond::Eq => Cond::Ne,
+            Cond::Ne => Cond::Eq,
+            Cond::Ult => Cond::Uge,
+            Cond::Ule => Cond::Ugt,
+            Cond::Ugt => Cond::Ule,
+            Cond::Uge => Cond::Ult,
+            Cond::Slt => Cond::Sge,
+            Cond::Sle => Cond::Sgt,
+            Cond::Sgt => Cond::Sle,
+            Cond::Sge => Cond::Slt,
+        }
+    }
+
     pub(crate) fn swap(self) -> Cond {
         match self {
             Cond::Eq => Cond::Eq,
@@ -217,6 +233,8 @@ pub(crate) const CTX_WINDOW: i32 = (offset_of!(BlockCtx, window) + offset_of!(Wi
 pub(crate) const CTX_WINDOW_CODE: i32 = (offset_of!(BlockCtx, window) + offset_of!(WindowMap, code)) as i32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) const CTX_ONE: i32 = offset_of!(BlockCtx, one) as i32;
+pub(crate) const CTX_SIGN: i32 = offset_of!(BlockCtx, sign) as i32;
+pub(crate) const CTX_NO_SIGN: i32 = offset_of!(BlockCtx, no_sign) as i32;
 pub(crate) const CTX_WRITE_MAP: i32 = offset_of!(BlockCtx, write_map) as i32;
 pub(crate) const CTX_CODE_BITS: i32 = offset_of!(BlockCtx, code_bits) as i32;
 
@@ -377,6 +395,38 @@ pub(crate) trait Emit {
     /// ([`Emit::MOVES`]); `None` where every register stays in its home.
     fn places(&self) -> Option<Spot> {
         None
+    }
+    /// Ask the next [`Emit::set_cond`], [`Emit::set_test`], [`Emit::shift_out`] or [`Emit::fcmp`] of T
+    /// to leave T in the host's flags alone, for a [`Emit::branch_t`] with only moves and FP arithmetic
+    /// in between. An emitter that cannot sets T as usual.
+    fn t_to_flags(&mut self) {}
+    /// Whether T is in the host's flags only.
+    fn t_in_flags(&self) -> bool {
+        false
+    }
+    /// Jump to `l` when T is `set`. T is in its home or in the flags, and in neither after the latter
+    /// (see [`Emit::know_t`]).
+    fn branch_t(&mut self, set: bool, l: Label) {
+        self.branch(if set { Cond::Ne } else { Cond::Eq }, V::G(Gr::T), V::Imm(0), l);
+    }
+    /// T is `t` from here on: its host register gets the value once something needs it.
+    fn know_t(&mut self, _t: bool) {}
+    /// Put a T given by [`Emit::know_t`] into its host register.
+    fn settle_t(&mut self) {}
+    /// `n = n << 1` (`left`) or `n >> 1` (arithmetic for `arith`), `t` the bit shifted out.
+    fn shift_out(&mut self, left: bool, arith: bool, n: V, t: V) {
+        if left {
+            self.alu(Alu::Shr, t, n, V::Imm(31));
+            self.alu(Alu::Shl, n, n, V::Imm(1));
+        } else {
+            self.alu(Alu::And, t, n, V::Imm(1));
+            self.alu(if arith { Alu::Sar } else { Alu::Shr }, n, n, V::Imm(1));
+        }
+    }
+    /// `n = n - 1`, `t` whether that is zero (DT).
+    fn count_down(&mut self, n: V, t: V) {
+        self.alu(Alu::Sub, n, n, V::Imm(1));
+        self.set_cond(Cond::Eq, t, n, V::Imm(0));
     }
     /// From here on the guest registers are where `spot` says (another path leads here): no code.
     fn set_places(&mut self, _spot: Option<Spot>) {}
@@ -558,6 +608,11 @@ pub(crate) trait Emit {
     /// otherwise the host pointer is in `S(2)`. Uses `S(0)` to `S(2)`; nothing else changes. When
     /// `addr` is a scratch register, a 32-bit operation wrote it last (its upper half is zero).
     fn access(&mut self, width: u8, write: bool, addr: V, miss: Label);
+    /// [`Emit::access`] at `a + b`. Leaves nothing in `S(1)` to rely on.
+    fn access_sum(&mut self, width: u8, write: bool, a: V, b: V, miss: Label) {
+        self.alu(Alu::Add, V::S(1), a, b);
+        self.access(width, write, V::S(1), miss);
+    }
     /// The RAM check of an access of `width` bytes at the constant guest address `addr` (aligned to
     /// `width`), as `inline.rs` resolves `AddrKind::Const`: `ptr = ram_map[addr >> 24] + addr`, a
     /// miss when the entry is invalid (not tested when `known`: an earlier check of the chunk in

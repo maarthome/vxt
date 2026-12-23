@@ -343,6 +343,10 @@ pub struct BlockCtx {
     pub window: WindowMap,
     /// 1.0, which FLDI1 loads.
     pub one: f32,
+    /// The bits FNEG flips, for compiled code to load.
+    pub sign: u32,
+    /// The bits FABS keeps, for compiled code to load.
+    pub no_sign: u32,
 }
 
 /// The part of the guest's address space that compiled code checks first: one RAM bank, or its first
@@ -367,8 +371,8 @@ pub const WINDOW_CHUNKS: usize = 64;
 pub struct WindowMap {
     /// The host address of its first byte (null without a window).
     pub host: *const u8,
-    /// Per 1 MiB chunk: not zero when it holds a compiled code page (the same chunks as
-    /// [`RAM_MAP_CODE`] flags).
+    /// Per 1 MiB chunk: not zero when it or the first 4 KiB after it hold compiled code, so one test of
+    /// the lowest address covers a range of up to 4 KiB.
     pub code: [u8; WINDOW_CHUNKS],
 }
 
@@ -400,7 +404,8 @@ impl WindowMap {
             map.host = r.ptr;
             for (i, code) in map.code.iter_mut().enumerate().take((len >> 20) as usize) {
                 let word = ((r.phys_base >> 20) as usize + i) * 4;
-                *code = u8::from((word..word + 4).any(|w| code_bits.get(w).copied().unwrap_or(0) != 0));
+                let bits = |w: usize| code_bits.get(w).copied().unwrap_or(0);
+                *code = u8::from((word..word + 4).any(|w| bits(w) != 0) || bits(word + 4) & 1 != 0);
             }
         }
         map
@@ -413,6 +418,8 @@ impl WindowMap {
             && off < len
         {
             self.code[(off >> 20) as usize] = 1;
+            // The last addresses of a range that starts in the chunk before.
+            self.code[(off.saturating_sub(1 << 12) >> 20) as usize] = 1;
         }
     }
 }
@@ -850,6 +857,8 @@ pub fn execute<H: JitHost>(
         chains: 0,
         window: *window,
         one: 1.0,
+        sign: 0x8000_0000,
+        no_sign: 0x7FFF_FFFF,
     };
     let dn = cpu.fpscr & sh4::cpu::fpscr::DN != 0;
     let _dn_guard = if hw_dn_scoped { None } else { Some(HwDnGuard::enter(dn)) };

@@ -492,6 +492,9 @@ impl Gen<'_> {
             lower_mem::effect(&mut self.e, op, raw, mode);
         } else {
             self.define(u, i, used);
+            if self.feeds_branch(unit, i) {
+                self.e.t_to_flags();
+            }
             lower::simple(&mut self.e, op, raw, pc, mode);
         }
         self.addr.update(op, raw, pc, mode);
@@ -618,6 +621,7 @@ impl Gen<'_> {
             return (*l, spot.clone());
         }
         let l = self.e.label();
+        self.e.settle_t();
         let spot = self.e.places();
         self.steady.push((u, meta, l, spot.clone()));
         self.pending.push((u, meta, l, spot.clone()));
@@ -639,6 +643,7 @@ impl Gen<'_> {
         self.forget();
         for (i, &step) in steps.iter().enumerate().skip(from) {
             if loop_head == Some(i) {
+                self.e.settle_t();
                 if !copy {
                     if i == 0 {
                         self.loop_heads[u] = Some((self.heads[u], self.e.places()));
@@ -771,22 +776,90 @@ impl Gen<'_> {
         self.forget();
     }
 
-    /// Jump to `l` when the branch `op` (BT or BF) is taken.
-    fn if_taken(&mut self, op: Op, l: Label) {
-        self.e.branch(if op == Op::Bt { Cond::Ne } else { Cond::Eq }, V::G(Gr::T), V::Imm(0), l);
-    }
-
-    /// The label of a [`Cold::Way`] out of the unit from here.
-    fn way_out(&mut self, st: St, key: Key, edge: Option<Edge>) -> Label {
+    /// The label of a [`Cold::Way`] out of the unit from here, with T known to be `t` if given.
+    fn way_out(&mut self, st: St, key: Key, edge: Option<Edge>, t: Option<bool>) -> Label {
         let (at, exit) = (self.e.label(), self.site(SITE_EXIT));
-        self.cold.push(Cold::Way { at, st, key, edge, exit, spot: self.e.places() });
+        let mut spot = self.e.places();
+        if let (Some(t), Some((p, _))) = (t, &mut spot) {
+            p.know_t(t);
+        }
+        self.cold.push(Cold::Way { at, st, key, edge, exit, spot });
         at
     }
 
-    /// Jump to `l` when the branch `op` (BT, BF, BT/S or BF/S) is not taken.
-    fn unless_taken(&mut self, op: Op, l: Label) {
-        let c = if matches!(op, Op::Bt | Op::BtS) { Cond::Eq } else { Cond::Ne };
-        self.e.branch(c, V::G(Gr::T), V::Imm(0), l);
+    /// Whether step `i` of `unit` sets T for a conditional branch that can take it from the host's
+    /// flags: nothing between them changes those, can leave the unit, or is jumped to.
+    fn feeds_branch(&self, unit: &Unit, i: usize) -> bool {
+        let sets = |op| {
+            matches!(
+                op,
+                Op::Tst
+                    | Op::TstI
+                    | Op::CmpEq
+                    | Op::CmpHs
+                    | Op::CmpHi
+                    | Op::CmpGe
+                    | Op::CmpGt
+                    | Op::CmpEqI
+                    | Op::CmpPz
+                    | Op::CmpPl
+                    | Op::Dt
+                    | Op::Shll
+                    | Op::Shal
+                    | Op::Shlr
+                    | Op::Shar
+                    | Op::FcmpGt
+            )
+        };
+        let keeps = |op| {
+            matches!(
+                op,
+                Op::Nop
+                    | Op::MovRR
+                    | Op::MovI
+                    | Op::Mova
+                    | Op::AddI
+                    | Op::ExtsB
+                    | Op::ExtsW
+                    | Op::ExtuB
+                    | Op::ExtuW
+                    | Op::Fadd
+                    | Op::Fsub
+                    | Op::Fmul
+                    | Op::Fdiv
+                    | Op::Fmac
+                    | Op::Fneg
+                    | Op::Fabs
+                    | Op::Fldi0
+                    | Op::Fldi1
+                    | Op::Fmov
+            )
+        };
+        let plain = |j: usize| match hand_plan(unit.steps[j], unit.keys[j]) {
+            Some(Plan::Simple(op)) => Some(op),
+            _ => None,
+        };
+        // Exact timing tests the cycle limit between two steps.
+        if self.margin > 0 || !plain(i).is_some_and(sets) {
+            return false;
+        }
+        let head = unit_loop_head(unit);
+        for (j, &step) in unit.steps.iter().enumerate().skip(i + 1).take(4) {
+            if head == Some(j) {
+                return false;
+            }
+            match decode(step.raw) {
+                Op::Bt | Op::Bf if j + 1 < unit.steps.len() => return true,
+                Op::Bt | Op::Bf | Op::BtS | Op::BfS => {
+                    return j + 1 == unit.steps.len()
+                        && may_continue_after(step)
+                        && matches!(hand_plan(step, unit.keys[j]), Some(Plan::Branch { .. }));
+                }
+                _ if plain(j).is_some_and(keeps) => {}
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A BT or BF in the middle of a unit. Taken, the state is set for the target: a region edge
@@ -799,8 +872,13 @@ impl Gen<'_> {
         // Most of these branches leave a path that was seen to go on: the way out is placed with the
         // rest of the code that seldom runs.
         let edge = self.region.target(target, key).map(|to| Edge { to, pc: None, site: self.site(SITE_EDGE) });
-        let at = self.way_out(taken, key, edge);
-        self.if_taken(op, at);
+        let on = op == Op::Bt;
+        let flags = self.e.t_in_flags();
+        let at = self.way_out(taken, key, edge, flags.then_some(on));
+        self.e.branch_t(on, at);
+        if flags {
+            self.e.know_t(!on);
+        }
         *st = st.then(1, straight(step.pc));
     }
 
@@ -822,7 +900,12 @@ impl Gen<'_> {
         let i = self.region.units[u].steps.len() - 1;
         self.need(u, i, inline_op(op, step.raw, key));
         let spot = self.e.places();
-        self.unless_taken(op, not_taken);
+        let on = matches!(op, Op::Bt | Op::BtS);
+        let flags = self.e.t_in_flags();
+        self.e.branch_t(!on, not_taken);
+        if flags {
+            self.e.know_t(on);
+        }
         let target = branch_target(step.pc, step.raw, false);
         let taken = if let Some(slot) = slot {
             // The slot runs on the taken side only; a memory miss there runs the whole step on the
@@ -848,6 +931,9 @@ impl Gen<'_> {
         self.finish_unit_exit(taken, u, self.region.units[u].end_taken, None);
         self.e.bind(not_taken);
         self.e.set_places(spot);
+        if flags {
+            self.e.know_t(!on);
+        }
         self.forget();
         self.finish_unit_exit(st.then(1, straight(step.pc)), u, self.region.units[u].end, after);
     }
@@ -865,7 +951,7 @@ impl Gen<'_> {
             if let Some(pc) = const_pc {
                 // Only a used-up budget or a stop goes on.
                 let edge = region.target(pc, cur).map(|to| Edge { to, pc: None, site: self.site(SITE_EDGE) });
-                let no_loop = self.way_out(st, cur, edge);
+                let no_loop = self.way_out(st, cur, edge, None);
                 return self.loop_back(st, u, unit.steps[j].pc, no_loop);
             }
             let no_loop = self.e.label();
@@ -876,7 +962,7 @@ impl Gen<'_> {
             if let Some(to) = region.target(pc, cur) {
                 self.settle_counts(&mut st);
                 let edge = Edge { to, pc: None, site: self.site(SITE_EDGE) };
-                let fail = self.way_out(st, cur, None);
+                let fail = self.way_out(st, cur, None, None);
                 return self.edge(edge, st, fail, after);
             }
         } else {
@@ -908,6 +994,7 @@ impl Gen<'_> {
         self.stop_test(target, no_loop);
         let mut taken = st;
         self.settle_counts(&mut taken);
+        let spot = self.e.places();
         let (head, to) = match taken.meta {
             Meta::Mem => self.loop_heads[u].clone().unwrap_or_else(|| unreachable!("the loop head is emitted first")),
             meta @ Meta::Known { .. } => self.steady_label(u, meta),
@@ -916,7 +1003,6 @@ impl Gen<'_> {
                 return;
             }
         };
-        let spot = self.e.places();
         if let Some((to, _)) = &to {
             self.e.go_to(to);
         }
