@@ -36,9 +36,12 @@ const UI_PARENT_URI: &CStr = c"http://lv2plug.in/ns/extensions/ui#parent";
 const INSTANCE_ACCESS_URI: &CStr = c"http://lv2plug.in/ns/ext/instance-access";
 const UI_IDLE_URI: &CStr = c"http://lv2plug.in/ns/extensions/ui#idleInterface";
 
-/// The editor upstream draws at this logical size; `native_ui::draw` lays out to it.
-const UI_W: f64 = 640.0;
-const UI_H: f64 = 480.0;
+/// The editor upstream draws at this logical size; `native_ui::draw` lays out to it, against
+/// zerosize-ui's CANVAS_W and CANVAS_H. Taken from upstream rather than written out, because it
+/// has changed once already: it was 640x480, upstream doubled it, and a rect half the size the
+/// pages lay themselves out for drew every row on top of the one above it.
+const UI_W: f64 = vxt_plugin::EDITOR_SIZE.0 as f64;
+const UI_H: f64 = vxt_plugin::EDITOR_SIZE.1 as f64;
 
 /// How far the scale may be pushed by hand before it stops helping.
 const MIN_ZOOM: f32 = 0.75;
@@ -514,9 +517,10 @@ unsafe extern "C" fn instantiate(
 		show_setup: false,
 	};
 
-	// VXT_UI_SCALE is the size the window asks the host for, in editors: 1.0 is 640x480, 1.5 is
-	// 960x720. Hosts are free to ignore it and resize, which the scaling above then follows.
-	let open_scale = std::env::var("VXT_UI_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(1.5);
+	// VXT_UI_SCALE is the size the window asks the host for, in editors: 1.0 is the editor's own
+	// 1280x960, 0.75 is 960x720. Hosts are free to ignore it and resize, which the scaling above
+	// then follows. The default is 1.0 now that the editor is 1280x960 rather than 640x480.
+	let open_scale = std::env::var("VXT_UI_SCALE").ok().and_then(|v| v.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(1.0);
 	let options = WindowOpenOptions {
 		title: "VXT Emulator".to_owned(),
 		size: Size::new(UI_W * open_scale, UI_H * open_scale),
