@@ -168,7 +168,7 @@ deploy_support() {
   if [[ -d "$local_cache" ]] && [[ -n "$(ls -A "$local_cache" 2>/dev/null)" ]]; then
     echo "    cache   -> ~/$SUPPORT_REL/cache, so $name skips the cold boot"
     run ssh "$ssh_target" "mkdir -p \"\$HOME/$SUPPORT_REL/cache\""
-    run rsync -a "$local_cache/" "$ssh_target:'$SUPPORT_REL/cache/'"
+    run rsync -as "$local_cache/" "$ssh_target:$SUPPORT_REL/cache/"
   else
     echo "    no boot snapshot cache here yet, so $name boots the OS once itself"
   fi
