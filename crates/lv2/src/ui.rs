@@ -340,6 +340,24 @@ impl Editor {
 
 	fn frame(&mut self, ctx: &egui::Context) {
 		let screen = apply_scale(ctx, self.zoom);
+		// VXT_UI_DEBUG=1 prints what native_ui is being handed. It lays its pages out against
+		// fixed metrics and absolute font sizes, so it wants a rect of 640x480 points: wider
+		// and the rows spread out under small text, narrower and they overlap under full-size
+		// text. The first frames are the interesting ones, before the scale settles.
+		if std::env::var_os("VXT_UI_DEBUG").is_some() {
+			static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+			let n = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			if n < 6 {
+				eprintln!(
+					"VXT UI frame {n}: ppp {:.3}, screen_rect {:.1}x{:.1} pt, passed {:.1}x{:.1} pt (want {UI_W}x{UI_H})",
+					ctx.pixels_per_point(),
+					ctx.screen_rect().width(),
+					ctx.screen_rect().height(),
+					screen.width(),
+					screen.height(),
+				);
+			}
+		}
 		self.zoom_keys(ctx);
 		let pointer_down = ctx.input(|i| i.pointer.any_down());
 
