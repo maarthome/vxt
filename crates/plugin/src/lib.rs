@@ -32,7 +32,9 @@ mod perf;
 mod preset;
 mod record_feed;
 mod settings;
-mod skin;
+/// The look the editors share: fonts (the zerosize-ui families native_ui draws with), the
+/// status LED and the LCD overlay. Public so the LV2 editor in crates/lv2 installs the same fonts.
+pub mod skin;
 mod state;
 /// CPU use of the process and its threads, for the perf log. Public only for the `cpu_soak` example.
 /// Profiling builds only.

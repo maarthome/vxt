@@ -511,7 +511,12 @@ unsafe extern "C" fn instantiate(
 		options,
 		GraphicsConfig::default(),
 		editor,
-		|_ctx: &egui::Context, _queue: &mut Queue, _editor: &mut Editor| {},
+		|ctx: &egui::Context, _queue: &mut Queue, _editor: &mut Editor| {
+			// native_ui lays its pages out with the zerosize-ui font families (zs-geist-mono
+			// and the rest). egui panics the first time it measures text in a family nothing
+			// is bound to, so the editor installs the same set the other editors use.
+			ctx.set_fonts(vxt_plugin::skin::fonts());
+		},
 		|ctx: &egui::Context, _queue: &mut Queue, editor: &mut Editor| editor.frame(ctx),
 	);
 
