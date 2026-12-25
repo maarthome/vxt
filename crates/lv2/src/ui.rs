@@ -26,7 +26,10 @@ use vxt_plugin::native_ui::{self, EngineInfo, EngineLight, Level, NativeAction, 
 
 use crate::lv2_sys::Feature;
 use crate::lv2ui_sys::{UiController, UiDescriptor, UiHandle, UiIdleInterface, UiWidget, UiWriteFunction};
-use crate::{EngineSlot, Meters, PORT_BEAM, PORT_C1, PORT_INPUT_LEVEL, PORT_OUTPUT_LEVEL, Plugin, STATUS_FAILED, STATUS_READY};
+use crate::{
+	EngineSlot, Meters, PORT_BEAM, PORT_C1, PORT_INPUT_LEVEL, PORT_OUTPUT_LEVEL, Plugin, STATUS_COMPILING,
+	STATUS_FAILED, STATUS_READY,
+};
 
 const UI_URI: &CStr = c"https://github.com/maarthome/vxt#x11ui";
 const UI_PARENT_URI: &CStr = c"http://lv2plug.in/ns/extensions/ui#parent";
@@ -94,12 +97,16 @@ impl Shared {
 			Level { normalized: (db + LEVEL_DB) / (2.0 * LEVEL_DB), default: 0.5, text: format!("{db:.1} dB") }
 		});
 		let controllers = [0, 1, 2, 3, 4].map(|i| self.control(i + 2).clamp(0.0, 127.0) as u8);
+		// While the status port says compiling, the boot port carries that progress, so the
+		// COMPILING pill shows the same figure a host's own readout does.
+		let compiling =
+			((status - STATUS_COMPILING).abs() < 0.5).then(|| Meters::get(&self.meters.boot));
 		EngineInfo {
 			light,
 			summary: format!("speed {speed:.2}x · dropouts {dropouts:.0}"),
 			levels,
 			controllers,
-			update: None,
+			compiling,
 		}
 	}
 
@@ -355,7 +362,12 @@ impl Editor {
 
 		let mut actions = Vec::new();
 		egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-			actions = native_ui::draw(ui, screen, &mut self.state, self.catalog.as_deref());
+			// backdrop: nothing paints behind the editor here, unlike the standalone's 3D
+			// background, so the editor draws its own. setup: false keeps the body drawn
+			// under this fork's own SETUP panel, as it was before upstream added the flag.
+			let (acts, _body) =
+				native_ui::draw(ui, screen, &mut self.state, self.catalog.as_deref(), true, false);
+			actions = acts;
 		});
 		self.dispatch(actions);
 		if self.show_setup {
