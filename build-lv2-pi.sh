@@ -349,7 +349,8 @@ Install it with --deploy (both devices), --zynthian or --pistomp.
 Watch the plugin's **speed** output: it is the emulator's throughput against the hardware's
 240 MHz CPU. At or below 1.0 the Pi cannot out-run the synth it is emulating. **dropouts**
 counts the gaps the host heard, and **status** goes 0 starting, 1 booting, 2 loading, 3 ready,
-4 failed.
+4 failed, 5 compiling (the code cache filling after an update; the **boot** output carries its
+percentage too).
 
 EOF
 fi
