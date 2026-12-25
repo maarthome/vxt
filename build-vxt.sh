@@ -177,11 +177,20 @@ make_swap() {
   grep -qx "$SWAP_FILE" < <(swapon --show=NAME --noheadings 2>/dev/null) && return 0
   sudo rm -f "$SWAP_FILE"
 
-  local free_gb
+  local free_gb fits
   free_gb=$(( $(df --output=avail -k "$(dirname "$SWAP_FILE")" | tail -1) / 1024 / 1024 ))
+  # Keep 2 GB of the card free. If the asked-for size does not fit, use what does
+  # rather than refusing: a smaller swap still helps the link, and the build is the
+  # point of the run. Below 2 GB there is nothing worth making.
   if (( free_gb < SWAP_GB + 2 )); then
-    echo "Not enough free disk space for ${SWAP_GB} GB swap (${free_gb} GB free). Use --no-swap or SWAP_GB=<smaller>." >&2
-    exit 1
+    fits=$(( free_gb - 2 ))
+    if (( fits < 2 )); then
+      echo "Only ${free_gb} GB free on $(dirname "$SWAP_FILE"): not enough for a swap file worth making." >&2
+      echo "Free some space, or use --no-swap and accept that the link may be OOM-killed." >&2
+      exit 1
+    fi
+    echo "==> ${free_gb} GB free, so making a ${fits} GB swap file instead of ${SWAP_GB} GB"
+    SWAP_GB="$fits"
   fi
 
   echo "==> Creating temporary ${SWAP_GB} GB swap file $SWAP_FILE"
