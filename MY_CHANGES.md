@@ -18,7 +18,10 @@ forks.
 - **`crates/lv2/src/ui.rs`** — the X11 editor, behind the `ui` cargo feature: upstream's own HD
   pages (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX) hosted in an LV2 X11UI.
 - **`crates/lv2/bundle/modgui`** — the MOD GUI the pi-Stomp's MOD-UI draws.
-- **`build-lv2-pi.sh`** — aarch64 build for the Pi 5, and installation on both devices.
+- **`build-vxt.sh`** — aarch64 build for the Pi 5 (`--pi4` for a Cortex-A72 one), each tuning
+  in its own folder. Builds only.
+- **`deploy-vxt.sh`** — installs the bundle on the pi-Stomp, the Zynthian and this dev Pi 5,
+  with the Roland zip, its `config.txt` and the boot snapshot cache. Deploys only.
 
 ## The LV2
 
@@ -49,7 +52,7 @@ cannot out-run the synth it is emulating and the audio breaks up; buffering cann
 order: the path saved in the host's plugin state, `VXT_PACKAGE`, the `package = …` line in
 `~/.local/share/VXT Emulator/config.txt`, the first zip in that folder, then the first zip in the
 plugin's own bundle. A host exports no environment of its own, so on the devices the config file
-is what does it — and `build-lv2-pi.sh` writes it when it deploys. The path the plugin ends up
+is what does it — and `deploy-vxt.sh` writes it. The path the plugin ends up
 with is saved and restored through `state:interface`, so a pedalboard or snapshot remembers it.
 
 Other environment: `VXT_CARD=vsynth|vc1|vc2` picks the internal OS or V-Card at load time, and
@@ -102,7 +105,8 @@ resolved alongside the main workspace's cpal — `crates/lv2` is now its own wor
 built without `--ui` has none of it, and the bundle only declares a UI when one was built.
 
 ```sh
-JOBS=4 ./build-lv2-pi.sh --ui --deploy
+JOBS=4 ./build-vxt.sh --ui
+./deploy-vxt.sh
 ```
 
 Two upstream files changed for this: `crates/plugin/src/lib.rs` makes `controller` and `gain`
@@ -136,17 +140,20 @@ only. The screens are a jalv/Zynthian thing.
 ## Build and install
 
 ```sh
-./build-lv2-pi.sh --deps      # apt packages, once
-./build-lv2-pi.sh --rust      # rustup; trixie's rustc is older than the 1.97 this tree needs
-JOBS=4 ./build-lv2-pi.sh --deploy
+./build-vxt.sh --deps       # apt packages, once
+./build-vxt.sh --rust       # rustup; trixie's rustc is older than the 1.97 this tree needs
+JOBS=4 ./build-vxt.sh       # build for the Pi 5
+./deploy-vxt.sh             # install on every device
 ```
 
-`--deploy` builds the LV2 and installs it on both devices: `/usr/local/lib/lv2/VXT.lv2` on the
-Zynthian, `~/.lv2/VXT.lv2` on the pi-Stomp, where it restarts `mod-ui`. Each deployment checks
-the device is aarch64, reports anything `ldd` cannot resolve there, copies the Roland zip with a
-`config.txt` pointing at it, and copies this machine's boot snapshot cache so the device skips
-the cold boot. `--zynthian` and `--pistomp` do one device; `--standalone` also builds upstream's
-JACK standalone, and `--run` runs it here.
+`deploy-vxt.sh` installs the bundle on every device: `/usr/local/lib/lv2/VXT.lv2` on the
+Zynthian, `~/.lv2/VXT.lv2` on the pi-Stomp, where it restarts `mod-host` and `mod-ui`, and
+`~/.lv2/VXT.lv2` here. It checks the device is aarch64, reports anything `ldd` cannot resolve
+there, copies the Roland zip with a `config.txt` pointing at it, and copies this machine's boot
+snapshot cache so the device skips the cold boot. `--zynthian`, `--pistomp` and `--local` do one
+device, `--dry-run` shows what would happen and copies nothing, and a device that is off is
+skipped with the others still done. `build-vxt.sh --standalone` also builds upstream's JACK
+standalone, in `target-a76/release/vxt-standalone`; run it yourself from there.
 
 The Roland OS is not in this repository and must not be: download **V-Synth XT System Update
 Version 2.02 (PC)** from Roland and keep the zip as it is, unzipped. I keep mine in `ROM/` next

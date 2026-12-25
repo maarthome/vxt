@@ -10,7 +10,7 @@ publish = false
 # This crate is its own workspace, for the same reason crates/plugin is: the `ui` feature pulls
 # nih-plug in (for its native_ui editor), whose `standalone` feature brings midir with alsa 0.7,
 # and cargo will not resolve that alongside the cpal 0.18 the poc frontend uses in the main
-# workspace. Build it from this folder, or with build-lv2-pi.sh.
+# workspace. Build it from this folder, or with build-vxt.sh.
 [workspace]
 members = ["."]
 resolver = "3"
@@ -63,7 +63,7 @@ egui-baseview = { path = "../plugin/vendor/egui-baseview" }
 nih_plug_egui = { path = "../plugin/vendor/nih_plug_egui" }
 
 # Whole-program LTO, as in crates/plugin: the JIT runtime, the machine and the engine inline
-# across crates. build-lv2-pi.sh overrides this to thin on a Pi with less than 8 GB of RAM.
+# across crates. build-vxt.sh overrides this to thin on a Pi with less than 8 GB of RAM.
 [profile.release]
 lto = "fat"
 codegen-units = 1

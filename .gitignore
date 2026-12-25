@@ -20,3 +20,7 @@ perf.log
 
 # Roland OS packages: never committed
 ROM/
+
+# Per-tuning build and bundle folders made by build-vxt.sh
+target-*/
+dist-lv2-*/
