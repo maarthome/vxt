@@ -158,13 +158,14 @@ The speed output is the emulator's throughput against the hardware's 240 MHz CPU
 		lv2:name "Status" ;
 		lv2:default 0.0 ;
 		lv2:minimum 0.0 ;
-		lv2:maximum 4.0 ;
+		lv2:maximum 5.0 ;
 		lv2:scalePoint
 			[ rdfs:label "Starting" ; rdf:value 0.0 ] ,
 			[ rdfs:label "Booting" ; rdf:value 1.0 ] ,
 			[ rdfs:label "Loading" ; rdf:value 2.0 ] ,
 			[ rdfs:label "Ready" ; rdf:value 3.0 ] ,
-			[ rdfs:label "Failed" ; rdf:value 4.0 ]
+			[ rdfs:label "Failed" ; rdf:value 4.0 ] ,
+			[ rdfs:label "Compiling" ; rdf:value 5.0 ]
 	] , [
 		a lv2:ControlPort , lv2:OutputPort ;
 		lv2:index 14 ;

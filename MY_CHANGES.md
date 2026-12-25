@@ -36,7 +36,7 @@ frames, stamps MIDI and reads meters, so nothing in `run()` waits or allocates.
 | 5, 6 | `input_level`, `output_level` | −12…+12 dB |
 | 7–11 | `c1`, `c2`, `pad_x`, `pad_y`, `beam` | the five performance controllers the XT rack lacks, sent as CC20–24 on channel 1 |
 | 12 | `latency` | `lv2:latency`: the engine's fill plus the resampler |
-| 13 | `status` | 0 starting, 1 booting, 2 loading, 3 ready, 4 failed |
+| 13 | `status` | 0 starting, 1 booting, 2 loading, 3 ready, 4 failed, 5 compiling |
 | 14 | `boot` | boot progress, % |
 | 15 | `speed` | **emulator throughput against the hardware's 240 MHz CPU** |
 | 16 | `dropouts` | gaps the host heard |

@@ -93,6 +93,9 @@ pub(crate) const STATUS_BOOTING: f32 = 1.0;
 pub(crate) const STATUS_LOADING: f32 = 2.0;
 pub(crate) const STATUS_READY: f32 = 3.0;
 pub(crate) const STATUS_FAILED: f32 = 4.0;
+/// Appended instead of placed in lifecycle order, so 0 to 4 keep the meaning a host,
+/// its automation and the MOD GUI's scale points already have for them.
+pub(crate) const STATUS_COMPILING: f32 = 5.0;
 
 /// Where the host's buffers are. Null until `connect_port` names them.
 struct Ports {
@@ -200,6 +203,9 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 				Status::Starting => (STATUS_STARTING, 0.0),
 				Status::Booting { percent } => (STATUS_BOOTING, percent),
 				Status::LoadingSnapshot => (STATUS_LOADING, 0.0),
+				// The boot port carries the compile progress too: the status port says which
+				// of the two a reading belongs to, so a host still shows a moving bar.
+				Status::Compiling { percent } => (STATUS_COMPILING, percent),
 				Status::Ready { .. } => (STATUS_READY, 100.0),
 				Status::Failed(_) => (STATUS_FAILED, 0.0),
 			};
@@ -266,6 +272,7 @@ fn spawn_meter_thread(slot: &Arc<EngineSlot>, meters: &Arc<Meters>, log_secs: f6
 				let name = match code {
 					STATUS_BOOTING => "booting",
 					STATUS_LOADING => "loading",
+					STATUS_COMPILING => "compiling",
 					STATUS_READY => "ready",
 					STATUS_FAILED => "failed",
 					_ => "starting",
