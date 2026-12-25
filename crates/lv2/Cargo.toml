@@ -61,6 +61,10 @@ egui-baseview = { path = "../plugin/vendor/egui-baseview" }
 
 [patch."https://github.com/robbert-vdh/nih-plug"]
 nih_plug_egui = { path = "../plugin/vendor/nih_plug_egui" }
+# nih_plug too, not only nih_plug_egui: the vendored nih_plug_egui implements Editor::on_key_down
+# and on_key_up, which only the vendored nih_plug declares. Patching one and not the other builds
+# the vendored egui integration against upstream's trait and fails with E0407.
+nih_plug = { path = "../plugin/vendor/nih_plug" }
 
 # Whole-program LTO, as in crates/plugin: the JIT runtime, the machine and the engine inline
 # across crates. build-vxt.sh overrides this to thin on a Pi with less than 8 GB of RAM.
