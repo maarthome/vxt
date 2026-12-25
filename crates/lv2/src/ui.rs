@@ -512,10 +512,19 @@ unsafe extern "C" fn instantiate(
 		GraphicsConfig::default(),
 		editor,
 		|ctx: &egui::Context, _queue: &mut Queue, _editor: &mut Editor| {
-			// native_ui lays its pages out with the zerosize-ui font families (zs-geist-mono
-			// and the rest). egui panics the first time it measures text in a family nothing
-			// is bound to, so the editor installs the same set the other editors use.
+			// The context setup the other editors do, in their order. The kit's skin sets the
+			// widgets' colours and egui's own visuals and metrics, which native_ui's pages lay
+			// themselves out against: without it the knob rows sit on top of each other and the
+			// navigation line runs together. The fonts bind the zerosize-ui families native_ui
+			// measures text in; egui panics on the first family nothing is bound to.
+			native_ui::theme::SKIN.install(ctx);
+			ctx.style_mut(|style| {
+				style.visuals.panel_fill = egui::Color32::from_rgb(0x17, 0x19, 0x1d);
+				style.visuals.window_fill = egui::Color32::from_rgb(0x22, 0x25, 0x2b);
+			});
 			ctx.set_fonts(vxt_plugin::skin::fonts());
+			// This editor has its own zoom keys, so egui's built-in keyboard zoom stays off.
+			vxt_plugin::window_scale::configure(ctx);
 		},
 		|ctx: &egui::Context, _queue: &mut Queue, editor: &mut Editor| editor.frame(ctx),
 	);
