@@ -18,6 +18,14 @@ forks.
 - **`crates/lv2/src/ui.rs`** — the X11 editor, behind the `ui` cargo feature: upstream's own HD
   pages (HOME, PATCHES, OSC, FILTER, AMP, FX, MATRIX) hosted in an LV2 X11UI.
 - **`crates/lv2/bundle/modgui`** — the MOD GUI the pi-Stomp's MOD-UI draws.
+- **`crates/plugin/vendor/baseview`** — two changes on top of the vendored revision, for the
+  X11 editor over a forwarded X connection. `get_fb_config_and_visual` now asks for the
+  framebuffer config egui wants and then gives up one requirement at a time (sRGB, then
+  multisampling, then the alpha channel, then stencil and depth), taking the first that
+  matches: an X server reached over ssh, or Xvfb, or llvmpipe, advertises none of the
+  sRGB-capable configs a local GPU driver does, so the strict request matched nothing and
+  the editor could not open at all. And the failure is returned as an error instead of
+  `expect`ed, because this runs inside the host's process, where a panic aborts the host.
 - **`build-vxt.sh`** — aarch64 build for the Pi 5 (`--pi4` for a Cortex-A72 one), each tuning
   in its own folder. Builds only.
 - **`deploy-vxt.sh`** — installs the bundle on the pi-Stomp, the Zynthian and this dev Pi 5,

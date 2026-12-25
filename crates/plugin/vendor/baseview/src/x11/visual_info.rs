@@ -24,10 +24,20 @@ impl WindowVisualConfig {
         let Some(gl_config) = gl_config else { return Self::find_best_visual_config(connection) };
 
         // SAFETY: TODO
-        let (fb_config, window_config) = unsafe {
+        // Returned as an error rather than unwrapped: this runs inside the host's process,
+        // and a panic here aborts the host (a DAW with unsaved work, or jalv mid-callback)
+        // instead of just failing to open an editor.
+        let (fb_config, window_config) = match unsafe {
             crate::gl::platform::GlContext::get_fb_config_and_visual(connection.dpy, gl_config)
-        }
-        .expect("Could not fetch framebuffer config");
+        } {
+            Ok(found) => found,
+            Err(e) => {
+                return Err(format!(
+                    "no usable OpenGL framebuffer config on this X server: {e:?}"
+                )
+                .into())
+            }
+        };
 
         Ok(Self {
             fb_config: Some(fb_config),

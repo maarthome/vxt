@@ -163,46 +163,88 @@ impl GlContext {
         errors::XErrorHandler::handle(display, |error_handler| {
             let screen = xlib::XDefaultScreen(display);
 
-            #[rustfmt::skip]
+            // An X server that is not a local GPU driver advertises far fewer framebuffer
+            // configs: a connection forwarded over ssh, Xvfb, or llvmpipe typically has no
+            // sRGB-capable config and often none with an alpha channel. Asking for all of it
+            // at once then matches nothing, and the window cannot be created at all, which
+            // takes the whole host down with it. So ask for what was requested first and
+            // give up one thing at a time, taking the first config that matches: a plainer
+            // visual beats no editor.
+            let mut relaxed = config.clone();
+            let mut relaxation = 0;
+            loop {
+                #[rustfmt::skip]
                 let fb_attribs = [
-                glx::GLX_X_RENDERABLE, 1,
-                glx::GLX_X_VISUAL_TYPE, glx::GLX_TRUE_COLOR,
-                glx::GLX_DRAWABLE_TYPE, glx::GLX_WINDOW_BIT,
-                glx::GLX_RENDER_TYPE, glx::GLX_RGBA_BIT,
-                glx::GLX_RED_SIZE, config.red_bits as i32,
-                glx::GLX_GREEN_SIZE, config.green_bits as i32,
-                glx::GLX_BLUE_SIZE, config.blue_bits as i32,
-                glx::GLX_ALPHA_SIZE, config.alpha_bits as i32,
-                glx::GLX_DEPTH_SIZE, config.depth_bits as i32,
-                glx::GLX_STENCIL_SIZE, config.stencil_bits as i32,
-                glx::GLX_DOUBLEBUFFER, config.double_buffer as i32,
-                glx::GLX_SAMPLE_BUFFERS, config.samples.is_some() as i32,
-                glx::GLX_SAMPLES, config.samples.unwrap_or(0) as i32,
-                GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB, config.srgb as i32,
-                0,
-            ];
+                    glx::GLX_X_RENDERABLE, 1,
+                    glx::GLX_X_VISUAL_TYPE, glx::GLX_TRUE_COLOR,
+                    glx::GLX_DRAWABLE_TYPE, glx::GLX_WINDOW_BIT,
+                    glx::GLX_RENDER_TYPE, glx::GLX_RGBA_BIT,
+                    glx::GLX_RED_SIZE, relaxed.red_bits as i32,
+                    glx::GLX_GREEN_SIZE, relaxed.green_bits as i32,
+                    glx::GLX_BLUE_SIZE, relaxed.blue_bits as i32,
+                    glx::GLX_ALPHA_SIZE, relaxed.alpha_bits as i32,
+                    glx::GLX_DEPTH_SIZE, relaxed.depth_bits as i32,
+                    glx::GLX_STENCIL_SIZE, relaxed.stencil_bits as i32,
+                    glx::GLX_DOUBLEBUFFER, relaxed.double_buffer as i32,
+                    glx::GLX_SAMPLE_BUFFERS, relaxed.samples.is_some() as i32,
+                    glx::GLX_SAMPLES, relaxed.samples.unwrap_or(0) as i32,
+                    GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB, relaxed.srgb as i32,
+                    0,
+                ];
 
-            let mut n_configs = 0;
-            let fb_config =
-                glx::glXChooseFBConfig(display, screen, fb_attribs.as_ptr(), &mut n_configs);
+                let mut n_configs = 0;
+                let fb_config =
+                    glx::glXChooseFBConfig(display, screen, fb_attribs.as_ptr(), &mut n_configs);
 
-            error_handler.check()?;
-            if n_configs <= 0 || fb_config.is_null() {
-                return Err(GlError::CreationFailed(CreationFailedError::InvalidFBConfig));
+                error_handler.check()?;
+
+                if n_configs > 0 && !fb_config.is_null() {
+                    // Now that we have a matching framebuffer config, we need to know which
+                    // visual matches this config so the window is compatible with the OpenGL
+                    // context we're about to create
+                    let fb_config = *fb_config;
+                    let visual = glx::glXGetVisualFromFBConfig(display, fb_config);
+                    if visual.is_null() {
+                        return Err(GlError::CreationFailed(CreationFailedError::NoVisual));
+                    }
+
+                    if relaxation > 0 {
+                        eprintln!(
+                            "baseview: this X server offers no framebuffer config matching the \
+                             requested one; using a relaxed config (srgb={}, samples={:?}, \
+                             alpha={}, depth={}, stencil={})",
+                            relaxed.srgb,
+                            relaxed.samples,
+                            relaxed.alpha_bits,
+                            relaxed.depth_bits,
+                            relaxed.stencil_bits,
+                        );
+                    }
+
+                    return Ok((
+                        FbConfig { fb_config, gl_config: relaxed },
+                        WindowConfig {
+                            depth: (*visual).depth as u8,
+                            visual: (*visual).visualid as u32,
+                        },
+                    ));
+                }
+
+                // Nothing matched. Drop the least important requirement and try again, in the
+                // order a remote or software X server is likely to be missing them.
+                relaxation += 1;
+                match relaxation {
+                    1 if relaxed.srgb => relaxed.srgb = false,
+                    1 | 2 if relaxed.samples.is_some() => relaxed.samples = None,
+                    1..=3 if relaxed.alpha_bits > 0 => relaxed.alpha_bits = 0,
+                    1..=4 if relaxed.stencil_bits > 0 => relaxed.stencil_bits = 0,
+                    1..=5 if relaxed.depth_bits > 16 => relaxed.depth_bits = 16,
+                    1..=6 if relaxed.depth_bits > 0 => relaxed.depth_bits = 0,
+                    _ => {
+                        return Err(GlError::CreationFailed(CreationFailedError::InvalidFBConfig))
+                    }
+                }
             }
-
-            // Now that we have a matching framebuffer config, we need to know which visual matches
-            // thsi config so the window is compatible with the OpenGL context we're about to create
-            let fb_config = *fb_config;
-            let visual = glx::glXGetVisualFromFBConfig(display, fb_config);
-            if visual.is_null() {
-                return Err(GlError::CreationFailed(CreationFailedError::NoVisual));
-            }
-
-            Ok((
-                FbConfig { fb_config, gl_config: config },
-                WindowConfig { depth: (*visual).depth as u8, visual: (*visual).visualid as u32 },
-            ))
         })
     }
 
