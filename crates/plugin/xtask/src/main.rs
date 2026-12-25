@@ -12,7 +12,7 @@
 //! its own Info.plist.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PACKAGE: &str = "vxt-plugin";
@@ -29,7 +29,7 @@ fn main() -> nih_plug_xtask::Result<()> {
     match command.as_str() {
         "bundle" => {
             nih_plug_xtask::build(&packages, &args)?;
-            nih_plug_xtask::bundle(Path::new("target"), PACKAGE, &args, false)?;
+            nih_plug_xtask::bundle(&target_dir(), PACKAGE, &args, false)?;
             component_on_macos()?;
         }
         "bundle-universal" => {
@@ -40,7 +40,7 @@ fn main() -> nih_plug_xtask::Result<()> {
                 slice_args.push(format!("--target={triple}"));
                 nih_plug_xtask::build(&packages, &slice_args)?;
             }
-            nih_plug_xtask::bundle(Path::new("target"), PACKAGE, &args, true)?;
+            nih_plug_xtask::bundle(&target_dir(), PACKAGE, &args, true)?;
             component_on_macos()?;
         }
         other => {
@@ -49,6 +49,11 @@ fn main() -> nih_plug_xtask::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Where cargo builds: `CARGO_TARGET_DIR` when set, `target` otherwise (relative to crates/plugin).
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from)
 }
 
 fn component_on_macos() -> std::io::Result<()> {
@@ -61,15 +66,22 @@ fn component_on_macos() -> std::io::Result<()> {
         .lines()
         .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"'))
         .ok_or_else(|| std::io::Error::other("no version in Cargo.toml"))?;
-    let bundled = Path::new("target/bundled");
+    let bundled = target_dir().join("bundled");
+    let bundled = bundled.as_path();
     write_component(bundled, version)?;
     eprintln!("Created an AU bundle at '{}'", bundled.join(format!("{NAME}.component")).display());
     Ok(())
 }
 
-/// Packs `major.minor.patch` into the AU version integer, one byte each (`0x00MMmmpp`).
+/// `version` without its pre-release suffix: `0.2.6` for `0.2.6-beta.1`.
+fn release_part(version: &str) -> &str {
+    version.split_once('-').map_or(version, |(release, _)| release)
+}
+
+/// Packs `major.minor.patch` into the AU version integer, one byte each (`0x00MMmmpp`). The integer
+/// has no room for a pre-release suffix, so a beta packs like its release.
 fn au_version(version: &str) -> Option<u32> {
-    let mut parts = version.split('.').map(|p| p.parse::<u8>().ok());
+    let mut parts = release_part(version).split('.').map(|p| p.parse::<u8>().ok());
     let (major, minor, patch) = (parts.next()??, parts.next()??, parts.next()??);
     if parts.next().is_some() {
         return None;
@@ -78,6 +90,8 @@ fn au_version(version: &str) -> Option<u32> {
 }
 
 fn au_info_plist(version: &str, packed: u32) -> String {
+    // CFBundleVersion takes numbers and dots only.
+    let build = release_part(version);
     let mut p = String::new();
     p.push_str(concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -94,16 +108,25 @@ fn au_info_plist(version: &str, packed: u32) -> String {
          \t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\
          \t<key>CFBundleSignature</key>\n\t<string>????</string>\n\
          \t<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>\n\
-         \t<key>CFBundleVersion</key>\n\t<string>{version}</string>\n\
+         \t<key>CFBundleVersion</key>\n\t<string>{build}</string>\n\
          \t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\
          \t\t\t<key>description</key>\n\t\t\t<string>{NAME}</string>\n\
          \t\t\t<key>factoryFunction</key>\n\t\t\t<string>GetPluginFactoryAUV2</string>\n\
          \t\t\t<key>manufacturer</key>\n\t\t\t<string>VXTe</string>\n\
-         \t\t\t<key>name</key>\n\t\t\t<string>VXT: {NAME}</string>\n\
+         \t\t\t<key>name</key>\n\t\t\t<string>Zerosize Audio: {NAME}</string>\n\
          \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxt</string>\n\
          \t\t\t<key>type</key>\n\t\t\t<string>aumu</string>\n\
          \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
          \t\t\t<key>tags</key>\n\t\t\t<array>\n\t\t\t\t<string>Synthesizer</string>\n\t\t\t</array>\n\
+         \t\t</dict>\n\t\t<dict>\n\
+         \t\t\t<key>description</key>\n\t\t\t<string>{NAME} FX</string>\n\
+         \t\t\t<key>factoryFunction</key>\n\t\t\t<string>GetPluginFactoryAUV2_1</string>\n\
+         \t\t\t<key>manufacturer</key>\n\t\t\t<string>VXTe</string>\n\
+         \t\t\t<key>name</key>\n\t\t\t<string>Zerosize Audio: {NAME} FX</string>\n\
+         \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxf</string>\n\
+         \t\t\t<key>type</key>\n\t\t\t<string>aumf</string>\n\
+         \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
+         \t\t\t<key>tags</key>\n\t\t\t<array>\n\t\t\t\t<string>Effects</string>\n\t\t\t</array>\n\
          \t\t</dict>\n\t</array>\n",
     );
     p.push_str("</dict>\n</plist>\n");
@@ -150,8 +173,16 @@ mod tests {
     fn au_version_packs_major_minor_patch() {
         assert_eq!(au_version("0.1.3"), Some(259));
         assert_eq!(au_version("1.2.3"), Some(0x01_02_03));
+        assert_eq!(au_version("0.2.6-beta.1"), Some(0x00_02_06));
         assert_eq!(au_version("0.1"), None);
         assert_eq!(au_version("x.1.3"), None);
+    }
+
+    #[test]
+    fn au_plist_keeps_the_beta_suffix_out_of_the_build_version() {
+        let p = au_info_plist("0.2.6-beta.1", 518);
+        assert!(p.contains("<key>CFBundleShortVersionString</key>\n\t<string>0.2.6-beta.1</string>"));
+        assert!(p.contains("<key>CFBundleVersion</key>\n\t<string>0.2.6</string>"));
     }
 
     #[test]
@@ -161,7 +192,7 @@ mod tests {
             "<string>aumu</string>",
             "<string>Vsxt</string>",
             "<string>VXTe</string>",
-            "<string>VXT: VXT Emulator</string>",
+            "<string>Zerosize Audio: VXT Emulator</string>",
             "<string>GetPluginFactoryAUV2</string>",
             "<string>dev.vxt.emulator.component</string>",
             "<integer>259</integer>",
@@ -174,6 +205,22 @@ mod tests {
         ] {
             assert!(p.contains(s), "missing {s}");
         }
+    }
+
+    #[test]
+    fn au_plist_has_the_effect_component() {
+        let p = au_info_plist("0.1.3", 259);
+        for s in [
+            "<string>aumf</string>",
+            "<string>Vsxf</string>",
+            "<string>GetPluginFactoryAUV2_1</string>",
+            "<string>Zerosize Audio: VXT Emulator FX</string>",
+            "<string>Effects</string>",
+        ] {
+            assert!(p.contains(s), "missing {s}");
+        }
+        assert_eq!(p.matches("<string>aumu</string>").count(), 1);
+        assert_eq!(p.matches("<string>Vsxt</string>").count(), 1);
     }
 
     #[test]

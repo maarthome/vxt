@@ -553,12 +553,23 @@ namespace
 		virtual int32_t readIram(uint32_t core, uint8_t offset) const = 0;
 		virtual void runProgram(uint32_t clocks) = 0;
 		virtual void sync() = 0;
+		virtual void runAudioFrames(
+			uint32_t frames, uint32_t clocks, const int32_t* inWords, const int32_t* extIn,
+			int32_t* dacOuts, int32_t* dmaOuts, uint64_t& outEdges, uint64_t& outFalls) = 0;
+		virtual void runAudioFrame(
+			uint32_t clocks,
+			const int32_t* inWords,
+			const int32_t* extIn,
+			int32_t dacOuts[8],
+			int32_t dmaOuts[8],
+			uint64_t& outEdges,
+			uint64_t& outFalls) = 0;
 		virtual uint8_t readDint() const = 0;
 		virtual uint32_t dintEdgeCount() const = 0;
 		virtual void dintEdge(uint32_t i, uint32_t out[3]) const = 0;
 		virtual void drainDintEdges() = 0;
 		virtual uint64_t inhibitedFrames() const = 0;
-		virtual void stats(uint64_t out[5]) const = 0;
+		virtual void stats(uint64_t out[9]) const = 0;
 		virtual std::string dumpState(uint32_t frame, uint32_t clocks) const = 0;
 		virtual bool exportImage(std::vector<uint8_t>& out) const = 0;
 		virtual int importImage(const uint8_t* data, size_t len) = 0;
@@ -718,14 +729,19 @@ namespace
 		enum class Step { Kernels, Lockstep, Probed };
 		using Probe = esp::ScheduleProbe<N>;
 
+		void markPramDirty() { m_pramDirty = true; }
+
 		// Decides how the next frame of 'clocks' clocks runs. Probed: the frame has already run (the probe
 		// is a lockstep frame) and the caller must not run it again.
 		Step before(esp::Interpreter<N>& ip, uint32_t clocks)
 		{
 			const uint64_t structure = ip.structureGeneration();
 			const bool conditional = ip.conditionalBranchesEnabled();
-			if (m_valid && structure == m_structure && clocks == m_clocks && conditional == m_conditional && sub6Unchanged(ip))
+			if (m_valid && structure == m_structure && clocks == m_clocks && conditional == m_conditional && (!m_pramDirty || sub6Unchanged(ip)))
+			{
+				m_pramDirty = false;
 				return m_open ? Step::Kernels : Step::Lockstep;
+			}
 			m_valid = false;
 			if (clocks == 0 || clocks > esp::FRAME_CLOCKS || !ip.batchedFrameReady())
 			{
@@ -737,6 +753,7 @@ namespace
 			m_clocks = clocks;
 			m_conditional = conditional;
 			collectSub6(ip);
+			m_pramDirty = false;
 			m_open = false;
 			m_valid = true;
 			m_report = "";
@@ -761,6 +778,7 @@ namespace
 
 	private:
 		bool m_valid = false;
+		bool m_pramDirty = true;
 		uint64_t m_structure = 0;
 		uint32_t m_clocks = 0;
 		bool m_conditional = false;
@@ -835,12 +853,12 @@ namespace
 			m_gateLockstep = gate && std::strcmp(gate, "lockstep") == 0;
 		}
 
-		void reset() override { d.reset(); }
-		void hostWrite(uint32_t a, uint8_t v) override { d.hostWrite(a, v); }
+		void reset() override { d.reset(); m_gate.markPramDirty(); }
+		void hostWrite(uint32_t a, uint8_t v) override { d.hostWrite(a, v); m_gate.markPramDirty(); }
 		uint8_t hostRead(uint32_t a) const override { return d.hostRead(a); }
 		uint32_t readHostReg() const override { return d.readHostReg(); }
-		void writePMem(uint16_t a, uint8_t v) override { d.writePMem(a, v); }
-		void writePMem32(uint16_t i, uint32_t v) override { d.writePMem32(i, v); }
+		void writePMem(uint16_t a, uint8_t v) override { d.writePMem(a, v); m_gate.markPramDirty(); }
+		void writePMem32(uint16_t i, uint32_t v) override { d.writePMem32(i, v); m_gate.markPramDirty(); }
 		uint8_t config(unsigned i) const override { return d.config(i); }
 		void setExternalClock(bool p) override { d.setExternalClockPresent(p); }
 		void setDintFrameCycles(uint32_t c) override { d.setDintFrameCycles(c); }
@@ -887,6 +905,75 @@ namespace
 		}
 		const std::string& gateReport() const override { return m_gate.report(); }
 		void sync() override { d.sync(); }
+		void runAudioFrame(
+			uint32_t clocks,
+			const int32_t* inWords,
+			const int32_t* extIn,
+			int32_t dacOuts[8],
+			int32_t dmaOuts[8],
+			uint64_t& outEdges,
+			uint64_t& outFalls) override
+		{
+			runProgram(clocks);
+			for (uint32_t i = 0; i < 8; ++i)
+			{
+				dacOuts[i] = int32_t(uint32_t(d.readGRAM(uint8_t(0xa0 + i * 2))) << 8);
+				dmaOuts[i] = int32_t(uint32_t(d.readGRAM(uint8_t(0x90 + i * 2))) << 8);
+			}
+			if (inWords)
+			{
+				for (uint32_t i = 0; i < 8; ++i)
+					d.writeGRAM(inWords[i] >> 8, uint8_t(0x20 + i * 2));
+			}
+			else
+			{
+				for (uint32_t i = 0; i < 8; ++i)
+					d.writeGRAM(0, uint8_t(0x20 + i * 2));
+			}
+			if (extIn)
+			{
+				d.writeGRAM(extIn[0] >> 8, 0x10);
+				d.writeGRAM(extIn[1] >> 8, 0x12);
+			}
+			d.sync();
+			countEdges(outEdges, outFalls);
+		}
+		void countEdges(uint64_t& outEdges, uint64_t& outFalls)
+		{
+			const uint32_t n = d.dintEdgeCount();
+			outEdges = n;
+			outFalls = 0;
+			for (uint32_t i = 0; i < n; ++i)
+			{
+				const auto& e = d.dintEdge(i);
+				outFalls += uint64_t((e.before & 1u) != 0 && (e.after & 1u) == 0);
+			}
+			if (n > 0)
+				d.drainDintEdges();
+		}
+		void runAudioFrames(
+			uint32_t frames, uint32_t clocks, const int32_t* inWords, const int32_t* extIn,
+			int32_t* dacOuts, int32_t* dmaOuts, uint64_t& outEdges, uint64_t& outFalls) override
+		{
+			outEdges = outFalls = 0;
+			for (uint32_t f = 0; f < frames;)
+			{
+				const esp::AudioFrames io{inWords + 8 * f, extIn ? extIn + 2 * f : nullptr, dacOuts + 8 * f, dmaOuts + 8 * f};
+				// Most frames follow one that ran on a second-tier kernel, with no host access in between.
+				uint32_t n = f ? d.runSteady(frames - f, io) : 0;
+				uint64_t edges = 0, falls = 0;
+				if (n)
+					countEdges(edges, falls);
+				else
+				{
+					runAudioFrame(clocks, io.in, io.external, io.dac, io.dma, edges, falls);
+					n = 1;
+				}
+				f += n;
+				outEdges += edges;
+				outFalls += falls;
+			}
+		}
 		uint8_t readDint() const override { return d.readDint(); }
 		uint32_t dintEdgeCount() const override { return d.dintEdgeCount(); }
 		void dintEdge(uint32_t i, uint32_t out[3]) const override
@@ -898,7 +985,7 @@ namespace
 		}
 		void drainDintEdges() override { d.drainDintEdges(); }
 		uint64_t inhibitedFrames() const override { return d.interpreter().inhibitedFrames(); }
-		void stats(uint64_t out[5]) const override
+		void stats(uint64_t out[9]) const override
 		{
 			const auto& s = d.statistics();
 			out[0] = s.interpreted;
@@ -906,10 +993,17 @@ namespace
 			out[2] = s.compiles;
 			out[3] = s.adopted;
 			out[4] = s.failed;
+			const auto second = d.secondTierStatistics();
+			std::copy(second.begin(), second.end(), out + 5);
 		}
 		std::string dumpState(uint32_t frame, uint32_t clocks) const override;
 		bool exportImage(std::vector<uint8_t>& out) const override { return esp::StateImage<N>::write(d.interpreter(), out); }
-		int importImage(const uint8_t* data, size_t len) override { return esp::StateImage<N>::read(d.interpreter(), data, len); }
+		int importImage(const uint8_t* data, size_t len) override
+		{
+			m_gate.markPramDirty();
+			d.stateChanged();
+			return esp::StateImage<N>::read(d.interpreter(), data, len);
+		}
 
 	private:
 		esp::Dispatcher<N> d;
@@ -1032,12 +1126,37 @@ void esp_native_write_iram(EspNativeChip* chip, uint32_t core, int32_t value, ui
 int32_t esp_native_read_iram(const EspNativeChip* chip, uint32_t core, uint8_t offset) { return asChip(chip)->readIram(core, offset); }
 void esp_native_run_program(EspNativeChip* chip, uint32_t clocks) { asChip(chip)->runProgram(clocks); }
 void esp_native_sync(EspNativeChip* chip) { asChip(chip)->sync(); }
+void esp_native_run_audio_frame(
+	EspNativeChip* chip,
+	uint32_t clocks,
+	const int32_t in_words[8],
+	const int32_t ext_in[2],
+	int32_t dac_outs[8],
+	int32_t dma_outs[8],
+	uint64_t* out_edges,
+	uint64_t* out_falls)
+{
+	asChip(chip)->runAudioFrame(clocks, in_words, ext_in, dac_outs, dma_outs, *out_edges, *out_falls);
+}
+void esp_native_run_audio_frames(
+	EspNativeChip* chip,
+	uint32_t frames,
+	uint32_t clocks,
+	const int32_t* in_words,
+	const int32_t* ext_in,
+	int32_t* dac_outs,
+	int32_t* dma_outs,
+	uint64_t* out_edges,
+	uint64_t* out_falls)
+{
+	asChip(chip)->runAudioFrames(frames, clocks, in_words, ext_in, dac_outs, dma_outs, *out_edges, *out_falls);
+}
 uint8_t esp_native_read_dint(const EspNativeChip* chip) { return asChip(chip)->readDint(); }
 uint32_t esp_native_dint_edge_count(const EspNativeChip* chip) { return asChip(chip)->dintEdgeCount(); }
 void esp_native_dint_edge(const EspNativeChip* chip, uint32_t i, uint32_t out[3]) { asChip(chip)->dintEdge(i, out); }
 void esp_native_drain_dint_edges(EspNativeChip* chip) { asChip(chip)->drainDintEdges(); }
 uint64_t esp_native_inhibited_frames(const EspNativeChip* chip) { return asChip(chip)->inhibitedFrames(); }
-void esp_native_stats(const EspNativeChip* chip, uint64_t out[5]) { asChip(chip)->stats(out); }
+void esp_native_stats(const EspNativeChip* chip, uint64_t out[9]) { asChip(chip)->stats(out); }
 
 size_t esp_native_dump_state(const EspNativeChip* chip, uint32_t frame, uint32_t clocks, char* buf, size_t cap)
 {

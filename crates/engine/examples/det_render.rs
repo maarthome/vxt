@@ -1,7 +1,7 @@
 //! Render a scripted MIDI session offline and hash the audio, to compare two builds bit for bit.
 //!
 //! ```text
-//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--pace] [--warm] [--wav out.wav]
+//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--wav out.wav]
 //! ```
 //!
 //! Loads the cached play snapshot (the engine must have booted this package once), then runs the
@@ -12,7 +12,8 @@
 //! hash to compare. `--pace` sleeps so that emulated time follows the wall clock (as in a host), and
 //! `--warm` queues the cached warm list of the engine first, so the compile load looks like a live
 //! session; neither changes the output. With the async JIT the compile timing differs from run to run, which is the
-//! point: the hash must not change.
+//! point: the hash must not change. `--block-timing` runs in the timing mode the plugin uses, whose hash differs
+//! from exact timing's; use it to compare speeds.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "script arithmetic")]
 
 use std::io::Write as _;
@@ -20,7 +21,6 @@ use std::path::Path;
 use std::time::Instant;
 
 use machine::dsp::CPU_HZ;
-use machine::Machine;
 use sha2::{Digest, Sha256};
 use vxt_engine::{cache, setup, Options};
 
@@ -83,13 +83,13 @@ fn warm_keys(cache_dir: &Path, hash: &str) -> Vec<(u32, sh4_jit::Key)> {
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.len() < 3 {
-        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--pace] [--warm] [--wav out.wav]");
+        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--block-timing] [--hot N] [--pace] [--warm] [--wav out.wav]");
         std::process::exit(2);
     }
     let (package, cache_dir, total): (&str, &str, f64) = (&raw[0], &raw[1], raw[2].parse().expect("seconds"));
     let mut opts = Options::default();
     let mut wav: Option<String> = None;
-    let (mut pace, mut warm) = (false, false);
+    let (mut pace, mut warm, mut block) = (false, false, false);
     let mut i = 3;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -100,6 +100,7 @@ fn main() {
                 opts.jit_hot_after = raw[i].parse().expect("--hot N");
             }
             "--pace" => pace = true,
+            "--block-timing" => block = true,
             "--warm" => warm = true,
             "--wav" => {
                 i += 1;
@@ -111,10 +112,11 @@ fn main() {
     }
     let hash = cache::hash_file(Path::new(package)).expect("hash package");
     let snap = cache::snapshot_path(Path::new(cache_dir), &hash);
-    let mut m = Machine::load_state(&snap).expect("load the cached snapshot (boot the package once first)");
+    let mut m = cache::load_snapshot(&snap, &hash).expect("load the cached snapshot (boot the package once first)");
     // The same setup as the engine worker's `prepare`.
     m.idle_skip = opts.idle_skip;
     m.idle_profile = false;
+    m.set_block_timing(block);
     if opts.jit {
         m.enable_jit().expect("jit");
         m.set_jit_async(opts.jit_async).expect("async jit");

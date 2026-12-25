@@ -28,6 +28,17 @@ pub struct Flash {
     pub dirty: bool,
 }
 
+/// A [`Flash`] as a state payload holds it, its contents borrowed: decoding this steps over the
+/// flash in a payload without copying it (see [`crate::delta::payload_rams`]). Same fields, same
+/// order as [`Flash`].
+#[derive(serde::Deserialize)]
+pub(crate) struct FlashInPayload<'a> {
+    _data: &'a [u8],
+    _state: State,
+    _ids: (u16, u16),
+    _dirty: bool,
+}
+
 impl Flash {
     /// Wrap a flash image (length must be a power of two).
     ///

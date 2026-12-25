@@ -127,6 +127,7 @@ impl CardUiState {
             return;
         }
         let Some(model) = self.model else { return };
+        self.following = false;
         let target = roll(model, &self.local, self.random.amount, &mut Rng::new(seed));
         if target == self.local {
             return;
@@ -145,6 +146,7 @@ impl CardUiState {
             return;
         }
         let Some(model) = self.model else { return };
+        self.following = false;
         let Some(target) = self.random.undo.clone() else { return };
         if target == self.local {
             return;
@@ -917,6 +919,9 @@ mod tests {
     /// return every block byte to the state before the first roll.
     fn roll_three_times_then_undo(card: CardMode, model: Model, label: &str, check_roll: impl Fn(&CardImage, &[u8])) {
         let Some((zip, cache)) = firmware_paths() else { return };
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
         let (engine, mut audio, mut st) = boot_card(card, zip, cache);
         let before_first = st.local.clone();
         for seed in 1..=3_u64 {
@@ -940,7 +945,8 @@ mod tests {
 
     /// Rolls and UNDO on the firmware of the VC-1 card: after each roll every block byte reads back as
     /// the target, and UNDO returns every block byte to the snapshot. Skipped unless `VSYNTH_XT_ZIP`
-    /// names the firmware archive; `VSYNTH_XT_CACHE` names its cache directory. Run it with `--release`.
+    /// names the firmware archive; `VSYNTH_XT_CACHE` names its cache directory. Needs `--release`: the
+    /// run limits are wall time, so a debug build skips it.
     #[test]
     fn firmware_vc1_roll_and_undo_read_back() {
         roll_three_times_then_undo(CardMode::Vc1, Model::Vc1, "VC-1", |image, target| {
@@ -952,7 +958,8 @@ mod tests {
     /// Rolls and UNDO on the firmware of the VC-2 card: after each roll the four type bytes read back as
     /// the target, and every rolled value that does not is inside a range the card holds fixed. UNDO
     /// returns every block byte to the snapshot. Skipped unless `VSYNTH_XT_ZIP` names the firmware
-    /// archive; `VSYNTH_XT_CACHE` names its cache directory. Run it with `--release`.
+    /// archive; `VSYNTH_XT_CACHE` names its cache directory. Needs `--release`: the run limits are
+    /// wall time, so a debug build skips it.
     #[test]
     fn firmware_vc2_roll_and_undo_read_back() {
         roll_three_times_then_undo(CardMode::Vc2, Model::Vc2, "VC-2", |image, target| {

@@ -29,8 +29,18 @@ const MIN_VERSION: u32 = 7;
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 4;
 
 /// Write `machine` to `path`, compressed.
+///
+/// # Errors
+/// Fails if the file cannot be created or written, or if the state cannot be encoded.
 pub fn save(machine: &Machine, path: &Path) -> io::Result<()> {
-    let mut out = BufWriter::new(File::create(path)?);
+    save_to(machine, BufWriter::new(File::create(path)?))
+}
+
+/// Write `machine` to `out`, compressed, in the same layout as [`save`]. `out` is flushed at the end.
+///
+/// # Errors
+/// Fails if `out` cannot be written or flushed, or if the state cannot be encoded.
+pub fn save_to(machine: &Machine, mut out: impl Write) -> io::Result<()> {
     out.write_all(MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     let mut zw = ZlibEncoder::new(out, Compression::fast());
@@ -42,8 +52,19 @@ pub fn save(machine: &Machine, path: &Path) -> io::Result<()> {
 }
 
 /// Read a snapshot from `path`, rejecting a wrong magic, an unsupported version and trailing data.
+///
+/// # Errors
+/// Fails if the file cannot be read, or is not a snapshot of this format version, or is truncated or
+/// corrupt (`InvalidData` for the magic, version and trailing-data checks).
 pub fn load(path: &Path) -> io::Result<Machine> {
-    let mut input = BufReader::new(File::open(path)?);
+    load_from(BufReader::new(File::open(path)?))
+}
+
+/// Read a snapshot from `input`, the bytes [`save_to`] wrote, with the same checks as [`load`].
+///
+/// # Errors
+/// As [`load`].
+pub fn load_from(mut input: impl Read) -> io::Result<Machine> {
     let mut header = [0u8; HEADER_LEN];
     input.read_exact(&mut header)?;
     if header[..MAGIC.len()] != MAGIC[..] {

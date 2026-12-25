@@ -380,12 +380,33 @@ pub struct CardImage {
     pub generation: u64,
     bytes: Vec<u8>,
     valid: Vec<bool>,
+    /// How many card flows had ended when every block was last received after one (see
+    /// [`CardImage::settle_flows`]): an image whose count is below the flows the engine ran may
+    /// still hold bytes from before the last one. Zero until the first such image.
+    flows_settled: u64,
 }
 
 impl CardImage {
     #[must_use]
     pub fn new(model: Model) -> Self {
-        Self { model, generation: 0, bytes: vec![0; model.image_len()], valid: vec![false; model.image_len()] }
+        Self { model, generation: 0, bytes: vec![0; model.image_len()], valid: vec![false; model.image_len()], flows_settled: 0 }
+    }
+
+    /// How many card flows had ended when every block of the image was last received after one.
+    /// A flow such as `FlowRequest::RestoreCard` writes the temporary area straight into MIDI IN,
+    /// which the image does not see, so until the dump that follows the flow has come back whole
+    /// the image may hold the card's bytes from before it.
+    #[must_use]
+    pub const fn flows_settled(&self) -> u64 {
+        self.flows_settled
+    }
+
+    /// Every block has been received since the end of card flow `flows` (counted from 1): note it,
+    /// and bump the generation even when no byte changed, so a reader waiting for the image after
+    /// the flow sees it come.
+    pub fn settle_flows(&mut self, flows: u64) {
+        self.flows_settled = flows;
+        self.generation = self.generation.wrapping_add(1).max(1);
     }
 
     #[must_use]
@@ -647,6 +668,27 @@ impl SysexOutbox {
     /// are never merged, de-duplicated or dropped against one another.
     pub fn push_file(&mut self, messages: Vec<Vec<u8>>) {
         self.queue.extend(messages.into_iter().map(|msg| Queued { msg, file: true }));
+    }
+
+    /// Whether the message at the head of the queue matches `pred` (the queue's order is kept: a held head holds
+    /// everything behind it).
+    pub fn head_is(&self, pred: impl Fn(&[u8]) -> bool) -> bool {
+        self.queue.front().is_some_and(|q| pred(&q.msg))
+    }
+
+    /// How many messages equal to `msg` are waiting.
+    #[cfg(test)]
+    #[must_use]
+    pub fn count(&self, msg: &[u8]) -> usize {
+        self.queue
+            .iter()
+            .filter(|q| q.msg.as_slice() == msg)
+            .count()
+    }
+
+    /// Drop the waiting messages `drop` matches, except loaded-file messages; the rest keep their order.
+    pub fn clear_where(&mut self, drop: impl Fn(&[u8]) -> bool) {
+        self.queue.retain(|q| q.file || !drop(&q.msg));
     }
 
     /// Drop every loaded-file message still waiting, keeping the rest in order.

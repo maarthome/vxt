@@ -118,6 +118,7 @@ impl NativeUiState {
         if !self.can_roll_at(now) {
             return;
         }
+        self.freeze();
         let restarting = self.random.run.as_ref().map(|r| r.kind);
         if restarting == Some(RunKind::Undo) {
             return;
@@ -166,6 +167,7 @@ impl NativeUiState {
         if self.is_random_running() || self.is_patch_loading_at(now) {
             return;
         }
+        self.freeze();
         let Some((patch, target)) = self.random.undo.clone() else {
             return;
         };
@@ -936,14 +938,17 @@ mod tests {
 
     /// Rolls and UNDO against the firmware: the roll must read back, and UNDO must return to the state
     /// from before the first roll. Skipped unless `VSYNTH_XT_ZIP` names the firmware archive;
-    /// `VSYNTH_XT_CACHE` names its cache directory. Run it with `--release`: a debug build emulates too
-    /// slowly for the queue to drain within its deadline.
+    /// `VSYNTH_XT_CACHE` names its cache directory. Needs `--release`: a debug build emulates too
+    /// slowly for the queue to drain within its deadline, so it skips the test.
     #[test]
     fn firmware_rolls_and_undo_read_back_as_coalesced_messages() {
         let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
             eprintln!("skipped: VSYNTH_XT_ZIP is unset");
             return;
         };
+        if crate::native_ui::skip_real_time_test() {
+            return;
+        }
         let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vsynth-xt-cache"), PathBuf::from);
         let mut engine = Engine::start(Config::new(zip, cache)).expect("the engine starts");
         // Without the framebuffer the engine keeps no synth state to read back.

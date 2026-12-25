@@ -10,17 +10,26 @@ pub mod esp;
 pub mod flash;
 pub mod hd_gfx;
 pub mod idle;
+mod lazy;
 pub mod nand;
 pub mod panel;
+pub mod pccard;
 pub mod sh7750;
-mod snapshot;
+pub mod snapshot;
 pub mod uart16550;
 pub mod delta;
 pub mod video;
 #[cfg(test)]
+mod lazy_tests;
+#[cfg(test)]
+mod pccard_tests;
+#[cfg(test)]
 mod xt_check;
 
 pub use board::Board;
+/// Counters of the lazy device paths (profiling builds only).
+#[cfg(feature = "profiling")]
+pub use lazy::LazyStats;
 /// Snapshot format version; a cached snapshot is only valid for the version it was written with.
 pub use snapshot::VERSION as SNAPSHOT_VERSION;
 pub use sh4::Cpu;
@@ -30,7 +39,7 @@ pub use video::Video;
 use std::collections::HashMap;
 
 use sh4::Bus as _;
-use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Start};
+use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Resume, Start};
 
 /// Roland model whose board is being emulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -39,6 +48,17 @@ pub enum Model {
     VSynth,
     /// Roland V-Synth XT (display controller at `0x1800_0000`).
     VSynthXt,
+}
+
+/// Outcome of [`Machine::try_cached`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheTry {
+    /// No cached proof for this head applied to the current CPU and RAM state.
+    Miss,
+    /// A cached proof applied, but no whole iteration fit before the next event (or an IRQ was pending).
+    MatchedNoSkip,
+    /// A cached proof applied and skipped at least one whole iteration.
+    Skipped,
 }
 
 /// A complete machine.
@@ -71,6 +91,9 @@ pub struct Machine {
     /// Loop-head records, the proof counts and the profile. Transient.
     #[serde(skip)]
     pub idle: idle::Detector,
+    /// When to look for an idle loop that the compiled code does not stop at. Transient.
+    #[serde(skip)]
+    idle_search: idle::Search,
     /// The caller's step limit, as an absolute step count: neither the interpreter nor the
     /// skipper executes past it. Transient; `u64::MAX` for none.
     #[serde(skip, default = "no_step_limit")]
@@ -125,6 +148,8 @@ pub struct DispatchStats {
     /// Fallback units because the block's first step would reach the next event (exact timing), or
     /// because the clock had reached it (block timing).
     pub interp_event_cap: u64,
+    /// How the lazy device paths were taken (see [`LazyStats`]).
+    pub lazy: LazyStats,
 }
 
 /// Why `next_block` chose the interpreter for a unit.
@@ -149,10 +174,10 @@ const PANEL_POLL_CYCLES: u64 = 4096;
 /// Step interval of the PC sampler (see [`Machine::hot`]).
 pub const HOT_PERIOD: u64 = 997;
 
-/// A JIT unit runs at most this many steps when idle skipping is on. Loop heads are stops of the
-/// JIT (see `Jit::set_loop_stops`), so the heads are seen without this cap; the cap is still needed
-/// for the live bench to skip, which is measured, not explained (see docs/jit.md).
-const IDLE_UNIT: u64 = 256;
+/// A JIT unit runs at most this many steps when idle skipping is on. Active compute loop heads
+/// are suppressed from `jit.stops` once observed changing state, while proven idle heads stay
+/// armed; an idle loop that runs without a stop is found by [`idle::Search`].
+const IDLE_UNIT: u64 = 1 << 16;
 
 const fn no_step_limit() -> u64 {
     u64::MAX
@@ -176,6 +201,7 @@ impl Machine {
             idle_profile: false,
             stop_at: u64::MAX,
             idle: idle::Detector::default(),
+            idle_search: idle::Search::default(),
             step_limit: u64::MAX,
             hot: None,
             jit: None,
@@ -254,6 +280,7 @@ impl Machine {
     /// and a run may end up to one unit after `stop_at`. Changing the mode flushes the JIT's cache.
     pub fn set_block_timing(&mut self, on: bool) {
         self.block_timing = on;
+        self.board.lazy.defer_frames = on;
         if let Some(jit) = self.jit.as_deref_mut() {
             jit.set_block_timing(on);
         }
@@ -288,13 +315,14 @@ impl Machine {
     #[cfg(feature = "profiling")]
     #[must_use]
     pub fn dispatch_stats(&self) -> DispatchStats {
-        self.dispatch
+        DispatchStats { lazy: self.board.lazy.stats, ..self.dispatch }
     }
 
     /// The machine state as the bytes of its snapshot encoding (uncompressed). Two machines in the
     /// same state give the same bytes; transient fields are not part of it.
     #[must_use]
     pub fn state_bytes(&self) -> Vec<u8> {
+        self.assert_flushed();
         bincode::serde::encode_to_vec(self, bincode::config::standard()).unwrap_or_default()
     }
 
@@ -304,6 +332,7 @@ impl Machine {
         fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
             bincode::serde::encode_to_vec(v, bincode::config::standard()).unwrap_or_default()
         }
+        self.assert_flushed();
         vec![
             ("cpu", enc(&self.cpu)),
             ("steps/cycles", enc(&(self.steps, self.cycles))),
@@ -333,16 +362,17 @@ impl Machine {
 
     /// An independent copy of this machine in the same state, without the JIT. The transient
     /// fields that the caller controls (stop point, idle settings, the timing mode a JIT enabled on
-    /// the copy will use, logging) are copied as well.
+    /// the copy will use, logging) are copied as well, and so is the card in the PC card slot.
     ///
     /// # Errors
     /// Fails if the state cannot be encoded or decoded.
     pub fn fork(&self) -> Result<Machine, String> {
+        self.assert_flushed();
         let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(|e| e.to_string())?;
         let (mut m, _): (Machine, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
         m.stop_at = self.stop_at;
-        m.block_timing = self.block_timing;
+        m.set_block_timing(self.block_timing);
         m.idle_skip = self.idle_skip;
         m.idle_profile = self.idle_profile;
         m.step_limit = self.step_limit;
@@ -355,6 +385,9 @@ impl Machine {
         m.board.dsp = self.board.dsp.duplicate()?;
         m.board.esp.log_enabled = self.board.esp.log_enabled;
         m.board.esp.log_limit = self.board.esp.log_limit;
+        m.board.card.clone_from(&self.board.card);
+        m.board.ptea = self.board.ptea;
+        m.board.soc.card_present = self.board.soc.card_present;
         Ok(m)
     }
 
@@ -363,7 +396,19 @@ impl Machine {
     /// # Errors
     /// Fails if the file cannot be created or written, or if the state cannot be encoded.
     pub fn save_state(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.assert_flushed();
         snapshot::save(self, path)
+    }
+
+    /// The bytes [`Machine::save_state`] writes, in memory.
+    ///
+    /// # Errors
+    /// Fails if the state cannot be encoded.
+    pub fn snapshot_bytes(&self) -> std::io::Result<Vec<u8>> {
+        self.assert_flushed();
+        let mut out = Vec::new();
+        snapshot::save_to(self, &mut out)?;
+        Ok(out)
     }
 
     /// Load a snapshot written by [`Machine::save_state`].
@@ -413,9 +458,104 @@ impl Machine {
         self.board.panel.set_knob(now, knob, value);
     }
 
+    /// Insert a `CompactFlash` card holding `image` (a raw disk image, sector 0 first, as
+    /// `fat16::format` makes) into the PC card slot, between run calls. Card detect goes
+    /// low at once; the XT's OS looks at it at boot and when a DISK screen opens the card. Until
+    /// the first card goes in, card detect keeps the level builds without the slot had (low), so
+    /// boots and card-less states are theirs bit for bit (see [`sh7750::Sh7750::card_present`]).
+    ///
+    /// The card is not part of the machine state: snapshots, [`Machine::state_bytes`] and deltas
+    /// leave it out, and a restored machine has an empty slot. To keep a card across a restore,
+    /// insert its image into the restored machine.
+    ///
+    /// # Errors
+    /// If a card is already inserted, or the image is empty, not whole sectors or too large
+    /// ([`pccard::MAX_CARD_BYTES`]).
+    pub fn insert_card(&mut self, image: Vec<u8>) -> Result<(), pccard::CardError> {
+        if self.board.card.is_some() {
+            return Err(pccard::CardError::SlotOccupied);
+        }
+        let card = pccard::PcCard::new(image)?;
+        // The board follows PTEA from its writes; a machine restored since the last one starts
+        // from the CPU's register.
+        self.board.ptea = self.cpu.ccn.ptea;
+        self.board.card = Some(card);
+        self.board.card_lines();
+        self.board.soc.card_present = Some(true);
+        Ok(())
+    }
+
+    /// Take the card out of the slot, between run calls, and return its image with every write
+    /// the OS made. Card detect goes high (with no card in, nothing changes). Changed sectors not yet taken with
+    /// [`Machine::take_card_writes`] are in the image but no longer reported.
+    pub fn eject_card(&mut self) -> Option<Vec<u8>> {
+        if self.board.card.is_some() {
+            self.board.soc.card_present = Some(false);
+        }
+        self.board.card.take().map(pccard::PcCard::into_image)
+    }
+
+    /// The card in the slot.
+    #[must_use]
+    pub fn card(&self) -> Option<&pccard::PcCard> {
+        self.board.card.as_ref()
+    }
+
+    /// Whether the card is in the data phase of an ATA command (the OS is part-way through a
+    /// sector transfer). That phase is not in the machine state, so a snapshot or delta taken now
+    /// and restored with the card inserted again would find the transfer gone; take snapshots
+    /// while this is false (run on in small steps until it is: a phase lasts microseconds of
+    /// emulated time). False with no card.
+    #[must_use]
+    pub fn card_busy(&self) -> bool {
+        self.board.card.as_ref().is_some_and(pccard::PcCard::busy)
+    }
+
+    /// The sectors the OS wrote to the card since the last call, as contiguous runs with their
+    /// current contents, and forget them. Empty with no card.
+    pub fn take_card_writes(&mut self) -> Vec<pccard::CardWrite> {
+        self.board.card.as_mut().map(pccard::PcCard::take_writes).unwrap_or_default()
+    }
+
+    /// Write `data` into the card's image at byte `offset` from outside the OS (a file put on the
+    /// card between run calls), as if the OS had written those sectors: they are reported by
+    /// [`Machine::take_card_writes`] like the OS's own. Returns `false`, writing nothing, with no
+    /// card, while it is busy ([`Machine::card_busy`]), or when the range is not whole sectors
+    /// inside the image.
+    pub fn write_card(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.board.card.as_mut().is_some_and(|c| c.write_image(offset, data))
+    }
+
     pub fn step(&mut self) {
+        self.enter();
         self.observe_hd_gfx();
         self.step_inner();
+        self.leave();
+    }
+
+    /// Start of a public run call. The caller may have changed anything since the last one, so
+    /// every cached device decision is dropped, and the devices are at the clock (see [`lazy`]).
+    fn enter(&mut self) {
+        let lazy = &mut self.board.lazy;
+        debug_assert_eq!(lazy.from, lazy.to, "a run call started with lagging devices");
+        lazy.active = !lazy.eager;
+        lazy.from = self.cycles;
+        lazy.to = self.cycles;
+        lazy.epoch += 1;
+    }
+
+    /// End of a public run call: the devices catch up with the clock, and nothing stays cached for
+    /// the caller to invalidate.
+    fn leave(&mut self) {
+        self.board.flush_lag();
+        let lazy = &mut self.board.lazy;
+        lazy.active = false;
+        lazy.epoch += 1;
+    }
+
+    /// The board is not lagging (true between run calls).
+    fn assert_flushed(&self) {
+        debug_assert_eq!(self.board.lazy.from, self.board.lazy.to, "the board is encoded with lagging devices");
     }
 
     fn step_inner(&mut self) {
@@ -423,7 +563,11 @@ impl Machine {
         self.sample();
         self.board.pc = from;
         self.board.step = self.steps;
-        let cycles = u64::from(self.cpu.step(&mut self.board));
+        let cycles = {
+            let scoped = self.jit.as_deref().is_some_and(Jit::hw_dn_scoped);
+            let _pause = sh4_jit::HwDnPause::pause(scoped, self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+            u64::from(self.cpu.step(&mut self.board))
+        };
         self.account(cycles);
         if self.idle_skip || self.idle_profile {
             if self.cpu.pc < from {
@@ -437,12 +581,23 @@ impl Machine {
     /// Execute one CPU step like [`Machine::step`] but without the idle check, logging its bus
     /// accesses into `obs`. The machine ends in the same state as after `step`.
     pub fn step_recorded(&mut self, obs: &mut idle::Observation) {
+        self.enter();
+        self.step_recorded_inner(obs);
+        self.leave();
+    }
+
+    /// [`Machine::step_recorded`] inside a run call.
+    fn step_recorded_inner(&mut self, obs: &mut idle::Observation) {
         self.observe_hd_gfx();
         self.sample();
         let from = self.cpu.pc;
         self.board.pc = from;
         self.board.step = self.steps;
-        let cycles = u64::from(self.cpu.step(&mut idle::Recorder { board: &mut self.board, obs }));
+        let cycles = {
+            let scoped = self.jit.as_deref().is_some_and(Jit::hw_dn_scoped);
+            let _pause = sh4_jit::HwDnPause::pause(scoped, self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+            u64::from(self.cpu.step(&mut idle::Recorder { board: &mut self.board, obs }))
+        };
         self.account(cycles);
     }
 
@@ -470,9 +625,23 @@ impl Machine {
     /// the clock may end up to one compiled unit after `target`.
     pub fn run_cycles(&mut self, target: u64) {
         self.stop_at = target;
-        while self.cycles < target {
-            self.run_unit(u64::MAX);
+        self.enter();
+        let dn_guard = sh4_jit::HwDnGuard::enter(self.jit.is_some() && self.cpu.fpscr & sh4::cpu::fpscr::DN != 0);
+        if dn_guard.is_active()
+            && let Some(jit) = self.jit.as_deref_mut()
+        {
+            jit.set_hw_dn_scoped(true);
         }
+        while self.cycles < target {
+            self.unit(u64::MAX);
+        }
+        if dn_guard.is_active()
+            && let Some(jit) = self.jit.as_deref_mut()
+        {
+            jit.set_hw_dn_scoped(false);
+        }
+        drop(dn_guard);
+        self.leave();
     }
 
     /// Advance every time-based device from cycle `prev` to `now` (see [`advance_devices`]).
@@ -501,32 +670,44 @@ impl Machine {
         if self.steps >= self.step_limit {
             return;
         }
-        if self.try_cached(head) {
+        if self.try_cached(head) != CacheTry::Miss {
             return;
         }
         let start = self.cpu.clone();
         let (c0, s0, r0) = (self.cycles, self.steps, self.cpu.retired);
         let store0 = self.cpu.store_ops();
         let (ccn0, exc0) = (self.cpu.ccn_reads(), self.cpu.exceptions());
-        let mut obs = idle::Observation::default();
-        let mut pcs = Vec::new();
-        let mut ends = Vec::new();
-        // `None`: the budget ran out before the iteration ended (the caller's step limit, its
-        // stop point, or the iteration length). That says nothing about the loop.
+        let mut obs = std::mem::take(&mut self.idle.obs_scratch);
+        obs.log.clear();
+        obs.undo.clear();
+        obs.acks = 0;
+        obs.failed = None;
+        let mut pcs = std::mem::take(&mut self.idle.pcs_scratch);
+        pcs.clear();
+        let mut ends = std::mem::take(&mut self.idle.ends_scratch);
+        ends.clear();
+        // `None`: the caller's step limit or stop point ran out before the iteration ended.
         let verdict: Option<Result<(), idle::Reject>> = loop {
-            if self.steps >= self.step_limit || self.cycles >= self.stop_at || self.steps - s0 >= idle::MAX_ITERATION_STEPS {
+            if self.steps >= self.step_limit || self.cycles >= self.stop_at {
                 break None;
             }
+            if self.steps - s0 >= idle::MAX_ITERATION_STEPS {
+                break Some(Err(idle::Reject::State));
+            }
             pcs.push(self.cpu.pc);
-            self.step_recorded(&mut obs);
+            self.step_recorded_inner(&mut obs);
             ends.push(self.cycles - c0);
+            if let Some(why) = obs.failed {
+                break Some(Err(why));
+            }
+            if self.cpu.store_ops() != store0 {
+                break Some(Err(idle::Reject::Store));
+            }
             if self.cpu.pc == head {
-                break Some(if !self.cpu.same_architectural_state(&start) {
-                    Err(idle::Reject::State)
-                } else if self.cpu.store_ops() != store0 {
-                    Err(idle::Reject::Store)
-                } else {
+                break Some(if self.cpu.same_architectural_state(&start) {
                     idle::check(&obs, &self.board)
+                } else {
+                    Err(idle::Reject::State)
                 });
             }
         };
@@ -546,33 +727,44 @@ impl Machine {
             }
             Some(Ok(())) => {
                 self.idle.accepted_at(head);
-                let fp = idle::Footprint::of(&obs, &pcs, &self.board);
+                if let Some(jit) = self.jit.as_deref_mut() {
+                    jit.add_idle_stop(head);
+                }
                 let internal = (self.cpu.ccn_reads() - ccn0, self.cpu.exceptions() - exc0);
-                let (n, len, instructions) = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
+                let counts = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
                 self.idle.stats.observed += 1;
                 self.idle.stats.accepted += 1;
-                // The proof is built before the skip, from the bytes the iteration left as it found them.
-                let counts = (n, len, instructions);
-                match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
-                    Some(proof) => {
-                        self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (n, len, instructions));
-                        self.idle.keep(proof);
+                // Fast path: if an existing cached proof matches the exact shape, refresh its
+                // `start` and `data_bytes` in place without rebuilding Footprint / Uses.
+                if let Some(proof) =
+                    self.idle.refresh_matching_cached(head, &start, &pcs, &ends, counts, &obs, &self.board, internal)
+                {
+                    self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, counts);
+                    self.idle.keep(proof);
+                } else {
+                    let fp = idle::Footprint::of(&obs, &pcs, &self.board);
+                    match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
+                        Some(proof) => {
+                            self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, counts);
+                            self.idle.keep(Box::new(proof));
+                        }
+                        None => self.skip_proven(&pcs, &ends, &fp, counts),
                     }
-                    None => self.skip_proven(&pcs, &ends, &fp, (n, len, instructions)),
                 }
             }
         }
+        self.idle.obs_scratch = obs;
+        self.idle.pcs_scratch = pcs;
+        self.idle.ends_scratch = ends;
     }
 
-    /// Skip a proven loop again from its head without executing it, when the cached proof of
-    /// `head` applies (see [`idle`]). False when there is none, it does not apply, or no whole
-    /// iteration fits before the next event; the caller then observes the iteration.
-    fn try_cached(&mut self, head: u32) -> bool {
-        let Some(proof) = self.idle.take_cached(head) else {
-            return false;
+    /// Skip a proven loop again from its head without executing it, when a cached proof of
+    /// `head` applies (see [`idle`]).
+    fn try_cached(&mut self, head: u32) -> CacheTry {
+        let Some(proof) = self.idle.take_matching_cached(&self.cpu, &self.board) else {
+            return CacheTry::Miss;
         };
-        let hit = proof.applies(&self.cpu, &self.board) && !self.interrupt_would_be_taken();
-        let skipped = hit && {
+        let skipped = !self.interrupt_would_be_taken() && {
             let before = self.steps;
             self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (proof.n, proof.len, proof.instructions));
             self.steps > before
@@ -584,7 +776,7 @@ impl Machine {
             self.idle.stats.cached += 1;
         }
         self.idle.keep(proof);
-        skipped
+        if skipped { CacheTry::Skipped } else { CacheTry::MatchedNoSkip }
     }
 
     /// Whether the CPU would accept an interrupt before its next instruction: unmasked by BL and
@@ -602,6 +794,9 @@ impl Machine {
     /// `Board::quiet_horizon` and [`Machine::jump_proven`]).
     fn skip_proven(&mut self, pcs: &[u32], ends: &[u64], fp: &idle::Footprint, (n, len, instructions): (u64, u64, u64)) {
         let now = self.cycles;
+        // The horizon reads the devices at the clock. Frames may stay behind: it predicts the units of
+        // those too.
+        self.board.flush_devices();
         let cap = self.board.quiet_horizon(fp, event_cap_base(&self.board, self.panel_seen, self.stop_at, now));
         if cap == u64::MAX || n == 0 || len == 0 {
             return;
@@ -624,9 +819,9 @@ impl Machine {
                 i += HOT_PERIOD;
             }
         }
-        let frames = self.board.dsp.frames();
+        // Whether they run now or lag.
+        self.idle.stats.quiet_frames += self.board.dsp.frames_due(now + k * len) - self.board.dsp.frames_due(now);
         self.jump_proven(now + k * len, pcs, ends, self.steps, len);
-        self.idle.stats.quiet_frames += self.board.dsp.frames() - frames;
         self.steps += k * n;
         self.cpu.retired += k * instructions;
         self.idle.stats.skipped_iterations += k;
@@ -662,8 +857,8 @@ impl Machine {
 
     /// The earliest cycle after `now` at which a device or the caller could change what the CPU
     /// sees (see [`event_cap`]).
-    fn event_cap(&self, now: u64) -> u64 {
-        event_cap(&self.board, self.panel_seen, self.stop_at, now)
+    fn event_cap(&mut self, now: u64) -> u64 {
+        event_cap_cached(&mut self.board, self.panel_seen, self.stop_at, now)
     }
 
     /// Move the clock to `target` without executing instructions. The caller guarantees that no
@@ -685,7 +880,8 @@ impl Machine {
         let now = self.cycles;
         let n = pcs.len() as u64;
         let mut at = now;
-        loop {
+        // Frames that may lag need no position of their own.
+        while !self.board.lazy.defer_frames || self.board.esp.log_enabled {
             let frame = self.board.dsp.next_frame_cycle();
             if frame > target {
                 break;
@@ -719,6 +915,63 @@ impl Machine {
     /// skipping on, a unit is at most [`IDLE_UNIT`] steps, and a unit that starts at a candidate
     /// loop head is an observed iteration (see [`Machine::observe_and_skip`]).
     pub fn run_unit(&mut self, max_steps: u64) -> u64 {
+        self.enter();
+        let steps = self.unit(max_steps);
+        self.leave();
+        steps
+    }
+
+    /// Run the idle-loop cache / candidate check at the start of a JIT unit. Returns `Some(steps)`
+    /// when a skip or recorded observation consumed the unit.
+    fn try_idle_unit(&mut self) -> Option<u64> {
+        let pc = self.cpu.pc;
+        let cache_try = if self.idle.has_cached(pc) && self.steps < self.step_limit {
+            let before = self.steps;
+            let res = self.try_cached(pc);
+            if res == CacheTry::Skipped && self.steps > before {
+                #[cfg(feature = "profiling")]
+                {
+                    self.dispatch.observe_calls += 1;
+                    self.dispatch.observe_steps += self.steps - before;
+                    self.dispatch.units += 1;
+                }
+                return Some(self.steps - before);
+            }
+            res
+        } else {
+            CacheTry::Miss
+        };
+        if cache_try == CacheTry::Miss {
+            match self.idle.candidate_or_suppress(&self.cpu) {
+                idle::Candidate::Yes => {
+                    let before = self.steps;
+                    self.observe_and_skip();
+                    #[cfg(feature = "profiling")]
+                    {
+                        self.dispatch.observe_calls += 1;
+                        self.dispatch.observe_steps += self.steps - before;
+                    }
+                    if self.steps > before {
+                        #[cfg(feature = "profiling")]
+                        {
+                            self.dispatch.units += 1;
+                        }
+                        return Some(self.steps - before);
+                    }
+                }
+                idle::Candidate::Suppress => {
+                    if let Some(jit) = self.jit.as_deref_mut() {
+                        jit.suppress_loop_stop(pc);
+                    }
+                }
+                idle::Candidate::No => {}
+            }
+        }
+        None
+    }
+
+    /// [`Machine::run_unit`] inside a run call.
+    fn unit(&mut self, max_steps: u64) -> u64 {
         let max_steps = max_steps.min(self.step_limit.saturating_sub(self.steps));
         if max_steps == 0 {
             return 0;
@@ -740,22 +993,11 @@ impl Machine {
             jit.set_loop_stops(self.idle_skip);
         }
         if self.idle_skip {
-            max_steps = max_steps.min(IDLE_UNIT);
-            if self.idle.candidate(&self.cpu) {
-                let before = self.steps;
-                self.observe_and_skip();
-                #[cfg(feature = "profiling")]
-                {
-                    self.dispatch.observe_calls += 1;
-                    self.dispatch.observe_steps += self.steps - before;
-                }
-                if self.steps > before {
-                    #[cfg(feature = "profiling")]
-                    {
-                        self.dispatch.units += 1;
-                    }
-                    return self.steps - before;
-                }
+            // No block is longer, and a run with no more steps than that ends after one.
+            let unit = if self.idle_search.active() { sh4_jit::MAX_BLOCK_STEPS as u64 } else { IDLE_UNIT };
+            max_steps = max_steps.min(unit);
+            if let Some(steps) = self.try_idle_unit() {
+                return steps;
             }
         }
         let next = {
@@ -780,6 +1022,7 @@ impl Machine {
         if let Ok((id, cap)) = next {
             self.sample();
             let steps = self.exec_block(id, cap, max_steps);
+            self.idle_search.ran(steps);
             #[cfg(feature = "profiling")]
             {
                 self.dispatch.compiled_units += 1;
@@ -812,7 +1055,7 @@ impl Machine {
     /// block timing the end may lie past `cap`: the events in between (DSP frames included) are
     /// handled by that final device advance, late by at most one unit.
     fn exec_block(&mut self, id: BlockId, cap: u64, max_steps: u64) -> u64 {
-        let Self { cpu, board, jit, panel_seen, cycles, steps, .. } = self;
+        let Self { cpu, board, jit, panel_seen, cycles, steps, stop_at, block_timing, .. } = self;
         let jit = jit.as_deref_mut().expect("jit checked by run_unit");
         let start_cycles = *cycles;
         let start = Start { cycles: start_cycles, steps: *steps };
@@ -821,7 +1064,8 @@ impl Machine {
             step_limit: max_steps,
         };
         let outcome = {
-            let mut host = Host { board: &mut *board, panel_seen: &mut *panel_seen };
+            let mut host =
+                Host { board: &mut *board, panel_seen: &mut *panel_seen, stop_at: *stop_at, resumes: *block_timing };
             jit.run(id, cpu, &mut host, start, chain)
         };
         // The interpreter leaves the board at the PC and step of the last step it ran.
@@ -847,10 +1091,72 @@ impl Machine {
     }
 }
 
+/// Advance every time-based device from cycle `prev` to `now`, lazily (see [`lazy`]): before the
+/// devices' next due cycle this only records the lag; at or past it the devices catch up to `prev`
+/// and [`advance_now`] does the whole advance `prev..now`, events included.
+#[inline]
+fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+    if now == prev {
+        return;
+    }
+    let lazy = &board.lazy;
+    if lazy.due_epoch == lazy.epoch && now < lazy.due {
+        lag(board, *panel_seen, prev, now);
+        return;
+    }
+    advance_slow(board, panel_seen, prev, now);
+}
+
+/// Record that the devices lag up to `now`; the advance `prev..now` holds no event.
+#[inline]
+fn lag(board: &mut Board, panel_seen: usize, prev: u64, now: u64) {
+    if lazy::CHECK {
+        board.check_lag(panel_seen, prev, now);
+    }
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.lagged += 1;
+    }
+    board.lazy.to = now;
+}
+
+/// [`advance_devices`] without a valid due cycle, or with an event due by `now`.
+#[inline(never)]
+fn advance_slow(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+    if board.lazy.active {
+        if board.lazy.due_epoch != board.lazy.epoch {
+            // The devices are at `from`; their due cycle is absolute (see `lazy`).
+            let (due, cap) = lazy::due_and_cap(board, *panel_seen, board.lazy.from);
+            let lazy = &mut board.lazy;
+            (lazy.due, lazy.cap) = (due, cap);
+            (lazy.due_epoch, lazy.cap_epoch) = (lazy.epoch, lazy.epoch);
+            if now < board.lazy.due {
+                #[cfg(feature = "profiling")]
+                {
+                    board.lazy.stats.lagged_after_due += 1;
+                }
+                lag(board, *panel_seen, prev, now);
+                return;
+            }
+        }
+        debug_assert_eq!(board.lazy.to, prev, "an advance does not start where the last ended");
+        board.flush_devices();
+    }
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.full += 1;
+    }
+    advance_now(board, panel_seen, prev, now);
+    let lazy = &mut board.lazy;
+    lazy.from = now;
+    lazy.to = now;
+    lazy.epoch += 1;
+}
+
 /// Advance every time-based device from cycle `prev` to `now`, in the order the machine has
 /// always used: on-chip timers, DMA completion, a new job-mode DMA job, the DSP frames due by `now`
 /// (each with its DREQ-paced units, see [`Board::run_audio_frames`]), IRL raises, panel poll.
-fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
+fn advance_now(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u64) {
     let delta = now - prev;
     if delta == 0 {
         return;
@@ -860,6 +1166,9 @@ fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u6
     if let Some(job) = board.soc.dmac.take_job_except(board.paced_mask()) {
         board.run_dma(job);
     }
+    // An event tells the CPU the time, so no frame may lag past it.
+    // Cleared first: moving their DMA units is a device access, which must not start them again.
+    board.lazy.frames_behind = false;
     board.run_audio_frames(now);
     board.uart.tick(delta);
     if !board.irl_sources.is_empty() {
@@ -870,17 +1179,63 @@ fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u6
     }
 }
 
+/// [`event_cap`] from the cache while nothing changed since it was computed. The value without
+/// `stop_at` is the same at every cycle of the lag (see [`lazy`]), and is computed from the lagging
+/// devices with their device-relative event times counted from the cycle they are at.
+#[inline]
+fn event_cap_cached(board: &mut Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
+    let lazy = &board.lazy;
+    let cap = if lazy.cap_epoch == lazy.epoch {
+        #[cfg(feature = "profiling")]
+        {
+            board.lazy.stats.cap_hits += 1;
+        }
+        board.lazy.cap
+    } else {
+        event_cap_miss(board, panel_seen, now)
+    }
+    .min(stop_at);
+    if lazy::CHECK {
+        let fresh = board.with_eager(|b| event_cap(b, panel_seen, stop_at, now));
+        assert_eq!(cap, fresh, "lazy devices: the event cap differs from the eager one");
+    }
+    cap
+}
+
+#[inline(never)]
+fn event_cap_miss(board: &mut Board, panel_seen: usize, now: u64) -> u64 {
+    #[cfg(feature = "profiling")]
+    {
+        board.lazy.stats.cap_misses += 1;
+    }
+    if !board.lazy.active {
+        return event_cap_at(board, panel_seen, u64::MAX, now, now);
+    }
+    // The devices are at `from`; both cycles are absolute (see `lazy`).
+    let (due, cap) = lazy::due_and_cap(board, panel_seen, board.lazy.from);
+    let lazy = &mut board.lazy;
+    (lazy.due, lazy.cap) = (due, cap);
+    (lazy.due_epoch, lazy.cap_epoch) = (lazy.epoch, lazy.epoch);
+    cap
+}
+
 /// The earliest cycle after `now` at which a device or the caller could change what the CPU
 /// sees: a timer underflow or overflow, an IRL raise, a DMA completion, the next DSP frame while
 /// a DREQ-paced channel is armed, a pending panel reply, or `stop_at`. `u64::MAX` when none is
 /// scheduled.
 fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
-    let mut cap = event_cap_base(board, panel_seen, stop_at, now);
+    event_cap_at(board, panel_seen, stop_at, now, now)
+}
+
+/// [`event_cap`] at `now` for devices advanced to `at` (`at <= now`, no event in between).
+fn event_cap_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u64) -> u64 {
+    let mut cap = event_cap_base_at(board, panel_seen, stop_at, at, now);
     if board.dreq_pending() {
-        // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may
-        // run past it. A block in block timing may; the frame then runs late, in the device
-        // advance at the end of the run (`exec_block`), before anything else is dispatched.
-        cap = cap.min(board.dsp.next_frame_cycle());
+        // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may run past
+        // it. In block timing that is the frame that ends a transfer (see `Board::frames_due`), and a block may
+        // run past it: the frame then runs late, in the device advance at the end of the run (`exec_block`),
+        // before anything else is dispatched.
+        cap = cap.min(board.frames_due());
     }
     cap
 }
@@ -888,24 +1243,34 @@ fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
 /// [`event_cap`] without the DSP frame boundaries: the events that end a proven idle loop's skip
 /// whatever the DMA does. Frames are bounded separately (see `Board::quiet_horizon`).
 fn event_cap_base(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
+    event_cap_base_at(board, panel_seen, stop_at, now, now)
+}
+
+/// [`event_cap_base`] at `now` for devices advanced to `at`: the device-relative event times count
+/// from `at`.
+fn event_cap_base_at(board: &Board, panel_seen: usize, stop_at: u64, at: u64, now: u64) -> u64 {
     let mut cap = stop_at;
     if let Some(c) = board.soc.cycles_to_timer_event() {
-        cap = cap.min(now + c);
+        cap = cap.min(at + c);
     }
     if let Some(r) = board.next_irl_raise(now) {
         cap = cap.min(r);
     }
     if let Some(d) = board.soc.dmac.cycles_to_event() {
-        cap = cap.min(now + d);
+        cap = cap.min(at + d);
     }
     if let Some(u) = board.uart.cycles_to_event() {
-        cap = cap.min(now + u);
+        cap = cap.min(at + u);
     }
+    cap.min(panel_cap(board, panel_seen, now))
+}
+
+/// The earliest panel poll after `now` that could give the CPU something, `u64::MAX` for none.
+fn panel_cap(board: &Board, panel_seen: usize, now: u64) -> u64 {
+    let mut cap = touch_cap(board, now).min(switch_cap(board, now));
     if board.soc.scif_out.len() > panel_seen {
         cap = cap.min((now / PANEL_POLL_CYCLES + 1) * PANEL_POLL_CYCLES);
     }
-    cap = cap.min(touch_cap(board, now));
-    cap = cap.min(switch_cap(board, now));
     cap
 }
 
@@ -970,7 +1335,7 @@ fn next_block(
     if u64::from(jit.info(id).steps) > max_steps {
         return Err(Fallback::StepsCap);
     }
-    let cap = event_cap(board, panel_seen, stop_at, now);
+    let cap = event_cap_cached(board, panel_seen, stop_at, now);
     let enters = if jit.block_timing() {
         // Block timing: the run may start while the clock is before the next event, and its last
         // unit may end past it (the devices catch up at the end of the run, see `exec_block`).
@@ -991,6 +1356,10 @@ fn next_block(
 struct Host<'a> {
     board: &'a mut Board,
     panel_seen: &'a mut usize,
+    /// The machine's [`Machine::stop_at`].
+    stop_at: u64,
+    /// Runs go on after device accesses and events (block timing).
+    resumes: bool,
 }
 
 impl JitHost for Host<'_> {
@@ -1004,6 +1373,23 @@ impl JitHost for Host<'_> {
     }
     fn advance(&mut self, from: u64, to: u64) {
         advance_devices(self.board, self.panel_seen, from, to);
+    }
+    fn resumes(&self) -> bool {
+        self.resumes
+    }
+    fn resume(&mut self, cpu: &Cpu, now: u64) -> Option<Resume> {
+        if cpu.is_sleeping() || self.board.code_pages_dirty() || self.board.flash_dirty() {
+            return None;
+        }
+        let irq = self.board.pending_interrupt().map_or(0, |(level, _)| u32::from(level) << 4);
+        if cpu.sr & (sh4::cpu::sr::BL | sh4::cpu::sr::IMASK) < irq {
+            return None;
+        }
+        let limit = event_cap_cached(self.board, *self.panel_seen, self.stop_at, now);
+        (now < limit).then_some(Resume { limit, irq })
+    }
+    fn event_state(&self) -> Option<u64> {
+        self.resumes.then_some(self.board.lazy.epoch)
     }
 }
 

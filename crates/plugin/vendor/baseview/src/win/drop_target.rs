@@ -1,3 +1,6 @@
+// The IDropTarget methods and their function pointers keep the Windows API parameter names.
+#![allow(non_snake_case)]
+
 use std::ffi::OsString;
 use std::mem::transmute;
 use std::os::windows::prelude::OsStringExt;
@@ -92,11 +95,8 @@ impl DropTarget {
         };
 
         unsafe {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let event = Event::Mouse(event);
-            let event_status =
-                window_state.handler_mut().as_mut().unwrap().on_event(&mut window, event);
+            // vxt-plugin (issue #2): queued, not a panic, if the handler is already borrowed.
+            let event_status = window_state.trigger_event(Event::Mouse(event));
 
             if let Some(pdwEffect) = pdwEffect {
                 match event_status {

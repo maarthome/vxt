@@ -18,9 +18,9 @@ impl Cpu {
         let rn = n(raw);
         let rm = m(raw);
         match op {
-            Op::Fadd => self.binary(rn, rm, |a, b| a + b, |a, b| a + b),
+            Op::Fadd => self.binary(rn, rm, |a, b| first_nan(a + b, a, b), |a, b| first_nan_d(a + b, a, b)),
             Op::Fsub => self.binary(rn, rm, |a, b| a - b, |a, b| a - b),
-            Op::Fmul => self.binary(rn, rm, |a, b| a * b, |a, b| a * b),
+            Op::Fmul => self.binary(rn, rm, |a, b| first_nan(a * b, a, b), |a, b| first_nan_d(a * b, a, b)),
             Op::Fdiv => self.binary(rn, rm, |a, b| a / b, |a, b| a / b),
             Op::Fsqrt => {
                 if self.pr() {
@@ -313,20 +313,23 @@ impl Cpu {
 
     /// `FMAC FR0, FRm, FRn`: `FRn = FR0 * FRm + FRn` (single precision only).
     ///
-    /// When an input is a NaN, the result is the first NaN of FR0, FRm, FRn (quieted by the
-    /// widening). The host would pick one by the operand order the compiler emits, which differs
-    /// between compilers (the JIT computes the same, see `sh4_jit::inline`) and between x86 and ARM.
+    /// A NaN result is the first NaN of FR0, FRm, the product and FRn (quieted by the widening): what an
+    /// x86 host gives for a multiply and an add in that operand order. It is picked here because the order
+    /// the compiler emits differs between compilers. The JIT computes the same (see `sh4_jit::inline`).
     fn fmac(&mut self, rn: usize, rm: usize) {
         let a = f64::from(self.s_in(0));
         let b = f64::from(self.s_in(rm));
         let c = f64::from(self.s_in(rn));
-        let r = a * b + c;
+        let p = a * b;
+        let r = p + c;
         let r = if !r.is_nan() {
             r
         } else if a.is_nan() {
             a
         } else if b.is_nan() {
             b
+        } else if p.is_nan() {
+            p
         } else if c.is_nan() {
             c
         } else {
@@ -335,13 +338,28 @@ impl Cpu {
         self.s_out(rn, r as f32);
     }
 
-    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, accumulated in f64.
+    /// `FIPR FVm, FVn`: `FR[4*vn+3]` = dot product of `FV[m]` and `FV[n]`, accumulated in f64
+    /// from +0. A NaN result is the first NaN met: of the operands of a product (`FVm`'s first), then the
+    /// product, then the sum, element by element, as an x86 host gives for that order (see `fmac`).
     fn fipr(&mut self, raw: u16) {
         let vn = usize::from((raw >> 10) & 3) * 4;
         let vm = usize::from((raw >> 8) & 3) * 4;
         let mut acc = 0.0f64;
         for i in 0..4 {
-            acc += f64::from(self.s_in(vm + i)) * f64::from(self.s_in(vn + i));
+            let a = f64::from(self.s_in(vm + i));
+            let b = f64::from(self.s_in(vn + i));
+            let sum = acc + a * b;
+            acc = if !sum.is_nan() {
+                sum
+            } else if acc.is_nan() {
+                acc
+            } else if a.is_nan() {
+                a
+            } else if b.is_nan() {
+                b
+            } else {
+                sum
+            };
         }
         self.s_out(vn + 3, acc as f32);
     }
@@ -389,6 +407,37 @@ impl Cpu {
             self.write32(bus, addr, v)?;
         }
         Ok(())
+    }
+}
+
+/// FADD's and FMUL's result `r` of `FRn op FRm`: when it is a NaN, the first NaN of FRn and FRm,
+/// quieted. Which input NaN the host returns depends on the operand order the compiler emits, and
+/// compilers swap an addition or a multiplication (Cranelift's x86 backend does, to fold a load;
+/// the JIT computes the same, see `sh4_jit::inline`). FSUB and FDIV are never swapped.
+fn first_nan(r: f32, a: f32, b: f32) -> f32 {
+    const QUIET: u32 = 0x0040_0000;
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        f32::from_bits(a.to_bits() | QUIET)
+    } else if b.is_nan() {
+        f32::from_bits(b.to_bits() | QUIET)
+    } else {
+        r
+    }
+}
+
+/// [`first_nan`] in double precision.
+fn first_nan_d(r: f64, a: f64, b: f64) -> f64 {
+    const QUIET: u64 = 0x0008_0000_0000_0000;
+    if !r.is_nan() {
+        r
+    } else if a.is_nan() {
+        f64::from_bits(a.to_bits() | QUIET)
+    } else if b.is_nan() {
+        f64::from_bits(b.to_bits() | QUIET)
+    } else {
+        r
     }
 }
 

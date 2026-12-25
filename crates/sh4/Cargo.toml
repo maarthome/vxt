@@ -10,5 +10,9 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 
+[features]
+# Diagnostic output of the core (the MMUCR.AT warning). Off in release builds, which print nothing.
+profiling = []
+
 [lints]
 workspace = true

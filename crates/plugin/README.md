@@ -46,17 +46,24 @@ Rescan plugins in your DAW afterwards.
 The package path is looked up in this order:
 
 1. The plugin's persisted state (`package-path`). The editor's "Choose package..." button sets it and
-   restarts the engine on the new package.
+   restarts the engine on the new package. It also writes the path to `config.txt` (see 3), so new
+   plugin instances find the package without asking again. A project that already saved a path keeps it.
 2. The environment variable `VXT_PACKAGE`, for example `export VXT_PACKAGE=/path/to/VSYNTHXTv202.zip`.
    Note that a DAW started from the Dock does not inherit shell variables; use the config file for that.
-3. The config file `~/Library/Application Support/VXT Emulator/config.txt` containing one line:
+3. The config file `config.txt` in the application support folder, containing one line:
 
    ```text
    package = /path/to/VSYNTHXTv202.zip
    ```
 
-Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/`. The file name is the
-SHA-256 of the ZIP and the snapshot format version, so a different package gets its own snapshot.
+   The folder is `~/Library/Application Support/VXT Emulator/` on macOS, `%APPDATA%\VXT Emulator\` on
+   Windows and `$XDG_DATA_HOME/VXT Emulator/` (default `~/.local/share/VXT Emulator/`) on Linux. Other
+   lines and comments in the file are kept. A path containing `#` or leading/trailing spaces can't be
+   stored there, so it stays in the instance only.
+
+Boot snapshots are cached in `~/Library/Application Support/VXT Emulator/cache/<plugin version>/`, so a
+new version starts with a fresh cache and deletes the caches of other versions (never its own). The file name is the SHA-256 of the ZIP and the snapshot format
+version, so a different package gets its own snapshot.
 Nothing from the package is written anywhere else.
 
 ## Standalone (no DAW)
@@ -94,9 +101,10 @@ useful to check start-up and logging only.
   held note, so a note cannot latch. The audio thread never waits for the lifecycle or the GUI thread:
   a new engine port is handed over through `Hub::exchange_audio` (a `try_lock`), and the port the
   audio thread gives up is dropped on the lifecycle thread. The engine's MIDI queue holds 8192 messages.
-- Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (cubic polynomial).
+- The binary exports two plugins: `VXT Emulator`, an instrument with a stereo sidechain input, and `VXT Emulator FX`, an effect with a stereo main input that takes MIDI and starts on the VC-2 card.
+- Audio out: stereo. The host sample rate is converted from 44.1 kHz with `rubato` (256-tap windowed sinc, about 4.4 ms of delay at any rate).
 
-## Vendored baseview and egui-baseview (macOS OpenGL fix)
+## Vendored baseview and egui-baseview (macOS OpenGL fix, re-entrant events)
 
 The editor's window comes from `baseview` and its egui backend `egui-baseview`. On macOS their OpenGL
 code made its own context current and then cleared the current context (`clearCurrentContext`) after
@@ -125,12 +133,75 @@ Changes (search for "Patched in by vxt-plugin" or "vxt-plugin" in `vendor/`):
 - `vendor/baseview/src/macos/window.rs` and `view.rs`: `WindowInner::close` now emits
   `WindowEvent::WillClose` to the handler before it tears the window down. Before this, only a close
   from the window's close button did. The handler is called only if it is not already borrowed.
+- `vendor/baseview/src/deferred.rs` (new), `src/macos/window.rs`, `src/win/window.rs`,
+  `src/win/drop_target.rs` (issue #2): a window event that arrives while the handler is borrowed (a
+  sheet or modal loop started inside `on_frame` makes the window resign key status or dispatches
+  messages to it) is queued and delivered, in order, when that borrow ends, and its status is
+  `EventStatus::Ignored`. Before, `borrow_mut` panicked inside the native callback, which aborts the
+  host. A frame that arrives while the handler is borrowed is skipped. On Windows the keyboard state
+  is no longer borrowed twice when `PeekMessageW` re-enters the window procedure, and a window
+  destroyed from inside a handler call leaks its state rather than freeing it under that call. The
+  X11 backend owns its handler outright and is never re-entered, so it is unchanged.
+  `vendor/baseview/examples/reenter_on_frame.rs` (macOS) makes the window lose key status from inside
+  `on_frame` and checks that nothing aborts.
+- `vendor/baseview/src/capture.rs` (new), `src/win/window.rs` (issue #4): the Windows window tracks
+  which mouse buttons are down instead of counting them, and handles `WM_CAPTURECHANGED`. When the
+  capture is taken away mid-drag (another window's `SetCapture`, a menu, Alt-Tab, `WM_CANCELMODE`),
+  it forgets those buttons and sends the handler a `ButtonReleased` for each, so the drag ends. Before,
+  the counter never returned to 0, every later click took the capture and never released it, and the
+  host's window could not be moved or clicked. The state is stored before `ReleaseCapture`, whose
+  nested `WM_CAPTURECHANGED` then finds nothing down. macOS and X11 have no such counter.
+- `vendor/baseview/src/close.rs` (new), `src/win/window.rs`, `Cargo.toml` (winapi
+  `processthreadsapi`): the Windows `WindowHandle::close`, which the editor handle calls when the
+  host closes the editor, destroys the window at once instead of posting it a message to destroy
+  itself. The window's state owns the handler, and through the GUI context the plugin instance and
+  its threads, and was freed only when the host next dispatched messages: a host that destroyed the
+  plugin and unloaded the library first left all of that running in unmapped code, and the process
+  crashed. The close is still posted when it comes from another thread or while the window's
+  procedure is on the stack (counted per window for the whole of `wnd_proc`), where destroying would
+  free the state under that call; nothing is done if the window is already gone. A window destroyed
+  by a posted close no longer has its freed state read by the rest of that `wnd_proc` call. macOS
+  already closes at once; X11 now waits for its window thread (next item).
+- `vendor/baseview/src/window_thread.rs` (new), `src/x11/window.rs`, `src/x11/event_loop.rs`: the X11
+  `WindowHandle::close` waits until the window's thread has closed the window and returned, instead of
+  only setting a flag that the thread read at its next wake-up while nothing waited for it. That thread
+  owns the handler, and through the GUI context the plugin instance and its threads, so all of that,
+  and the thread running the library's code, outlived the host's destroy: the plugin's `Drop` ran at
+  some later time on that thread, possibly after the host had unloaded the library. `close` wakes the
+  thread's `poll` through a socket pair polled with the X connection, then waits for it, at most 2 s:
+  a thread stuck on something the closing thread holds (a host callback waiting for the host's main
+  thread) is left to finish on its own, as before, instead of hanging the host. On the window's own
+  thread `close` still only sets the flag. Dropping the handle without `close` now closes the same way;
+  before, nothing closed that window.
 - `vendor/egui-baseview/src/window.rs`: handles `WillClose` by calling `Renderer::destroy`.
+- `vendor/baseview/src/window.rs` and `src/win/window.rs` (`Window::is_visible`),
+  `vendor/egui-baseview/src/window.rs`: while the window, or the host window around it, is hidden or
+  minimised, frames are not drawn. The UI code still runs, since it also records notes and applies
+  edits, and texture changes are held until the next drawn frame. A minimised window cost 60 frames a
+  second, a whole core with NVIDIA's OpenGL driver (GTX 1060). Windows only: elsewhere
+  `is_visible` is always true.
+- `vendor/egui-baseview` and `vendor/nih_plug_egui` re-export `egui_glow`, for the HD skin's 3D background.
+- `vendor/nih_plug_egui/src/editor.rs`: no vsync on Windows. Intel's OpenGL driver busy-waits for the
+  vertical blank in `SwapBuffers`, which took about 90 % of a core on the UI thread (HD Graphics 630);
+  baseview's 15 ms frame timer paces the frames there. Other systems keep vsync.
+- `vendor/egui-baseview/src/window.rs`: on Windows, a frame that looks like the one on screen is not
+  drawn. The UI code runs at every tick as before, and its shapes, size and texture changes are compared
+  with those last drawn, so a widget needs no repaint request of its own. The picture is drawn at least
+  once a second all the same, in case the system lost it. The HD skin's 3D background moves 30 times a
+  second and keeps its paint callback in between, since a new callback always counts as a change.
+- `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: on Windows, synchronous debug output is on,
+  which keeps NVIDIA's driver from running the GL calls on a thread of its own. That thread spun
+  between frames and took a whole core while the editor was open (GTX 1060: 120 to 25 % of a core for
+  the standalone, idle). Drivers without debug output are left alone.
 - `vendor/egui-baseview/src/renderer/opengl/renderer.rs`: `Renderer::destroy` deletes the painter's GL
   objects while the window's own context is current, then restores the previous one. The painter is
   no longer dropped on whatever context the host has current. If `destroy` never ran, the painter's
   objects are leaked (they are freed with the NSOpenGLContext) rather than deleted in a foreign context.
 - `Cargo.toml`: `[patch]` entries, and `vendor/*` excluded from the workspace.
+- Warnings, since CI builds with `-D warnings` and a patched crate's lints are not capped:
+  `vendor/baseview/Cargo.toml` declares objc's `cfg(feature = "cargo-clippy")`, `src/win/window.rs`
+  names its elided lifetimes, `src/win/drop_target.rs` allows the Windows API parameter names, and
+  `vendor/nih_plug_egui/src/widgets/param_slider.rs` types a float literal.
 
 Not verified in VCV (the user's check): that VCV's interface survives the editor being closed and
 reopened. The standalone opens and runs without errors (`--backend dummy`); a window open and close
@@ -183,8 +254,8 @@ LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dr
   Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-JetBrainsMono.txt`.
 - Roboto Condensed (`assets/fonts/RobotoCondensed-Regular.ttf`, `RobotoCondensed-Bold.ttf`): Copyright 2011
   Google Inc. SIL Open Font License 1.1, text in `assets/fonts/OFL-RobotoCondensed.txt`.
-- Geist (`assets/fonts/Geist-Regular-Variable.ttf`) and Geist Mono (`assets/fonts/GeistMono-Regular-Variable.ttf`):
-  Copyright 2024 The Geist Project Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-Geist.txt`.
+- Geist and Geist Mono, through the Zerosize Audio UI kit (`zerosize-ui`, MIT or Apache-2.0): Copyright 2024
+  The Geist Project Authors. SIL Open Font License 1.1, text in the kit's `assets/fonts/OFL.txt`.
 - On macOS the binary also includes Apple's AudioUnitSDK (Apache-2.0) and free-audio's clap-wrapper with fmt and ghc::filesystem (MIT), through the clap-wrapper crate (MIT or Apache-2.0).
 
 ## Known limits (phase 1)

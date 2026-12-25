@@ -1396,6 +1396,7 @@ namespace esp
 			code.init(runtime.environment());
 			EmitErrors errors;
 			code.setErrorHandler(&errors);
+#ifndef ASMJIT_NO_LOGGING
 			// Diagnostics: with ESP_JIT_DUMP=<directory> in the environment, every kernel's
 			// listing (the allocated code on x86) is written there, numbered in compile order.
 			asmjit::FileLogger logger;
@@ -1412,12 +1413,15 @@ namespace esp
 					code.setLogger(&logger);
 				}
 			}
+#endif
 			typename Isa::Assembler assembler(&code);
 			JitEmitter emitter(assembler, program, clocks);
 			emitter.emit();
 			auto fn = Isa::finish(runtime, code, assembler, errors.failed);
+#ifndef ASMJIT_NO_LOGGING
 			if (dumpFile)
 				std::fclose(dumpFile);
+#endif
 			return fn;
 		}
 	};

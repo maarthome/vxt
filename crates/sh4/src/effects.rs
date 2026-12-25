@@ -31,6 +31,10 @@ pub struct Effects {
     pub fpu: bool,
     /// Reads or writes `ssr`, `spc`, `sgr` or `dbr`.
     pub exc: bool,
+    /// Reads or writes `mach` or `macl`.
+    pub mac: bool,
+    /// Reads the store queues (`PREF`).
+    pub pref: bool,
     /// Not covered by the guarantees above: RTE, writes to SR, the banked-register forms,
     /// TRAPA, SLEEP and illegal opcodes. Nothing can be assumed about such an instruction.
     pub strict: bool,
@@ -40,9 +44,19 @@ pub struct Effects {
 
 impl Effects {
     /// No register effects at all.
-    pub const NONE: Self = Self { reads: 0, writes: 0, fpu: false, exc: false, strict: false, delayed: false };
+    pub const NONE: Self =
+        Self { reads: 0, writes: 0, fpu: false, exc: false, mac: false, pref: false, strict: false, delayed: false };
     /// An instruction nothing is known about.
-    pub const STRICT: Self = Self { reads: 0xFFFF, writes: 0, fpu: true, exc: true, strict: true, delayed: false };
+    pub const STRICT: Self = Self {
+        reads: 0xFFFF,
+        writes: 0,
+        fpu: true,
+        exc: true,
+        mac: true,
+        pref: true,
+        strict: true,
+        delayed: false,
+    };
 
     const fn rw(reads: u16, writes: u16) -> Self {
         Self { reads, writes, ..Self::NONE }
@@ -54,6 +68,14 @@ impl Effects {
 
     const fn exc(self) -> Self {
         Self { exc: true, ..self }
+    }
+
+    const fn mac(self) -> Self {
+        Self { mac: true, ..self }
+    }
+
+    const fn pref(self) -> Self {
+        Self { pref: true, ..self }
     }
 
     const fn delayed(self) -> Self {
@@ -97,11 +119,11 @@ pub const fn effects(op: Op, raw: u16) -> Effects {
         AddI | Dt => Effects::rw(rn, rn),
         Neg | Negc | ExtsB | ExtsW | ExtuB | ExtuW => Effects::rw(rm, rn),
         CmpEqI => Effects::rw(r0, 0),
-        CmpEq | CmpHs | CmpGe | CmpHi | CmpGt | CmpStr | Div0s | Dmuls | Dmulu | MulL | MulsW
-        | MuluW => Effects::rw(rn | rm, 0),
+        CmpEq | CmpHs | CmpGe | CmpHi | CmpGt | CmpStr | Div0s => Effects::rw(rn | rm, 0),
+        Dmuls | Dmulu | MulL | MulsW | MuluW => Effects::rw(rn | rm, 0).mac(),
         CmpPz | CmpPl => Effects::rw(rn, 0),
         Div0u => Effects::NONE,
-        MacL | MacW => Effects::rw(rn | rm, rn | rm),
+        MacL | MacW => Effects::rw(rn | rm, rn | rm).mac(),
 
         // ---- logic ----
         And | Or | Xor => Effects::rw(rn | rm, rn),
@@ -122,14 +144,20 @@ pub const fn effects(op: Op, raw: u16) -> Effects {
         Braf | Bsrf | Jmp | Jsr => Effects::rw(rn, 0).delayed(),
 
         // ---- system ----
-        Clrmac | Clrs | Clrt | Sets | Sett | Nop | Ldtlb => Effects::NONE,
-        Ocbi | Ocbp | Ocbwb | Pref | LdcGbr | LdcVbr | LdsMach | LdsMacl | LdsPr => Effects::rw(rn, 0),
+        Clrmac => Effects::NONE.mac(),
+        Clrs | Clrt | Sets | Sett | Nop | Ldtlb => Effects::NONE,
+        Pref => Effects::rw(rn, 0).pref(),
+        Ocbi | Ocbp | Ocbwb | LdcGbr | LdcVbr | LdsPr => Effects::rw(rn, 0),
+        LdsMach | LdsMacl => Effects::rw(rn, 0).mac(),
         LdcSsr | LdcSpc | LdcDbr => Effects::rw(rn, 0).exc(),
-        LdcLGbr | LdcLVbr | LdsLMach | LdsLMacl | LdsLPr => Effects::rw(rn, rn),
+        LdcLGbr | LdcLVbr | LdsLPr => Effects::rw(rn, rn),
+        LdsLMach | LdsLMacl => Effects::rw(rn, rn).mac(),
         LdcLSsr | LdcLSpc | LdcLDbr => Effects::rw(rn, rn).exc(),
-        StcSr | StcGbr | StcVbr | StsMach | StsMacl | StsPr => Effects::rw(0, rn),
+        StcSr | StcGbr | StcVbr | StsPr => Effects::rw(0, rn),
+        StsMach | StsMacl => Effects::rw(0, rn).mac(),
         StcSsr | StcSpc | StcSgr | StcDbr => Effects::rw(0, rn).exc(),
-        StcLSr | StcLGbr | StcLVbr | StsLMach | StsLMacl | StsLPr => Effects::rw(rn, rn),
+        StcLSr | StcLGbr | StcLVbr | StsLPr => Effects::rw(rn, rn),
+        StsLMach | StsLMacl => Effects::rw(rn, rn).mac(),
         StcLSsr | StcLSpc | StcLSgr | StcLDbr => Effects::rw(rn, rn).exc(),
 
         // ---- floating point ----
@@ -352,9 +380,15 @@ mod tests {
                 if !e.exc {
                     assert!(same_exc(&a, &cpu), "{what}: touches SSR..DBR but is not exc");
                 }
-                // An FPU state that differs must not change anything else when not `fpu`, nor
-                // SSR..DBR when not `exc`.
+                if !e.mac {
+                    assert_eq!((a.mach, a.macl), (cpu.mach, cpu.macl), "{what}: touches MACH/MACL but is not mac");
+                }
+                // An FPU, SSR..DBR, r_bank, MAC, or SQ state that differs must not change anything else
+                // when not declared.
                 let mut moved = cpu.clone();
+                for r in &mut moved.r_bank {
+                    *r ^= 0xA5A5_5A5A;
+                }
                 if !e.fpu {
                     moved.fpul ^= 0x5A5A_5A5A;
                     moved.fr[0][3] ^= 0x0101_0101;
@@ -363,13 +397,23 @@ mod tests {
                 if !e.exc {
                     (moved.ssr, moved.spc, moved.sgr, moved.dbr) = (rng.ptr(), rng.ptr(), rng.ptr(), rng.ptr());
                 }
+                if !e.mac {
+                    moved.mach ^= 0x1234_5678;
+                    moved.macl ^= 0x8765_4321;
+                }
+                if !e.pref {
+                    moved.sq[0][0] ^= 0x55;
+                }
                 if let Some((c, cc, lc)) = run(&moved, &mut bus) {
                     assert_eq!(
-                        (c.r, c.pc, c.sr, c.mach, c.macl, c.pr, c.gbr, cc),
-                        (a.r, a.pc, a.sr, a.mach, a.macl, a.pr, a.gbr, ca),
-                        "{what}: depends on FPU or SSR..DBR state it does not declare"
+                        (c.r, c.pc, c.sr, c.pr, c.gbr, cc),
+                        (a.r, a.pc, a.sr, a.pr, a.gbr, ca),
+                        "{what}: depends on state it does not declare"
                     );
-                    assert_eq!(lc, la, "{what}: memory depends on FPU or SSR..DBR state it does not declare");
+                    if e.mac {
+                        assert_eq!((c.mach, c.macl), (a.mach, a.macl), "{what}: MAC depends on undeclared state");
+                    }
+                    assert_eq!(lc, la, "{what}: memory depends on state it does not declare");
                 }
             }
             if e.writes & !changed != 0 && !may_keep(op, raw) {
@@ -384,13 +428,16 @@ mod tests {
     fn same_state_except_lets_only_the_named_fields_differ() {
         use crate::MayDiffer;
         let base = Cpu::new();
-        let all = MayDiffer { r: 0xFFFF, fpu: true, exc: true, events: true };
-        let cases: [(fn(&mut Cpu), MayDiffer); 5] = [
+        let all = MayDiffer { r: 0xFFFF, fpu: true, exc: true, events: true, bank: true, mac: true, sq: true };
+        let cases: [(fn(&mut Cpu), MayDiffer); 8] = [
             (|c| c.r[6] = 1, MayDiffer { r: 1 << 6, ..MayDiffer::NOTHING }),
             (|c| c.fpul = 1, MayDiffer { fpu: true, ..MayDiffer::NOTHING }),
             (|c| c.fr[1][15] = 1, MayDiffer { fpu: true, ..MayDiffer::NOTHING }),
             (|c| c.spc = 1, MayDiffer { exc: true, ..MayDiffer::NOTHING }),
             (|c| c.ccn.intevt = 1, MayDiffer { events: true, ..MayDiffer::NOTHING }),
+            (|c| c.r_bank[6] = 1, MayDiffer { bank: true, ..MayDiffer::NOTHING }),
+            (|c| c.macl = 1, MayDiffer { mac: true, ..MayDiffer::NOTHING }),
+            (|c| c.sq[1][7] = 1, MayDiffer { sq: true, ..MayDiffer::NOTHING }),
         ];
         for (change, may) in cases {
             let mut c = base.clone();
@@ -398,10 +445,18 @@ mod tests {
             assert!(!c.same_architectural_state(&base));
             assert!(!c.same_state_except(&base, MayDiffer::NOTHING));
             assert!(c.same_state_except(&base, may), "{may:?}");
-            let others = MayDiffer { r: !may.r, fpu: !may.fpu, exc: !may.exc, events: !may.events };
+            let others = MayDiffer {
+                r: !may.r,
+                fpu: !may.fpu,
+                exc: !may.exc,
+                events: !may.events,
+                bank: !may.bank,
+                mac: !may.mac,
+                sq: !may.sq,
+            };
             assert!(!c.same_state_except(&base, others), "{may:?}: only its own field may differ");
         }
-        for change in [|c: &mut Cpu| c.r_bank[6] = 1, |c: &mut Cpu| c.sr ^= sr::T, |c: &mut Cpu| c.pr = 1] {
+        for change in [|c: &mut Cpu| c.sr ^= sr::T, |c: &mut Cpu| c.pr = 1, |c: &mut Cpu| c.gbr = 1] {
             let mut c = base.clone();
             change(&mut c);
             assert!(!c.same_state_except(&base, all), "always compared");

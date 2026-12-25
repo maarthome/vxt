@@ -10,10 +10,10 @@
 
 use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{MFX_TYPES, MatrixField, SynthCatalog, addr_zone, dt1_nib4_u16, dt1_u7};
+use zerosize_ui::{Icon, Type, metrics};
 
-use super::kit;
 use super::page_matrix::{self, Section};
-use super::theme::{self, font_mono, font_ui_bold, with_alpha};
+use super::theme::{self, with_alpha};
 use super::{ActivePicker, NativeAction, NativeUiState};
 
 /// Crisp obsidian overlay picker for PCM waveforms or 42 MFX types.
@@ -71,7 +71,7 @@ fn picker_layer(
     ui.painter().rect_filled(modal, CornerRadius::same(4), theme::CARD);
     ui.painter().rect_stroke(modal, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
 
-    let hdr = Rect::from_min_size(modal.min, Vec2::new(modal.width(), 28.0));
+    let hdr = Rect::from_min_size(modal.min, Vec2::new(modal.width(), HEADER_H));
     ui.painter().rect_filled(hdr, CornerRadius::same(3), theme::CARD_HEADER);
     let title = match picker {
         ActivePicker::PcmWave { osc2 } => if osc2 { "SELECT OSC 2 PCM WAVEFORM" } else { "SELECT OSC 1 PCM WAVEFORM" }.to_owned(),
@@ -79,25 +79,33 @@ fn picker_layer(
         ActivePicker::MatrixSource { slot } => format!("SELECT SOURCE · CONTROL {}", slot + 1),
         ActivePicker::MatrixDest { slot, second } => format!("SELECT DESTINATION {} · CONTROL {}", if second { 2 } else { 1 }, slot + 1),
     };
-    ui.painter().text(Pos2::new(hdr.left() + 10.0, hdr.center().y), Align2::LEFT_CENTER, title, font_ui_bold(ui.painter(), 11.5), theme::INK);
+    let _ = zerosize_ui::paint_tracked(ui.painter(), Pos2::new(hdr.left() + PAD, hdr.center().y), Align2::LEFT_CENTER, &title, Type::BUTTON, theme::INK);
 
-    let close_r = Rect::from_min_size(Pos2::new(hdr.right() - 28.0, hdr.top() + 3.0), Vec2::new(24.0, 22.0));
+    let close_r = Rect::from_center_size(Pos2::new(hdr.right() - PAD - CLOSE_W / 2.0, hdr.center().y), Vec2::new(CLOSE_W, metrics::BUTTON_H));
     let close_resp = ui.interact(close_r, ui.id().with("picker_close"), Sense::click());
-    ui.painter().text(close_r.center(), Align2::CENTER_CENTER, "×", font_ui_bold(ui.painter(), 14.0), theme::INK_SEC);
+    let close_color = if close_resp.hovered() { theme::INK } else { theme::INK_SEC };
+    Icon::Close.paint(ui.painter(), close_r.center(), close_color);
     let click_in_dialog = scrim.interact_pointer_pos().is_some_and(|p| modal.contains(p));
     if close_resp.clicked() || (scrim.clicked() && !click_in_dialog) {
         *close = true;
         return;
     }
 
-    let search_r = Rect::from_min_size(Pos2::new(modal.left() + 8.0, hdr.bottom() + 6.0), Vec2::new(modal.width() - 16.0, 24.0));
+    let search_r = Rect::from_min_size(Pos2::new(modal.left() + PAD, hdr.bottom() + GAP), Vec2::new(modal.width() - 2.0 * PAD, metrics::FIELD_H));
     ui.painter().rect_filled(search_r, CornerRadius::same(2), theme::TELEMETRY);
     ui.painter().rect_stroke(search_r, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE), StrokeKind::Inside);
-    let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(search_r.shrink2(Vec2::new(6.0, 2.0))));
-    s_ui.add(egui::TextEdit::singleline(&mut state.picker_search).frame(false).hint_text("Filter…").text_color(theme::INK).desired_width(search_r.width() - 12.0));
+    let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(search_r.shrink2(Vec2::new(PAD, metrics::SPACE_2))));
+    s_ui.add(
+        egui::TextEdit::singleline(&mut state.picker_search)
+            .frame(false)
+            .font(Type::VALUE_SM.font())
+            .hint_text("Filter…")
+            .text_color(theme::INK)
+            .desired_width(search_r.width() - 2.0 * PAD),
+    );
 
     let q = state.picker_search.trim().to_ascii_lowercase();
-    let list_r = Rect::from_min_max(Pos2::new(modal.left() + 8.0, search_r.bottom() + 6.0), Pos2::new(modal.right() - 8.0, modal.bottom() - 8.0));
+    let list_r = Rect::from_min_max(Pos2::new(modal.left() + PAD, search_r.bottom() + GAP), Pos2::new(modal.right() - PAD, modal.bottom() - PAD));
     let mut l_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_r));
     l_ui.set_clip_rect(list_r);
 
@@ -115,19 +123,19 @@ fn picker_layer(
         }
     };
 
-    let row_h = 22.0;
-    let col_w = (list_r.width() - 16.0) * 0.5;
+    let row_h = ROW_H;
+    let col_w = (list_r.width() - metrics::SPACE_4) * 0.5;
     egui::ScrollArea::vertical().id_salt(("vxt_picker_scroll", picker)).max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
         for r in range {
-            let (rr, _) = ui.allocate_exact_size(Vec2::new(list_r.width() - 10.0, row_h), Sense::hover());
+            let (rr, _) = ui.allocate_exact_size(Vec2::new(list_r.width() - metrics::SPACE_3, row_h), Sense::hover());
             match &rows[r] {
                 PickerRow::Heading(text) => {
-                    let _ = kit::spaced_label(ui.painter(), Pos2::new(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, text, 7.5, 1.2, theme::INK_SEC);
+                    let _ = zerosize_ui::paint_tracked(ui.painter(), Pos2::new(rr.left() + CELL_PAD, rr.center().y), Align2::LEFT_CENTER, text, Type::CAPTION, theme::INK_SEC);
                 }
                 PickerRow::Pair(cells) => {
                     for (c, cell_item) in cells.iter().enumerate() {
                         let Some((val, lbl)) = cell_item else { continue };
-                        let cell = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * (col_w + 4.0), rr.top() + 1.0), Vec2::new(col_w, row_h - 2.0));
+                        let cell = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * (col_w + CELL_GAP), rr.top() + 2.0), Vec2::new(col_w, row_h - 4.0));
                         let resp = ui.interact(cell, ui.id().with(("pick_it", *val)), Sense::click());
                         let sel = *val == current;
                         if resp.hovered() || sel {
@@ -136,13 +144,7 @@ fn picker_layer(
                         if sel {
                             ui.painter().rect_stroke(cell, CornerRadius::same(2), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
                         }
-                        ui.painter().with_clip_rect(cell.shrink2(Vec2::new(4.0, 0.0))).text(
-                            Pos2::new(cell.left() + 6.0, cell.center().y),
-                            Align2::LEFT_CENTER,
-                            lbl,
-                            font_mono(ui.painter(), 9.5),
-                            theme::INK,
-                        );
+                        let _ = zerosize_ui::paint_tracked(&ui.painter().with_clip_rect(cell.shrink2(Vec2::new(CELL_PAD, 0.0))), Pos2::new(cell.left() + CELL_PAD, cell.center().y), Align2::LEFT_CENTER, lbl, Type::VALUE_SM, theme::INK);
                         if resp.clicked() {
                             *chosen = Some(*val);
                         }
@@ -153,6 +155,16 @@ fn picker_layer(
     });
 
 }
+
+/// Geometry of the picker: the header and close button, the gaps between the header, the search field
+/// and the list, the padding inside a cell and the rows of the list (the kit's sizes, doubled).
+const HEADER_H: f32 = 56.0;
+const PAD: f32 = metrics::SPACE_6;
+const GAP: f32 = metrics::SPACE_3;
+const CLOSE_W: f32 = 40.0;
+const ROW_H: f32 = 44.0;
+const CELL_PAD: f32 = metrics::SPACE_3;
+const CELL_GAP: f32 = metrics::SPACE_2;
 
 /// One row of a picker's list: a heading over a group, or up to two entries side by side.
 enum PickerRow {
@@ -194,7 +206,7 @@ fn pair_rows(items: Vec<(u16, String)>) -> Vec<PickerRow> {
 
 /// The entries of the PCM wave and MFX type pickers, filtered by the lower-case query `q`. Each is
 /// its value and its label.
-fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<(u16, String)> {
+pub(super) fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<(u16, String)> {
     match picker {
         ActivePicker::MatrixSource { .. } | ActivePicker::MatrixDest { .. } => Vec::new(),
         ActivePicker::PcmWave { .. } => {

@@ -25,30 +25,36 @@ pub mod vc1;
 pub mod vc2;
 pub(crate) mod random;
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use nih_plug_egui::egui::{self, CornerRadius, Pos2, Rect, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Vec2};
 use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::{CardImage, PatchNames};
 
+use crate::analyzer::analysis::Analyzer;
+use super::page_analyzer::PageState;
+
 pub(crate) use page_patches::patches_page;
+
+/// The index of the ANALYZER page in both cards' navigation: the eighth, after their seven pages.
+pub(crate) const ANALYZER_PAGE: usize = 7;
 use random_run::CardRandom;
 use crate::native_ui::random_run::RunKind;
 
 use super::kit::{self, RingSize, RingSpec};
+use super::{BODY_MARGIN, NAV_H, PAGE_TOP, STATUS_H};
 use super::theme;
 use super::NativeAction;
 
-/// Height of the status line at the top of a card editor.
-pub(crate) const STATUS_H: f32 = 24.0;
-/// Height of the navigation line at the bottom.
-pub(crate) const NAV_H: f32 = 40.0;
-/// Side margin of the page body.
-pub(crate) const BODY_MARGIN: f32 = 24.0;
-/// Space between the status line's hairline and a page's first row.
-pub(crate) const PAGE_TOP: f32 = 16.0;
 /// Gap between status line items.
-pub(crate) const STATUS_GAP: f32 = 12.0;
+pub(crate) const STATUS_GAP: f32 = zerosize_ui::metrics::SPACE_6;
+/// Gap between a status line caption and the item after it.
+pub(crate) const CAPTION_GAP: f32 = zerosize_ui::metrics::SPACE_4;
+
+/// A caption in the kit's caption style, anchored at `at`; returns its width.
+pub(crate) fn caption_at(painter: &egui::Painter, at: Pos2, align: Align2, text: &str, color: Color32) -> f32 {
+    zerosize_ui::paint_tracked(painter, at, align, text, zerosize_ui::Type::CAPTION, color).width()
+}
 
 /// How a parameter's raw byte is shown to the player.
 #[derive(Clone, Copy)]
@@ -138,6 +144,13 @@ pub struct CardUiState {
     pub has_state: bool,
     /// The last image generation taken from the engine.
     pub engine_generation: u64,
+    /// The image the loaded program came with: while `following`, every image the sync adopts.
+    /// Alt-click returns a control to its byte.
+    reference: Vec<u8>,
+    /// Whether the reference follows the engine. Set by a first image, a Program Change and a reset;
+    /// cleared by the first local edit or RANDOM roll. Limit: an edit right after a Program Change, before
+    /// that program's image arrives, keeps the old program's image as the reference.
+    following: bool,
     last_local_edit: Option<Instant>,
     last_sent: Vec<u8>,
     /// The VC-1 editor's page and selections.
@@ -152,6 +165,10 @@ pub struct CardUiState {
     pub names_generation: u64,
     /// The RANDOM state: the AMOUNT slider, the run in progress and the UNDO snapshot.
     pub random: CardRandom,
+    /// The HD ANALYZER page's analysis of the output, fed by the editor while the page is live.
+    pub(crate) analyzer: Analyzer,
+    /// The HD ANALYZER page's own state, shared by both cards.
+    pub(crate) analyzer_page: PageState,
     /// Whether the audio thread reports the output muted, set by the editor each frame.
     pub audio_muted: bool,
     /// The number of MIDI messages the engine has still to send, set by the editor each frame.
@@ -163,6 +180,8 @@ impl CardUiState {
     pub fn reset(&mut self) {
         self.model = None;
         self.local.clear();
+        self.reference.clear();
+        self.following = true;
         self.has_state = false;
         self.engine_generation = 0;
         self.last_local_edit = None;
@@ -178,9 +197,9 @@ impl CardUiState {
         self.model
     }
 
-    /// Take a newer image from the engine, unless the pointer is held or a local edit is under
-    /// 350 ms old (the engine's copy may not have the edit yet). A first image, or one of another
-    /// card, is always taken.
+    /// Take a newer image from the engine, unless a local edit is still fresh (see
+    /// [`super::edit_settled`]): the engine's copy may not have it yet. A first image, or one of
+    /// another card, is always taken.
     pub fn sync_from_engine(&mut self, incoming: Option<CardImage>, pointer_down: bool) {
         self.sync_from_engine_at(incoming, pointer_down, Instant::now());
     }
@@ -198,16 +217,29 @@ impl CardUiState {
             return;
         }
         let first = self.model != Some(model) || !self.has_state;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
+        let settled = super::edit_settled(self.last_local_edit, pointer_down, now);
         if !(first || settled) {
             return;
         }
         let len = model.image_len();
         self.local = (0..len).map(|i| image.byte(i).unwrap_or(0)).collect();
+        if first {
+            self.following = true;
+        }
+        if self.following && self.reference != self.local {
+            self.reference.clone_from(&self.local);
+        }
         self.model = Some(model);
         self.has_state = image.is_complete();
         self.engine_generation = image.generation;
         self.last_sent.clear();
+    }
+
+    /// The byte of `p` in the image the loaded program came with, clamped to the parameter's range;
+    /// `None` before any image is adopted.
+    #[must_use]
+    pub fn reference_value(&self, p: &Param) -> Option<u8> {
+        self.reference.get(p.offset).map(|&b| b.clamp(p.min, p.max))
     }
 
     /// The raw byte at `offset` (0 outside the image).
@@ -242,6 +274,7 @@ impl CardUiState {
             return;
         }
         self.local[offset..offset + values.len()].copy_from_slice(values);
+        self.following = false;
         self.last_local_edit = Some(Instant::now());
         let msg = card_sysex::dt1(model, model.address_of(offset), values);
         if msg != self.last_sent {
@@ -259,6 +292,7 @@ impl CardUiState {
             return false;
         }
         self.random.clear_undo();
+        self.following = true;
         let mut bytes = Vec::with_capacity(8);
         if let Some((msb, lsb)) = bank {
             bytes.extend_from_slice(&[0xB0, 0x00, msb & 0x7F, 0xB0, 0x20, lsb & 0x7F]);
@@ -271,7 +305,8 @@ impl CardUiState {
     }
 }
 
-/// A value ring bound to `p`: drag, scroll or double-click (default) write the parameter.
+/// A value ring bound to `p`: drag, scroll or a typed value write the parameter; Alt-click resets it to
+/// the default. Double-click to type, Alt-click to reset.
 #[allow(clippy::too_many_arguments, reason = "a widget: its place, look, label, state and parameter")]
 pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) {
     let show = p.show;
@@ -280,8 +315,9 @@ pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str
         value: i32::from(st.value(p)),
         min: i32::from(p.min),
         max: i32::from(p.max),
-        default: i32::from(p.default),
+        default: i32::from(st.reference_value(p).unwrap_or(p.default)),
         signed: false,
+        entry_at: None,
     };
     if let Some(v) = kit::value_ring_with(ui, id, slot, size, &spec, &|raw| show.text(raw)) {
         st.set(actions, p.offset, v.clamp(i32::from(p.min), i32::from(p.max)) as u8);
@@ -329,7 +365,7 @@ pub fn ring_row(ui: &mut egui::Ui, id: &str, row: Rect, size: RingSize, st: &mut
 
 /// A segment selector bound to `p`, whose `Show` must be `Words` (the words are the options, raw
 /// `p.min` being the first). `origin` is the left end of the baseline centre. Returns the width.
-pub fn words(ui: &mut egui::Ui, id: &str, origin: Pos2, size: f32, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) -> f32 {
+pub fn words(ui: &mut egui::Ui, id: &str, origin: Pos2, size: zerosize_ui::Type, st: &mut CardUiState, actions: &mut Vec<NativeAction>, p: &Param) -> f32 {
     let Show::Words(all) = p.show else { return 0.0 };
     let lo = usize::from(p.min);
     let hi = (usize::from(p.max) + 1).min(all.len());
@@ -347,12 +383,6 @@ pub fn switch(ui: &mut egui::Ui, id: &str, rect: Rect, label: &str, st: &mut Car
     if kit::toggle(ui, id, rect, label, on) {
         st.set(actions, p.offset, u8::from(!on));
     }
-}
-
-/// The navigation line: `labels` spread across `rect`, the active one ink with an orange dot above
-/// it. Returns the clicked index, if a different one was clicked.
-pub fn nav(ui: &mut egui::Ui, id: &str, rect: Rect, labels: &[&str], active: usize) -> Option<usize> {
-    kit::nav_line(ui, id, rect, labels, active, BODY_MARGIN)
 }
 
 /// The status line's right end: the LCD, SETUP and PANIC keys.
@@ -373,8 +403,10 @@ pub fn frame(screen: Rect) -> (Rect, Rect, Rect) {
     (status, content, nav)
 }
 
-/// Draw the editor of the card the image is of inside `screen` (640 × 480).
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState) -> Vec<NativeAction> {
+/// Draw the editor of the card the image is of inside `screen` (640 × 480). The opaque backdrop is
+/// painted only when `backdrop` is set (see `native_ui::draw`). While `setup` is open the body is left
+/// empty for SETUP's page. Returns the actions and the body's rect, where that page goes.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, backdrop: bool, setup: bool) -> (Vec<NativeAction>, Rect) {
     let mut actions = Vec::new();
     st.tick(&mut actions, Instant::now());
     if st.is_random_running() {
@@ -382,13 +414,16 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState) -> Vec<Native
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
     child.set_clip_rect(screen);
-    child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
+    if backdrop {
+        child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);
+    }
     match st.model {
-        Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions),
-        Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions),
+        Some(Model::Vc1) => vc1::draw(&mut child, screen, st, &mut actions, setup),
+        Some(Model::Vc2) => vc2::draw(&mut child, screen, st, &mut actions, setup),
         None => {}
     }
-    actions
+    let (_, content, _) = frame(screen);
+    (actions, content)
 }
 
 /// Shared by both editors' preview tests: a complete image of `model` filled by `fill`.
@@ -427,6 +462,7 @@ pub(crate) fn sample_names(model: Model) -> PatchNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn shows_write_notes_words_and_signs() {
@@ -459,5 +495,128 @@ mod tests {
         st.set(&mut actions, 5 * 128 + 0x0C, 1);
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(bytes, &vec![0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x05, 0x0C, 0x01, 0x5E, 0xF7]);
+    }
+
+    /// A pointer the host reports held after its release was lost does not keep the engine's images
+    /// out for good.
+    #[test]
+    fn a_stuck_pointer_does_not_freeze_the_card_page() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        let t = Instant::now();
+        st.sync_from_engine_at(Some(image(1, 10)), true, t);
+        st.sync_from_engine_at(Some(image(2, 20)), true, t);
+        assert_eq!(st.value(&level), 20, "no edit to guard");
+
+        let mut actions = Vec::new();
+        st.set(&mut actions, 128, 15);
+        st.sync_from_engine_at(Some(image(3, 30)), true, Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.value(&level), 15, "a held drag keeps its value");
+        st.sync_from_engine_at(Some(image(4, 40)), true, Instant::now() + Duration::from_secs(4));
+        assert_eq!(st.value(&level), 40, "a stuck pointer stops guarding");
+    }
+
+    /// The reference is the image a program loaded with: the first image, and the images the engine
+    /// reports until the user's first edit. A settled image after that edit does not replace it, and a
+    /// Program Change makes the following images the new program's.
+    #[test]
+    fn the_reference_is_the_image_a_program_loaded_with() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10)), false);
+        assert_eq!(st.reference_value(&level), Some(10));
+
+        let mut actions = Vec::new();
+        st.set(&mut actions, 128, 15);
+        st.sync_from_engine_at(Some(image(2, 20)), false, Instant::now() + Duration::from_secs(1));
+        assert_eq!(st.value(&level), 20, "the settled image is shown");
+        assert_eq!(st.reference_value(&level), Some(10), "but after the edit it is not the loaded program's");
+
+        assert!(st.program_change(&mut actions, None, 5));
+        st.sync_from_engine(Some(image(3, 40)), false);
+        assert_eq!(st.reference_value(&level), Some(40));
+    }
+
+    #[test]
+    fn a_reference_byte_is_clamped_to_the_parameter_range() {
+        let p = Param::new(128, 0, 100);
+        let st = sample_state(Model::Vc1, |_| 120);
+        assert_eq!(st.reference_value(&p), Some(100));
+        assert_eq!(CardUiState::default().reference_value(&p), None);
+    }
+
+    /// After a Program Change every block of the new program is the reference, not only the first one:
+    /// the reference equals the last image adopted.
+    #[test]
+    fn the_reference_takes_every_block_of_a_new_card_program() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len).map(|_| fill).collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10)), false);
+        let mut actions = Vec::new();
+        assert!(st.program_change(&mut actions, None, 5));
+        st.sync_from_engine(Some(image(2, 20)), false);
+        st.sync_from_engine(Some(image(3, 30)), false);
+        assert_eq!(st.reference_value(&level), Some(30));
+    }
+
+    /// An edit freezes the reference: after a Program Change and a local edit, an image that carries the
+    /// edit does not replace the reference, which keeps the byte it had before the edit.
+    #[test]
+    fn an_edit_freezes_the_reference() {
+        let model = Model::Vc1;
+        let image = |generation: u64, fill: u8, at: Option<(usize, u8)>| {
+            let mut image = CardImage::new(model);
+            for block in model.blocks() {
+                let data: Vec<u8> = (block.offset..block.offset + block.len)
+                    .map(|i| match at {
+                        Some((offset, value)) if offset == i => value,
+                        _ => fill,
+                    })
+                    .collect();
+                let _ = image.apply(&card_sysex::Dt1 { model, addr: model.address_of(block.offset), data });
+            }
+            image.generation = generation;
+            image
+        };
+        let level = Param::new(128, 0, 127);
+        let mut st = CardUiState::default();
+        st.sync_from_engine(Some(image(1, 10, None)), false);
+        let mut actions = Vec::new();
+        assert!(st.program_change(&mut actions, None, 5));
+        st.set(&mut actions, 128, 99);
+        let later = Instant::now() + Duration::from_secs(1);
+        st.sync_from_engine_at(Some(image(2, 10, Some((128, 99)))), false, later);
+        assert_eq!(st.value(&level), 99, "the edit is in the local copy");
+        assert_eq!(st.reference_value(&level), Some(10), "the reference keeps the byte before the edit");
     }
 }

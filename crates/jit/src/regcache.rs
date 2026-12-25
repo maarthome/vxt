@@ -110,29 +110,99 @@ pub struct Touch {
 pub struct Consts {
     /// The CPU the steps run on (I64 pointer).
     pub cpu: Value,
-    /// The RAM map of the run (I64 pointer to its entries). Inline memory accesses read it.
+    /// The RAM map of the run (I64 pointer to its 16 MiB entries). Inline loads read it.
     pub ram_map: Value,
-    /// The code-page bitmap, for inline stores (I64 pointer).
-    pub code_bits: Value,
-    /// The run's cycle limit (I64): a unit may be entered only while its first step ends before it,
-    /// and every later step runs only when it ends before it.
-    pub cycle_limit: Value,
-    /// The run's step limit (I64): a unit may be entered only while its steps fit in it.
-    pub step_limit: Value,
+    /// The 1 MiB write map of the run (I64 pointer). Inline stores read it; clean chunks skip `code_bits`.
+    pub write_map: Value,
+    /// The run's cycle limit (I64) when held in a register (exact timing checks it on every step);
+    /// in block timing it is loaded lazily from `ctx` at edges/loops/chains to free a register.
+    pub cycle_limit: Option<Value>,
 }
 
 impl Consts {
     /// Load the invariants from the context. Call once, in the entry block.
-    pub fn load(b: &mut FunctionBuilder, ctx: Value) -> Self {
+    pub fn load(b: &mut FunctionBuilder, ctx: Value, hold_cycle_limit: bool) -> Self {
         let t = MemFlagsData::trusted();
         let ctx_off = |field: usize| field as i32;
         let cpu = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, cpu)));
         let ram_map = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, ram_map)));
-        let code_bits = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, code_bits)));
-        let cycle_limit = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, cycle_limit)));
-        let step_limit = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, step_limit)));
-        Self { cpu, ram_map, code_bits, cycle_limit, step_limit }
+        let write_map = b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, write_map)));
+        let cycle_limit =
+            hold_cycle_limit.then(|| b.ins().load(types::I64, t, ctx, ctx_off(offset_of!(BlockCtx, cycle_limit))));
+        Self { cpu, ram_map, write_map, cycle_limit }
     }
+
+    /// Return the cycle limit, using the cached register in exact timing or loading from `ctx`.
+    pub fn cycle_limit(self, b: &mut FunctionBuilder, ctx: Value) -> Value {
+        self.cycle_limit.unwrap_or_else(|| {
+            b.ins().load(types::I64, MemFlagsData::trusted(), ctx, offset_of!(BlockCtx, cycle_limit) as i32)
+        })
+    }
+
+    /// Load the step limit from `ctx` (only checked at edges, loop-backs, and chains).
+    pub fn step_limit(b: &mut FunctionBuilder, ctx: Value) -> Value {
+        b.ins().load(types::I64, MemFlagsData::trusted(), ctx, offset_of!(BlockCtx, step_limit) as i32)
+    }
+}
+
+/// Select the subset of touched registers to hold in Cranelift SSA variables for Pass 2, capped to
+/// the host's comfortable register budget so large multi-unit regions do not spill hot registers.
+#[must_use]
+pub fn select_held(touch: Touch, counts: &[u32; NREG]) -> u64 {
+    let all = touch.read | touch.wrote;
+    let max_int: usize = if cfg!(target_arch = "aarch64") { 14 } else { 8 };
+    let max_fr: usize = if cfg!(target_arch = "aarch64") { 24 } else { 12 };
+
+    let int_mask = all & ((1u64 << 19) - 1);
+    let held_int = if (int_mask.count_ones() as usize) <= max_int {
+        int_mask
+    } else {
+        let mut mask = 0u64;
+        let mut rem = max_int;
+        // Always prioritize T (avoids SR read-modify-write on every branch/compare).
+        if int_mask & Reg::T.bit() != 0 {
+            mask |= Reg::T.bit();
+            rem -= 1;
+        }
+        let mut cand: [(u32, u8); 19] = [(0, 0); 19];
+        let mut n = 0usize;
+        for i in 0..19u8 {
+            if i == Reg::T.0 {
+                continue;
+            }
+            if int_mask & (1u64 << i) != 0 {
+                cand[n] = (counts[usize::from(i)], i);
+                n += 1;
+            }
+        }
+        cand[..n].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, i) in cand[..n].iter().take(rem) {
+            mask |= 1u64 << i;
+        }
+        mask
+    };
+
+    let fr_mask = all & !((1u64 << 19) - 1);
+    let held_fr = if (fr_mask.count_ones() as usize) <= max_fr {
+        fr_mask
+    } else {
+        let mut cand: [(u32, u8); 32] = [(0, 0); 32];
+        let mut n = 0usize;
+        for i in 19..NREG as u8 {
+            if fr_mask & (1u64 << i) != 0 {
+                cand[n] = (counts[usize::from(i)], i);
+                n += 1;
+            }
+        }
+        cand[..n].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut mask = 0u64;
+        for &(_, i) in cand[..n].iter().take(max_fr) {
+            mask |= 1u64 << i;
+        }
+        mask
+    };
+
+    held_int | held_fr
 }
 
 /// The cached registers of one function: which are held in variables, which of those are dirty,
@@ -148,6 +218,8 @@ pub struct RegCache {
     read: u64,
     /// Registers written by the inline code so far.
     wrote: u64,
+    /// Access count per register during this emission (used to rank registers in [`select_held`]).
+    counts: [u32; NREG],
     /// Registers whose value is known to be unaffected by the DN flush: its exponent is not zero,
     /// or it is a signed zero (see `inline::flush`). A compile-time fact about the value, valid
     /// whether the register is cached or in memory. It is set by the code that produces such a
@@ -167,13 +239,19 @@ impl RegCache {
                 vars[reg.index()] = Some(b.declare_var(ty));
             }
         }
-        Self { k, dirty, vars, read: 0, wrote: 0, unflushed: 0 }
+        Self { k, dirty, vars, read: 0, wrote: 0, counts: [0; NREG], unflushed: 0 }
     }
 
     /// The registers recorded so far.
     #[must_use]
     pub fn touch(&self) -> Touch {
         Touch { read: self.read, wrote: self.wrote }
+    }
+
+    /// Access counts recorded per register during this emission.
+    #[must_use]
+    pub const fn counts(&self) -> [u32; NREG] {
+        self.counts
     }
 
     /// Define every held variable from the CPU. Used at entry and after every helper call.
@@ -261,6 +339,7 @@ impl RegCache {
     /// The current value of `reg` as bits (I32; T is 0 or 1).
     pub fn get(&mut self, b: &mut FunctionBuilder, reg: Reg) -> Value {
         self.read |= reg.bit();
+        self.counts[reg.index()] = self.counts[reg.index()].saturating_add(1);
         match self.vars[reg.index()] {
             Some(var) => {
                 let v = b.use_var(var);
@@ -275,6 +354,7 @@ impl RegCache {
     pub fn get_f32(&mut self, b: &mut FunctionBuilder, reg: Reg) -> Value {
         debug_assert!(reg.is_fr(), "f32 view of a non-FR register");
         self.read |= reg.bit();
+        self.counts[reg.index()] = self.counts[reg.index()].saturating_add(1);
         match self.vars[reg.index()] {
             Some(var) => b.use_var(var),
             None => mem_get_f32(b, self.k.cpu, reg),
@@ -284,6 +364,7 @@ impl RegCache {
     /// Set `reg` to `value` as bits (I32; for T a 0 or 1 value).
     pub fn set(&mut self, b: &mut FunctionBuilder, reg: Reg, value: Value) {
         self.wrote |= reg.bit();
+        self.counts[reg.index()] = self.counts[reg.index()].saturating_add(1);
         match self.vars[reg.index()] {
             Some(var) => {
                 debug_assert!(self.dirty & reg.bit() != 0, "held write not in the dirty set");
@@ -299,6 +380,7 @@ impl RegCache {
     pub fn set_f32(&mut self, b: &mut FunctionBuilder, reg: Reg, value: Value) {
         debug_assert!(reg.is_fr(), "f32 view of a non-FR register");
         self.wrote |= reg.bit();
+        self.counts[reg.index()] = self.counts[reg.index()].saturating_add(1);
         match self.vars[reg.index()] {
             Some(var) => {
                 debug_assert!(self.dirty & reg.bit() != 0, "held write not in the dirty set");

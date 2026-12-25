@@ -184,6 +184,11 @@ impl<const LG2_ERAM: u32> Esp<LG2_ERAM> {
     /// each cycle from the frame cycle to `end`, calling `pulse_edge` where the cycle reaches
     /// `fall` or `rise`, and `sync` after the frame.
     pub fn begin_frame(&mut self, clocks: u32) -> Option<FramePlan> {
+        // The kernel's frames start from the same phase as the interpreter's.
+        for core in &mut self.rt.core {
+            core.acc_a.normalize_head();
+            core.acc_b.normalize_head();
+        }
         if self.program_dirty {
             self.refresh_program_caches();
         }
@@ -800,5 +805,48 @@ impl<const LG2_ERAM: u32> Esp<LG2_ERAM> {
             InhibitKind::Mailbox => self.rt.mailbox = [0; 4],
             InhibitKind::WriteLatch => self.rt.eram.write_latch = 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Esp17;
+
+    /// Sets both accumulators of both cores to a non-zero head with distinct history, so a
+    /// normalization that rotates the line is observable.
+    fn set_rings(e: &mut Esp17) {
+        for core in &mut e.runtime_mut().core {
+            core.acc_a.head = 1;
+            core.acc_a.hist = [10, 20, 30];
+            core.acc_b.head = 2;
+            core.acc_b.hist = [40, 50, 60];
+        }
+    }
+
+    fn assert_normalized(e: &Esp17) {
+        for core in &e.runtime().core {
+            assert_eq!(core.acc_a.head, 0);
+            assert_eq!(core.acc_a.hist, [20, 30, 10]);
+            assert_eq!(core.acc_b.head, 0);
+            assert_eq!(core.acc_b.hist, [60, 40, 50]);
+        }
+    }
+
+    #[test]
+    fn begin_frame_normalizes_the_accumulator_rings() {
+        let mut e = Esp17::new();
+        e.configuration[2] |= 0x80;
+        set_rings(&mut e);
+        assert!(e.begin_frame(768).is_some());
+        assert_normalized(&e);
+    }
+
+    #[test]
+    fn begin_frame_normalizes_the_accumulator_rings_when_the_clock_is_stopped() {
+        let mut e = Esp17::new();
+        e.iram_inhibit = 1;
+        set_rings(&mut e);
+        assert!(e.begin_frame(768).is_none());
+        assert_normalized(&e);
     }
 }

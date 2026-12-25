@@ -4,8 +4,26 @@
 //! one active thing on screen (selected tab, edited value, active zone, power-on LED, drag).
 
 use nih_plug_egui::egui::{Color32, FontId, Painter};
+use zerosize_ui::{Neutrals, Skin};
 
 use crate::skin;
+
+/// VXT's neutrals: the darker greys the editor has always drawn, as strengths from the ground
+/// (`#0A0A0A`) toward the ink (`#EDEDED`), in place of the kit's brighter defaults.
+pub const NEUTRALS: Neutrals = Neutrals {
+    ink_2: 0.564,    // INK_SEC #8A8A8A: captions, button labels, idle tabs
+    ink_3: 0.564,    // INK_SEC: sub-labels, idle segment options
+    line_hi: 0.2115, // HAIRLINE_HI #3A3A3A: control outlines, knob tracks
+    ink_off: 0.2996, // INK_MUTED #4E4E4E: disabled text
+    grid: 0.1498,    // GRID #2C2C2C: graph dots
+    line: 0.141,     // HAIRLINE #2A2A2A: dividers
+    press: 0.0352,   // ELEVATED #121212: pressed wash, popover body
+    field: 0.0705,   // HOVER #1A1A1A: fields, hovered cells
+    well: 0.0132,    // TELEMETRY #070707: graph wells
+};
+
+/// The kit skin every VXT editor draws with: the studio colours and VXT's own neutrals.
+pub const SKIN: Skin = Skin::STUDIO.with_neutrals(NEUTRALS);
 
 /// Screen ground (`#0A0A0A`).
 pub const VOID: Color32 = Color32::from_rgb(0x0A, 0x0A, 0x0A);
@@ -60,4 +78,24 @@ pub fn font_ui(painter: &Painter, size: f32) -> FontId {
 pub fn font_ui_bold(painter: &Painter, size: f32) -> FontId {
     // Geist has one weight drawn here (400); bold is not faked by stroking.
     skin::geist(painter, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The named colours here and the kit skin are the same palette.
+    #[test]
+    fn the_theme_is_the_kit_skin() {
+        assert_eq!((SKIN.ground, SKIN.ink, SKIN.accent), (VOID, INK, ACCENT));
+        assert_eq!(SKIN.ink_2(), INK_SEC);
+        assert_eq!(SKIN.ink_3(), INK_SEC);
+        assert_eq!(SKIN.line_hi(), HAIRLINE_HI);
+        assert_eq!(SKIN.ink_off(), INK_MUTED);
+        assert_eq!(SKIN.grid(), GRID);
+        assert_eq!(SKIN.line(), HAIRLINE);
+        assert_eq!(SKIN.press(), ELEVATED);
+        assert_eq!(SKIN.field(), HOVER);
+        assert_eq!(SKIN.well(), TELEMETRY);
+    }
 }

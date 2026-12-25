@@ -82,15 +82,3 @@ pub fn setup(code: &[u16]) -> (Cpu, TestBus) {
     cpu.r[15] = 0x8000_F000;
     (cpu, bus)
 }
-
-/// Step until PC == `stop` (P2 address, e.g. 0xA000_0010) or `max` steps elapse.
-/// Panics if `stop` is not reached.
-pub fn run_to(cpu: &mut Cpu, bus: &mut TestBus, stop: u32, max: u32) {
-    for _ in 0..max {
-        if cpu.pc == stop {
-            return;
-        }
-        cpu.step(bus);
-    }
-    assert_eq!(cpu.pc, stop, "did not reach {stop:#010x} within {max} steps");
-}

@@ -92,7 +92,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let top = content.top();
 
     // Hero: the envelope across the full width.
-    let well = Rect::from_min_max(Pos2::new(left, top), Pos2::new(content.right(), top + 140.0));
+    let well = Rect::from_min_max(Pos2::new(left, top), Pos2::new(content.right(), top + 280.0));
     let times: Vec<u8> = env.times.iter().map(|x| st.value(x)).collect();
     let end = st.value(&env.end);
     let levels = [st.value(&env.levels[0]), st.value(&env.levels[1]), st.value(&env.levels[2]), st.value(&env.sustain), if end != 0 { 100 } else { 0 }];
@@ -117,21 +117,21 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     }
 
     // Big numerals under the graph.
-    let num_top = top + 164.0;
+    let num_top = top + 328.0;
     let big = |ui: &mut egui::Ui, st: &mut CardUiState, actions: &mut Vec<NativeAction>, id: &str, x: f32, width: f32, label: &str, param: Param| {
         let value = i32::from(st.value(&param));
         let range = (i32::from(param.min), i32::from(param.max));
-        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(param.default), 56.0) {
+        if let Some(v) = page_amp::big_value(ui, id, Pos2::new(x, num_top), width, label, value, range, i32::from(st.reference_value(&param).unwrap_or(param.default)), 112.0) {
             st.set(actions, param.offset, v.clamp(range.0, range.1) as u8);
         }
     };
     match stage {
         Stage::Tvf => {
-            big(ui, st, actions, "vc1_tvf_cut", left, 200.0, "CUTOFF", p::P_CUTOFF.at(base));
-            big(ui, st, actions, "vc1_tvf_res", left + 220.0, 160.0, "RESO", p::P_RESO.at(base));
+            big(ui, st, actions, "vc1_tvf_cut", left, 400.0, "CUTOFF", p::P_CUTOFF.at(base));
+            big(ui, st, actions, "vc1_tvf_res", left + 440.0, 320.0, "RESO", p::P_RESO.at(base));
         }
         Stage::Tva => {
-            big(ui, st, actions, "vc1_tva_lvl", left, 200.0, "LEVEL", p::P_LEVEL.at(base));
+            big(ui, st, actions, "vc1_tva_lvl", left, 400.0, "LEVEL", p::P_LEVEL.at(base));
         }
     }
 
@@ -171,6 +171,6 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
     let slot = ROW_RING.slot_height();
     for (i, row) in rows.iter().enumerate() {
         let id = format!("vc1_env_row{i}");
-        ring_row(ui, &id, band(content, 262.0 + 64.0 * i as f32, slot), ROW_RING, st, actions, row);
+        ring_row(ui, &id, band(content, 520.0 + 128.0 * i as f32, slot), ROW_RING, st, actions, row);
     }
 }

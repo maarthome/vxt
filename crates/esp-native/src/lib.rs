@@ -64,6 +64,14 @@ pub struct Statistics {
     pub adopted: u64,
     /// Compiles that produced no kernel.
     pub failed: u64,
+    /// Frames of `native` run by a second-tier kernel (`upstream/esp/esp_specialize.h`).
+    pub specialized: u64,
+    /// Second-tier compile requests.
+    pub specialized_compiles: u64,
+    /// Machine code bytes of the last second-tier kernel.
+    pub specialized_code: u64,
+    /// State slots the last second-tier kernel takes as constant.
+    pub specialized_constants: u64,
 }
 
 /// Error from [`NativeEsp::new`].
@@ -227,6 +235,73 @@ impl NativeEsp {
         unsafe { ffi::esp_native_read_iram(self.raw.as_ptr(), core, offset) }
     }
 
+    /// Runs one complete board audio frame in a single FFI call: `run_program(clocks)`, read the
+    /// 8 DAC taps (`0xa0..0xae`) and 8 DMA return taps (`0x90..0x9e`) left-justified, write the 8
+    /// input words (`0x20..0x2e`, zeros when `in_words` is `None`) and optional external stereo
+    /// inputs (`0x10..0x12`), `sync()`, and drain/count DINT `(edges, falls)`.
+    pub fn run_audio_frame(
+        &mut self,
+        clocks: u32,
+        in_words: Option<&[i32; 8]>,
+        ext_in: Option<&[i32; 2]>,
+    ) -> ([i32; 8], [i32; 8], u64, u64) {
+        let mut dac_outs = [0i32; 8];
+        let mut dma_outs = [0i32; 8];
+        let mut edges = 0u64;
+        let mut falls = 0u64;
+        let in_ptr = in_words.map_or(std::ptr::null(), |a| a.as_ptr());
+        let ext_ptr = ext_in.map_or(std::ptr::null(), |a| a.as_ptr());
+        // SAFETY: raw is valid until Drop; output arrays and counters are stack-allocated with exact sizes.
+        unsafe {
+            ffi::esp_native_run_audio_frame(
+                self.raw.as_ptr(),
+                clocks,
+                in_ptr,
+                ext_ptr,
+                dac_outs.as_mut_ptr(),
+                dma_outs.as_mut_ptr(),
+                &raw mut edges,
+                &raw mut falls,
+            );
+        }
+        (dac_outs, dma_outs, edges, falls)
+    }
+
+    /// [`run_audio_frame`](Self::run_audio_frame) for each frame of `in_words` in a row, in one FFI
+    /// call. Returns the DINT `(edges, falls)` of all of them.
+    ///
+    /// # Panics
+    ///
+    /// When the slices do not all hold the same number of frames.
+    pub fn run_audio_frames(
+        &mut self,
+        clocks: u32,
+        in_words: &[[i32; 8]],
+        ext_in: Option<&[[i32; 2]]>,
+        dac_outs: &mut [[i32; 8]],
+        dma_outs: &mut [[i32; 8]],
+    ) -> (u64, u64) {
+        let n = in_words.len();
+        assert!(dac_outs.len() == n && dma_outs.len() == n && ext_in.is_none_or(|e| e.len() == n), "frame counts differ");
+        let frames = u32::try_from(n).expect("a batch of frames fits 32 bits");
+        let (mut edges, mut falls) = (0u64, 0u64);
+        // SAFETY: raw is valid until Drop; every slice holds `frames` arrays of the size the call uses.
+        unsafe {
+            ffi::esp_native_run_audio_frames(
+                self.raw.as_ptr(),
+                frames,
+                clocks,
+                in_words.as_ptr().cast(),
+                ext_in.map_or(std::ptr::null(), |e| e.as_ptr().cast()),
+                dac_outs.as_mut_ptr().cast(),
+                dma_outs.as_mut_ptr().cast(),
+                &raw mut edges,
+                &raw mut falls,
+            );
+        }
+        (edges, falls)
+    }
+
     /// Runs `clocks` DSP clocks. Follow with [`sync`](Self::sync) before reading outputs.
     pub fn run_program(&mut self, clocks: u32) {
         // SAFETY: raw is valid until Drop. The receive trampoline may run inside this call;
@@ -278,10 +353,20 @@ impl NativeEsp {
     }
 
     pub fn statistics(&self) -> Statistics {
-        let mut out = [0u64; 5];
-        // SAFETY: raw is valid until Drop; out has room for the five counters.
+        let mut out = [0u64; 9];
+        // SAFETY: raw is valid until Drop; out has room for the nine counters.
         unsafe { ffi::esp_native_stats(self.raw.as_ptr(), out.as_mut_ptr()) };
-        Statistics { interpreted: out[0], native: out[1], compiles: out[2], adopted: out[3], failed: out[4] }
+        Statistics {
+            interpreted: out[0],
+            native: out[1],
+            compiles: out[2],
+            adopted: out[3],
+            failed: out[4],
+            specialized: out[5],
+            specialized_compiles: out[6],
+            specialized_code: out[7],
+            specialized_constants: out[8],
+        }
     }
 
     /// Full state dump in the reference harness's text format (see `shim/esp_native.cpp`).
@@ -390,6 +475,27 @@ mod ffi {
         pub fn esp_native_read_iram(chip: *const EspNativeChip, core: u32, offset: u8) -> i32;
         pub fn esp_native_run_program(chip: *mut EspNativeChip, clocks: u32);
         pub fn esp_native_sync(chip: *mut EspNativeChip);
+        pub fn esp_native_run_audio_frames(
+            chip: *mut EspNativeChip,
+            frames: u32,
+            clocks: u32,
+            in_words: *const i32,
+            ext_in: *const i32,
+            dac_outs: *mut i32,
+            dma_outs: *mut i32,
+            out_edges: *mut u64,
+            out_falls: *mut u64,
+        );
+        pub fn esp_native_run_audio_frame(
+            chip: *mut EspNativeChip,
+            clocks: u32,
+            in_words: *const i32,
+            ext_in: *const i32,
+            dac_outs: *mut i32,
+            dma_outs: *mut i32,
+            out_edges: *mut u64,
+            out_falls: *mut u64,
+        );
         pub fn esp_native_read_dint(chip: *const EspNativeChip) -> u8;
         pub fn esp_native_dint_edge_count(chip: *const EspNativeChip) -> u32;
         pub fn esp_native_dint_edge(chip: *const EspNativeChip, i: u32, out: *mut u32);

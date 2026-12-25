@@ -78,14 +78,66 @@ use sh4::{Cpu, MayDiffer};
 
 use crate::board::{Board, Region};
 
-/// Number of loop-head records kept; the head address selects the record.
-const SLOTS: usize = 64;
+/// Number of loop-head records kept; power of two so the head address indexes by mask.
+const SLOTS: usize = 256;
+
+/// Cached proofs retained per head slot (LRU, most recently matched first).
+const MAX_PROOFS_PER_SLOT: usize = 8;
+
+/// Consecutive visits at the same loop head with changing registers before the JIT suppresses its
+/// automatic loop stop (active compute loop rather than an idle loop).
+const SUPPRESS_AFTER_CHANGED: u8 = 8;
+
+/// Outcome of [`Detector::candidate_or_suppress`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate {
+    /// Not a candidate; continue normal execution.
+    No,
+    /// Same register state as previous visit and not backing off: observe and try to skip.
+    Yes,
+    /// Active compute loop (repeatedly changing state at this PC): suppress its automatic JIT stop.
+    Suppress,
+}
 
 /// Longest iteration (in steps) that is observed. Longer loops are left to execute normally.
 pub const MAX_ITERATION_STEPS: u64 = 4096;
 
 /// Candidate visits skipped after a rejection, doubling per rejection up to `2^MAX_BACKOFF`.
 const MAX_BACKOFF: u32 = 12;
+
+/// Steps between two searches for an idle loop that compiled code runs without a stop.
+const SEARCH_EVERY: u64 = 1 << 23;
+
+/// Blocks run one at a time in a search: enough to pass a loop of half as many blocks twice.
+const SEARCH_BLOCKS: u32 = 64;
+
+/// When to look for an idle loop whose head is no stop of the compiled code (its stop was suppressed
+/// while the loop was active, or the loop goes on inside a region). Such a loop only shows itself when a
+/// run happens to end at its head twice in a row, so now and then a few runs end after every block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Search {
+    /// Steps run since the last search.
+    steps: u64,
+    /// Blocks left in this search.
+    blocks: u32,
+}
+
+impl Search {
+    /// Whether the next run is to end after one block.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.blocks > 0
+    }
+
+    /// Count a run of `steps` steps.
+    pub fn ran(&mut self, steps: u64) {
+        self.blocks = self.blocks.saturating_sub(1);
+        self.steps += steps;
+        if self.steps >= SEARCH_EVERY {
+            *self = Self { steps: 0, blocks: SEARCH_BLOCKS };
+        }
+    }
+}
 
 /// The CPU state that a loop iteration can read or change, apart from memory. The cheap
 /// candidate test compares these; the observation compares the full architectural state.
@@ -109,18 +161,38 @@ impl Regs {
             fr: c.fr,
         }
     }
+
+    #[inline]
+    fn matches(&self, c: &Cpu) -> bool {
+        self.r == c.r
+            && self.misc
+                == [c.sr, c.gbr, c.vbr, c.ssr, c.spc, c.sgr, c.dbr, c.mach, c.macl, c.pr, c.pc, c.fpscr, c.fpul]
+            && self.bank == c.r_bank
+            && self.fr == c.fr
+    }
+
+    #[inline]
+    fn fill_from(&mut self, c: &Cpu) {
+        self.r = c.r;
+        self.bank = c.r_bank;
+        self.misc = [c.sr, c.gbr, c.vbr, c.ssr, c.spc, c.sgr, c.dbr, c.mach, c.macl, c.pr, c.pc, c.fpscr, c.fpul];
+        self.fr = c.fr;
+    }
 }
 
 /// The last visit of one loop head.
 #[derive(Clone, Copy, Debug, Default)]
 struct Visit {
-    valid: bool,
+    /// Epoch at which this slot was last filled (matches `Detector::epoch` when valid).
+    epoch: u64,
     pc: u32,
     regs: Regs,
     /// Rejections so far at this head (sets the back-off).
     rejects: u32,
     /// Candidate visits still to ignore after a rejection.
     quiet: u32,
+    /// Consecutive visits at `pc` whose registers differed from the previous visit.
+    changed_streak: u8,
     stores: u64,
     devices: u64,
     cycles: u64,
@@ -186,10 +258,19 @@ pub enum Reject {
 #[derive(Debug)]
 pub struct Detector {
     slots: Vec<Visit>,
-    /// The last accepted proof per head slot (kept across [`Detector::reset`]).
-    cached: Vec<Option<CachedProof>>,
+    /// Current visit epoch; incremented on [`Detector::reset`] for O(1) invalidation.
+    epoch: u64,
+    /// Accepted proofs per head slot (kept across [`Detector::reset`], up to `MAX_PROOFS_PER_SLOT`).
+    #[allow(clippy::vec_box, reason = "CachedProof is ~650 B; boxing avoids memmove on LRU reorder")]
+    cached: Vec<Vec<Box<CachedProof>>>,
     /// Per-head profile, filled only while profiling.
     pub profile: BTreeMap<u32, LoopStat>,
+    /// Scratch buffers reused across `observe_and_skip` calls to avoid per-observation allocations.
+    pub obs_scratch: Observation,
+    /// Scratch PC trace reused across `observe_and_skip` calls.
+    pub pcs_scratch: Vec<u32>,
+    /// Scratch step-end cycle trace reused across `observe_and_skip` calls.
+    pub ends_scratch: Vec<u64>,
     /// Skipper counts.
     pub stats: Stats,
 }
@@ -198,8 +279,12 @@ impl Default for Detector {
     fn default() -> Self {
         Self {
             slots: vec![Visit::default(); SLOTS],
-            cached: vec![None; SLOTS],
+            epoch: 1,
+            cached: vec![Vec::new(); SLOTS],
             profile: BTreeMap::new(),
+            obs_scratch: Observation::default(),
+            pcs_scratch: Vec::new(),
+            ends_scratch: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -208,46 +293,136 @@ impl Default for Detector {
 impl Detector {
     /// Forget every visit; called whenever the machine skips or an event may change the picture.
     pub fn reset(&mut self) {
-        for s in &mut self.slots {
-            s.valid = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            for s in &mut self.slots {
+                s.epoch = 0;
+            }
         }
     }
 
+    #[inline]
     fn slot(&mut self, pc: u32) -> &mut Visit {
-        &mut self.slots[(pc as usize >> 1) % SLOTS]
+        &mut self.slots[(pc as usize >> 1) & (SLOTS - 1)]
     }
 
-    /// Take the cached proof of head `pc` out of its slot, if there is one for exactly that head.
+    /// Whether any cached proof is stored for head `pc`.
+    #[inline]
+    #[must_use]
+    pub fn has_cached(&self, pc: u32) -> bool {
+        let i = (pc as usize >> 1) & (SLOTS - 1);
+        self.cached[i].iter().any(|c| c.head == pc)
+    }
+
+    /// Take the first cached proof of head `pc` out of its slot, if there is one for that head.
     /// Give it back with [`Detector::keep`].
-    pub fn take_cached(&mut self, pc: u32) -> Option<CachedProof> {
-        let i = (pc as usize >> 1) % SLOTS;
-        if self.cached[i].as_ref().is_some_and(|c| c.head == pc) { self.cached[i].take() } else { None }
+    pub fn take_cached(&mut self, pc: u32) -> Option<Box<CachedProof>> {
+        let i = (pc as usize >> 1) & (SLOTS - 1);
+        let pos = self.cached[i].iter().position(|c| c.head == pc)?;
+        Some(self.cached[i].remove(pos))
     }
 
-    /// Store `proof` in the slot of its head, replacing what was there.
-    pub fn keep(&mut self, proof: CachedProof) {
-        let i = (proof.head as usize >> 1) % SLOTS;
-        self.cached[i] = Some(proof);
+    /// Take a cached proof for `cpu.pc` that applies to `(cpu, board)` right now, if any.
+    pub fn take_matching_cached(&mut self, cpu: &Cpu, board: &Board) -> Option<Box<CachedProof>> {
+        let i = (cpu.pc as usize >> 1) & (SLOTS - 1);
+        let pos = self.cached[i].iter().position(|c| c.applies(cpu, board))?;
+        Some(self.cached[i].remove(pos))
+    }
+
+    /// If a cached proof for `head` already matches the exact execution shape (`pcs`, `ends`,
+    /// `counts`, `code_gen`, no CCN reads/exceptions, and every bus access in `obs` is covered by
+    /// the proof's footprint), update its `start` CPU state and `data_bytes` in place and move it
+    /// to the front of the slot, returning a reference to its footprint (index 0 in the slot).
+    /// Avoids `Footprint::of`, `coalesce`, `Uses::of`, and all allocations when only a volatile
+    /// RAM counter changed.
+    #[allow(clippy::too_many_arguments, reason = "matches CachedProof::build signature")]
+    pub fn refresh_matching_cached(
+        &mut self,
+        head: u32,
+        start: &Cpu,
+        pcs: &[u32],
+        ends: &[u64],
+        (n, len, instructions): (u64, u64, u64),
+        obs: &Observation,
+        board: &Board,
+        (ccn_reads, exceptions): (u64, u64),
+    ) -> Option<Box<CachedProof>> {
+        if ccn_reads != 0 || exceptions != 0 || start.is_sleeping() {
+            return None;
+        }
+        let i = (head as usize >> 1) & (SLOTS - 1);
+        let code_gen = board.code_gen();
+        let slot = &mut self.cached[i];
+        let pos = slot.iter().position(|c| {
+            c.head == head
+                && c.code_gen == code_gen
+                && c.n == n
+                && c.len == len
+                && c.instructions == instructions
+                && c.pcs.as_slice() == pcs
+                && c.ends.as_slice() == ends
+                && obs.log.iter().all(|a| {
+                    let lo = crate::board::phys(a.addr);
+                    c.fp.contains(lo, lo.wrapping_add(u32::from(a.size)), a.write)
+                })
+        })?;
+        let mut proof = slot.remove(pos);
+        for (lo, copy) in &mut proof.data_bytes {
+            let Some(slice) = board.ram_slice(*lo, copy.len()) else {
+                slot.insert(pos, proof);
+                return None;
+            };
+            copy.copy_from_slice(slice);
+        }
+        proof.start.clone_from(start);
+        Some(proof)
+    }
+
+    /// Store `proof` at the front of its head slot, keeping up to `MAX_PROOFS_PER_SLOT` proofs.
+    pub fn keep(&mut self, proof: Box<CachedProof>) {
+        let i = (proof.head as usize >> 1) & (SLOTS - 1);
+        let slot = &mut self.cached[i];
+        slot.insert(0, proof);
+        if slot.len() > MAX_PROOFS_PER_SLOT {
+            slot.pop();
+        }
     }
 
     /// Record a visit of the head `cpu.pc` and say whether it is a candidate: the register state
     /// equals the state at the previous visit of the same head, and the head is not backing off.
     pub fn candidate(&mut self, cpu: &Cpu) -> bool {
+        self.candidate_or_suppress(cpu) == Candidate::Yes
+    }
+
+    /// Like [`Detector::candidate`], but also returns [`Candidate::Suppress`] once when the same PC
+    /// has been visited [`SUPPRESS_AFTER_CHANGED`] times in a row with changing registers.
+    pub fn candidate_or_suppress(&mut self, cpu: &Cpu) -> Candidate {
         let pc = cpu.pc;
-        let regs = Regs::of(cpu);
+        let epoch = self.epoch;
         let slot = self.slot(pc);
-        let same = slot.valid && slot.pc == pc && slot.regs == regs;
-        slot.valid = true;
+        let same_pc = slot.epoch == epoch && slot.pc == pc;
+        if same_pc && slot.regs.matches(cpu) {
+            slot.changed_streak = 0;
+            if slot.quiet > 0 {
+                slot.quiet -= 1;
+                return Candidate::No;
+            }
+            return Candidate::Yes;
+        }
+        if same_pc {
+            slot.changed_streak = slot.changed_streak.saturating_add(1);
+        } else {
+            slot.changed_streak = 0;
+        }
+        slot.epoch = epoch;
         slot.pc = pc;
-        slot.regs = regs;
-        if !same {
-            return false;
+        slot.regs.fill_from(cpu);
+        if slot.changed_streak == SUPPRESS_AFTER_CHANGED {
+            Candidate::Suppress
+        } else {
+            Candidate::No
         }
-        if slot.quiet > 0 {
-            slot.quiet -= 1;
-            return false;
-        }
-        true
     }
 
     /// The candidate at head `pc` was observed and not accepted: ignore the next few candidates
@@ -282,8 +457,9 @@ impl Detector {
     ) {
         let pc = cpu.pc;
         let regs = Regs::of(cpu);
+        let epoch = self.epoch;
         let slot = *self.slot(pc);
-        let same_state = slot.valid && slot.pc == pc && slot.regs == regs;
+        let same_state = slot.epoch == epoch && slot.pc == pc && slot.regs == regs;
         if !(same_state && slot.stores == stores && slot.devices == devices) {
             let stat = self.profile.entry(pc).or_default();
             if same_state {
@@ -297,7 +473,7 @@ impl Detector {
             } else {
                 stat.changed += 1;
             }
-            *self.slot(pc) = Visit { valid: true, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
+            *self.slot(pc) = Visit { epoch, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
             return;
         }
         let iter_instr = retired - slot.retired;
@@ -337,10 +513,13 @@ pub struct Access {
 pub struct Observation {
     /// Every bus access, in order.
     pub log: Vec<Access>,
-    /// For each RAM byte the iteration stored: its value before the first store to it.
-    pub undo: BTreeMap<u32, u8>,
+    /// RAM bytes before each store, in write order (`(addr, before_byte)`). The first occurrence
+    /// for each `addr` holds its pre-iteration value.
+    pub undo: Vec<(u32, u8)>,
     /// Interrupts accepted during the iteration.
     pub acks: u32,
+    /// First disqualifying condition seen during recording (enables immediate abort).
+    pub failed: Option<Reject>,
 }
 
 /// A bus that forwards every access to the board and records it in an [`Observation`]. The board
@@ -355,19 +534,34 @@ pub struct Recorder<'a> {
 impl Recorder<'_> {
     fn read(&mut self, addr: u32, size: u8, value: u32) {
         let region = self.board.region(addr);
+        if self.obs.failed.is_none() && !self.board.read_is_stable(addr, size) {
+            self.obs.failed = Some(Reject::Load);
+        }
         self.obs.log.push(Access { pc: self.board.pc, addr, size, write: false, value, old: None, region });
     }
 
     fn write(&mut self, addr: u32, size: u8, value: u32) {
         let region = self.board.region(addr);
-        let old = if matches!(region, Region::Sdram | Region::XtRam) { self.board.ram_value(addr, size) } else { None };
-        if old.is_some() {
-            for i in 0..u32::from(size) {
-                if let Some(byte) = self.board.ram_value(addr + i, 1) {
-                    self.obs.undo.entry(addr + i).or_insert(byte as u8);
+        let old = if matches!(region, Region::Sdram | Region::XtRam) {
+            if let Some(slice) = self.board.ram_slice(addr, usize::from(size)) {
+                for (i, &byte) in slice.iter().enumerate() {
+                    self.obs.undo.push((addr + i as u32, byte));
                 }
+                let val = match size {
+                    1 => u32::from(slice[0]),
+                    2 => u32::from(u16::from_le_bytes([slice[0], slice[1]])),
+                    _ => u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+                };
+                Some(val)
+            } else {
+                None
             }
-        }
+        } else {
+            if self.obs.failed.is_none() {
+                self.obs.failed = Some(Reject::Store);
+            }
+            None
+        };
         self.obs.log.push(Access { pc: self.board.pc, addr, size, write: true, value, old, region });
     }
 }
@@ -405,6 +599,7 @@ impl sh4::Bus for Recorder<'_> {
     }
     fn acknowledge_interrupt(&mut self, intevt: u32) {
         self.obs.acks += 1;
+        self.obs.failed = Some(Reject::Acknowledge);
         sh4::Bus::acknowledge_interrupt(self.board, intevt);
     }
 }
@@ -470,6 +665,35 @@ impl Footprint {
     pub fn stores_into(&self, lo: u32, hi: u32) -> bool {
         overlaps(&self.writes, lo, hi)
     }
+
+    /// Whether `[lo, hi)` is entirely contained inside one coalesced range of `writes` (when
+    /// `write` is true) or `reads` (when false).
+    #[must_use]
+    pub fn contains(&self, lo: u32, hi: u32, write: bool) -> bool {
+        let ranges = if write { &self.writes } else { &self.reads };
+        let i = ranges.partition_point(|&(_, end)| end <= lo);
+        ranges.get(i).is_some_and(|&(a, b)| lo >= a && hi <= b)
+    }
+
+    /// Smallest address in `[lo, hi)` that overlaps a footprint range (reads or writes when
+    /// `include_reads` is true, else writes only), or `None` if `[lo, hi)` is disjoint.
+    #[must_use]
+    pub fn first_overlap(&self, lo: u32, hi: u32, include_reads: bool) -> Option<u32> {
+        let find = |ranges: &[(u32, u32)]| -> Option<u32> {
+            let i = ranges.partition_point(|&(_, end)| end <= lo);
+            let &(r_lo, _) = ranges.get(i)?;
+            (r_lo < hi).then_some(r_lo.max(lo))
+        };
+        let w = find(&self.writes);
+        if include_reads {
+            match (find(&self.reads), w) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            w
+        }
+    }
 }
 
 /// Most RAM bytes a [`CachedProof`] keeps; a larger footprint is not cached.
@@ -498,8 +722,12 @@ pub struct CachedProof {
     pub instructions: u64,
     /// What the iteration touched.
     pub fp: Footprint,
-    /// RAM bytes of the footprint at the start of the iteration, range by range.
-    bytes: Vec<(u32, Vec<u8>)>,
+    /// RAM bytes of the footprint on non-marked (data) pages, checked on every reuse.
+    data_bytes: Vec<(u32, Vec<u8>)>,
+    /// RAM bytes of the footprint on marked code pages, skipped while `board.code_gen() == code_gen`.
+    code_bytes: Vec<(u32, Vec<u8>)>,
+    /// `Board::code_gen()` when this proof was built.
+    code_gen: u64,
 }
 
 impl CachedProof {
@@ -528,17 +756,49 @@ impl CachedProof {
             if total > MAX_CACHED_BYTES {
                 return None;
             }
-            let copy = (lo..hi).map(|a| board.ram_value(a, 1).map(|v| v as u8)).collect::<Option<Vec<u8>>>()?;
+            let copy = board.ram_slice(lo, (hi - lo) as usize)?.to_vec();
             bytes.push((lo, copy));
         }
         let uses = Uses::of(&pcs, &fp, &bytes);
+        let code_gen = board.code_gen();
+        let mut data_bytes = Vec::new();
+        let mut code_bytes = Vec::new();
+        for (lo, copy) in bytes {
+            let p0 = lo & !0xFFF;
+            let p1 = (lo + copy.len() as u32 - 1) & !0xFFF;
+            let mut all_code = true;
+            let mut p = p0;
+            while p <= p1 {
+                if !board.is_code_page_marked(p) {
+                    all_code = false;
+                    break;
+                }
+                p = p.wrapping_add(0x1000);
+                if p == 0 {
+                    break;
+                }
+            }
+            if all_code {
+                code_bytes.push((lo, copy));
+            } else {
+                data_bytes.push((lo, copy));
+            }
+        }
         // An exception writes SSR, SPC, SGR and the CCN event registers whatever the instruction,
         // and a sleeping CPU executes nothing at its PC: both need the full comparison.
         let strict = uses.strict || exceptions > 0 || start.is_sleeping();
         let may = if strict {
             MayDiffer::NOTHING
         } else {
-            MayDiffer { r: !uses.live_in, fpu: !uses.fpu, exc: !uses.exc, events: !uses.exc && ccn_reads == 0 }
+            MayDiffer {
+                r: !uses.live_in,
+                fpu: !uses.fpu,
+                exc: !uses.exc,
+                events: !uses.exc && ccn_reads == 0,
+                bank: true,
+                mac: !uses.mac,
+                sq: !uses.pref,
+            }
         };
         Some(Self {
             head: start.pc,
@@ -552,7 +812,9 @@ impl CachedProof {
             len,
             instructions,
             fp,
-            bytes,
+            data_bytes,
+            code_bytes,
+            code_gen,
         })
     }
 
@@ -564,9 +826,9 @@ impl CachedProof {
     pub fn applies(&self, cpu: &Cpu, board: &Board) -> bool {
         cpu.pc == self.head
             && cpu.same_state_except(&self.start, self.may)
-            && self.bytes.iter().all(|(lo, copy)| {
-                copy.iter().zip(*lo..).all(|(&b, a)| board.ram_value(a, 1) == Some(u32::from(b)))
-            })
+            && self.data_bytes.iter().all(|(lo, copy)| board.ram_slice(*lo, copy.len()) == Some(copy.as_slice()))
+            && (board.code_gen() == self.code_gen
+                || self.code_bytes.iter().all(|(lo, copy)| board.ram_slice(*lo, copy.len()) == Some(copy.as_slice())))
     }
 
     /// After a reuse that skipped at least one whole iteration: set the registers the iteration
@@ -583,11 +845,14 @@ impl CachedProof {
 
 /// What the instructions of one iteration use, from their opcodes (see [`sh4::Effects`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "independent state groups read or written by the loop")]
 struct Uses {
     live_in: u16,
     written: u16,
     fpu: bool,
     exc: bool,
+    mac: bool,
+    pref: bool,
     strict: bool,
 }
 
@@ -623,12 +888,16 @@ impl Uses {
                 e.writes |= slot.writes;
                 e.fpu |= slot.fpu;
                 e.exc |= slot.exc;
+                e.mac |= slot.mac;
+                e.pref |= slot.pref;
                 e.strict |= slot.strict;
             }
             u.live_in |= e.reads & !u.written;
             u.written |= e.writes;
             u.fpu |= e.fpu;
             u.exc |= e.exc;
+            u.mac |= e.mac;
+            u.pref |= e.pref;
             u.strict |= e.strict;
         }
         u
@@ -662,6 +931,9 @@ pub fn check(obs: &Observation, board: &Board) -> Result<(), Reject> {
     if obs.acks > 0 {
         return Err(Reject::Acknowledge);
     }
+    if let Some(why) = obs.failed {
+        return Err(why);
+    }
     for a in &obs.log {
         if a.write {
             if !matches!(a.region, Region::Sdram | Region::XtRam) {
@@ -671,9 +943,19 @@ pub fn check(obs: &Observation, board: &Board) -> Result<(), Reject> {
             return Err(Reject::Load);
         }
     }
-    for (&addr, &before) in &obs.undo {
-        if board.ram_value(addr, 1) != Some(u32::from(before)) {
-            return Err(Reject::Net);
+    if !obs.undo.is_empty() {
+        // Stable sort by address preserves the earliest write for each byte as the first entry.
+        let mut sorted = obs.undo.clone();
+        sorted.sort_by_key(|&(addr, _)| addr);
+        let mut prev_addr = u32::MAX;
+        for (addr, before) in sorted {
+            if addr == prev_addr {
+                continue;
+            }
+            prev_addr = addr;
+            if board.ram_value(addr, 1) != Some(u32::from(before)) {
+                return Err(Reject::Net);
+            }
         }
     }
     Ok(())
@@ -692,8 +974,7 @@ mod tests {
         let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
         let obs = Observation {
             log: vec![access(false, Region::Sdram, 0x0C00_0000), access(true, Region::Sdram, 0x0C00_0010)],
-            undo: BTreeMap::new(),
-            acks: 0,
+            ..Observation::default()
         };
         assert_eq!(check(&obs, &board), Ok(()));
     }
@@ -701,7 +982,7 @@ mod tests {
     #[test]
     fn store_to_device_is_rejected() {
         let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
-        let obs = Observation { log: vec![access(true, Region::Soc, 0xFFD8_0004)], undo: BTreeMap::new(), acks: 0 };
+        let obs = Observation { log: vec![access(true, Region::Soc, 0xFFD8_0004)], ..Observation::default() };
         assert_eq!(check(&obs, &board), Err(Reject::Store));
     }
 
@@ -709,14 +990,14 @@ mod tests {
     fn unstable_device_load_is_rejected() {
         let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
         // TMU TCNT0 changes with time: never stable.
-        let obs = Observation { log: vec![access(false, Region::Soc, 0xFFD8_000C)], undo: BTreeMap::new(), acks: 0 };
+        let obs = Observation { log: vec![access(false, Region::Soc, 0xFFD8_000C)], ..Observation::default() };
         assert_eq!(check(&obs, &board), Err(Reject::Load));
     }
 
     #[test]
     fn interrupt_acknowledge_is_rejected() {
         let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
-        let obs = Observation { log: Vec::new(), undo: BTreeMap::new(), acks: 1 };
+        let obs = Observation { acks: 1, ..Observation::default() };
         assert_eq!(check(&obs, &board), Err(Reject::Acknowledge));
     }
 
@@ -727,8 +1008,8 @@ mod tests {
         // undo value was 1 to see the net check fail.
         let obs = Observation {
             log: vec![access(true, Region::Sdram, 0x0C00_0000)],
-            undo: BTreeMap::from([(0x0C00_0000, 1u8)]),
-            acks: 0,
+            undo: vec![(0x0C00_0000, 1u8)],
+            ..Observation::default()
         };
         assert_eq!(check(&obs, &board), Err(Reject::Net));
     }
@@ -748,8 +1029,7 @@ mod tests {
     fn footprint_of_an_iteration_counts_fetches_as_reads() {
         let obs = Observation {
             log: vec![access(false, Region::Sdram, 0x0C00_2000), access(true, Region::Sdram, 0x0C00_2010)],
-            undo: BTreeMap::new(),
-            acks: 0,
+            ..Observation::default()
         };
         let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
         let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002], &board);
@@ -759,8 +1039,7 @@ mod tests {
         // Ranges are physical: the P1 alias of the load was normalised when the footprint was taken.
         let aliased = Observation {
             log: vec![access(false, Region::Sdram, 0x8C00_2000)],
-            undo: BTreeMap::new(),
-            acks: 0,
+            ..Observation::default()
         };
         assert!(Footprint::of(&aliased, &[], &board).touches(0x0C00_2000, 0x0C00_2001));
     }
@@ -795,10 +1074,13 @@ mod tests {
 
     fn proof_fixture() -> (Board, Cpu, CachedProof) {
         let mut board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        // `add r3,r0; nop`: the proof depends on r3, so a different r3 must reject it.
+        sh4::Bus::write16(&mut board, 0x0C00_1000, 0x303C);
+        sh4::Bus::write16(&mut board, 0x0C00_1002, 0x0009);
         sh4::Bus::write32(&mut board, 0x0C00_2000, 0x1122_3344);
         let mut cpu = Cpu::new();
         cpu.pc = 0x0C00_1000;
-        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], undo: BTreeMap::new(), acks: 0 };
+        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], ..Observation::default() };
         let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002], &board);
         let proof =
             CachedProof::build(cpu.clone(), vec![0x0C00_1000, 0x0C00_1002], vec![1, 2], (2, 2, 2), fp, &board, (0, 0))
@@ -825,7 +1107,7 @@ mod tests {
         cpu.pc = HEAD;
         cpu.r[4] = 0x0C00_2000;
         let pcs: Vec<u32> = (0..code.len() as u32 - 1).map(|i| HEAD + 2 * i).collect();
-        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], undo: BTreeMap::new(), acks: 0 };
+        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], ..Observation::default() };
         let fp = Footprint::of(&obs, &pcs, &board);
         let n = pcs.len() as u64;
         let ends = (1..=n).collect();
@@ -882,7 +1164,11 @@ mod tests {
         assert!(proof.applies(&other, &board), "no FPU, SPC, SSR, SGR or CCN access in the loop");
         let mut banked = cpu.clone();
         banked.r_bank[0] = 1;
-        assert!(!proof.applies(&banked, &board), "the other bank is always compared");
+        banked.macl = 1;
+        assert!(proof.applies(&banked, &board), "non-strict loop without MAC never reads r_bank or MAC");
+        let mut pr = cpu.clone();
+        pr.pr ^= 4;
+        assert!(!proof.applies(&pr, &board), "PR is always compared");
         let mut sr = cpu.clone();
         sr.sr ^= sh4::cpu::sr::S;
         assert!(!proof.applies(&sr, &board), "SR is always compared");
@@ -933,7 +1219,7 @@ mod tests {
             sh4::Bus::write16(&mut board2, HEAD + 2 * i as u32, op);
         }
         let pcs = vec![HEAD, HEAD + 2, HEAD + 4, HEAD + 6];
-        let obs = Observation { log: vec![access(true, Region::Sdram, HEAD)], undo: BTreeMap::new(), acks: 0 };
+        let obs = Observation { log: vec![access(true, Region::Sdram, HEAD)], ..Observation::default() };
         let fp = Footprint::of(&obs, &pcs, &board2);
         let proof = CachedProof::build(cpu.clone(), pcs, vec![1, 2, 3, 5], (4, 5, 5), fp, &board2, (0, 0)).expect("RAM");
         assert!(!proof.applies(&other, &board2), "an iteration that stores into its code");
@@ -975,7 +1261,7 @@ mod tests {
     fn detector_keeps_a_proof_across_reset_and_checks_the_head() {
         let (_, _, proof) = proof_fixture();
         let mut det = Detector::default();
-        det.keep(proof);
+        det.keep(Box::new(proof));
         det.reset();
         assert!(det.take_cached(0x0C00_1002).is_none(), "another head");
         let got = det.take_cached(0x0C00_1000).expect("kept");

@@ -23,3 +23,7 @@ Install dependencies, e.g.,
 ```sh
 sudo apt-get install libx11-dev libxcursor-dev libxcb-dri2-0-dev libxcb-icccm4-dev libx11-xcb-dev mesa-common-dev libgl1-mesa-dev libglu1-mesa-dev
 ```
+
+## Local patch: keyboard focus in hosts
+
+In REAPER on macOS, baseview's `mouseDown:` never makes the view the first responder, so after a click a text field got no keystrokes and no caret. This patch claims focus on macOS when a text field becomes active, and it lets keys that no text field takes (Space for the host's transport, Escape for our menus) reach the host, while text-field keys stay captured. It also adds a `KeyboardBridge`, so a host that forwards keys through VST3 `onKeyDown` can hand them to egui, and a bridged Command+V pastes the clipboard. On macOS the Command key is now egui's `command` and `mac_cmd`, as egui expects.

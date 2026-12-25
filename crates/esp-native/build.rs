@@ -35,6 +35,13 @@ fn main() {
         .include(root.join("shim"))
         .define("ASMJIT_STATIC", None)
         .warnings(false);
+    // `cc` never defines NDEBUG, and without it asmjit checks its whole register assignment at every
+    // step of an allocation: a sixth of the emulator's time while patches change.
+    if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+        build.define("NDEBUG", None);
+        // Leaves out the listings (`ESP_JIT_DUMP`), for which asmjit formats a name for every register.
+        build.define("ASMJIT_NO_LOGGING", None);
+    }
     for file in &sources {
         build.file(file);
     }

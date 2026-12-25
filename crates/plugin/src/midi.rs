@@ -110,6 +110,14 @@ impl Relay {
         }
     }
 
+    /// Whether a queued message is a note-on with a velocity above zero (a note-on at velocity zero
+    /// is a note-off). The engine then drops a state capture's pre-buffer, so the note is heard on
+    /// time (see `AudioPort::skip_boost`).
+    #[must_use]
+    pub fn has_note_on(&self) -> bool {
+        self.queue.iter().any(|m| m.len == 3 && m.bytes[0] & 0xF0 == 0x90 && m.bytes[2] > 0)
+    }
+
     /// Messages not yet accepted by the engine.
     #[must_use]
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests; the editor does not show it yet"))]
@@ -181,6 +189,20 @@ pub fn encode<S>(event: &NoteEvent<S>) -> Option<([u8; 3], usize)> {
     Some(([status, a, b], len))
 }
 
+/// A CLAP choke's channel and note, for the held-note count (`state`): it has no MIDI of its own
+/// ([`encode`] returns `None` for it), and the notes it ends are no longer held. CLAP's -1 (any
+/// channel, any key) comes through as 255. A choke of one voice only (a note id, with any channel
+/// and any key) is none: which note that voice plays is not known here, and it must not end every
+/// held note.
+#[must_use]
+pub fn choke<S>(event: &NoteEvent<S>) -> Option<(u8, u8)> {
+    match *event {
+        NoteEvent::Choke { voice_id: Some(_), channel: 255, note: 255, .. } => None,
+        NoteEvent::Choke { channel, note, .. } => Some((channel, note)),
+        _ => None,
+    }
+}
+
 /// Normalised `0..=1` to a MIDI 7-bit value.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..=127 first")]
 fn to_7bit(v: f32) -> u8 {
@@ -196,6 +218,57 @@ fn pitch_bend_14bit(v: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a note-on with a velocity above zero counts for a capture to give way to: not a
+    /// note-off, a note-on at velocity zero, a controller, or an empty queue.
+    #[test]
+    fn a_note_on_with_velocity_is_what_yields_to_a_capture() {
+        let one = |bytes: [u8; 3], len: usize| {
+            let mut relay = Relay::new();
+            relay.push(0, bytes, len);
+            relay.has_note_on()
+        };
+        assert!(one([0x93, 60, 1], 3));
+        assert!(!one([0x93, 60, 0], 3), "velocity zero is a note-off");
+        assert!(!one([0x83, 60, 64], 3), "note-off");
+        assert!(!one([0xB0, 7, 100], 3), "controller");
+        assert!(!Relay::new().has_note_on(), "empty queue");
+    }
+
+    /// A choke ends its note for the held-note count, as a note-off does; nothing else is one. A
+    /// wildcard channel or key (CLAP's -1, 255 here) ends the notes on every channel or key.
+    #[test]
+    fn a_choke_counts_as_a_note_off() {
+        let event = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: None, channel, note };
+        assert_eq!(choke(&event(2, 60)), Some((2, 60)));
+        assert!(encode(&event(2, 60)).is_none(), "no MIDI goes to the engine for it");
+        let on: NoteEvent<()> = NoteEvent::NoteOn { timing: 0, voice_id: None, channel: 2, note: 60, velocity: 0.8 };
+        assert_eq!(choke(&on), None);
+        // One voice by its note id: not every note.
+        let voice = |channel, note| NoteEvent::<()>::Choke { timing: 0, voice_id: Some(7), channel, note };
+        assert_eq!(choke(&voice(255, 255)), None, "a note id alone ends no held note");
+        assert_eq!(choke(&voice(2, 60)), Some((2, 60)), "a voice with its key still ends that key");
+        assert_eq!(choke(&voice(255, 60)), Some((255, 60)));
+        assert_eq!(choke(&event(255, 255)), Some((255, 255)), "no note id: everything");
+
+        let saved = crate::state::SavedState::default();
+        let hold = |notes: &[(u8, u8)]| {
+            for &(ch, n) in notes {
+                saved.note_midi(&[0x90 | ch, n, 100]);
+            }
+        };
+        hold(&[(2, 60), (2, 64)]);
+        saved.note_choke(2, 60);
+        assert_eq!(saved.held_notes(), 1, "one note");
+        saved.note_choke(2, 255);
+        assert_eq!(saved.held_notes(), 0, "any key on the channel");
+        hold(&[(1, 60), (5, 60), (5, 61)]);
+        saved.note_choke(255, 60);
+        assert_eq!(saved.held_notes(), 1, "the key on any channel");
+        hold(&[(1, 60), (9, 70)]);
+        saved.note_choke(255, 255);
+        assert_eq!(saved.held_notes(), 0, "everything");
+    }
 
     #[test]
     fn note_on_is_channel_note_velocity() {

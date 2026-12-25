@@ -1,3 +1,24 @@
+use keyboard_types::Modifiers;
+
+/// The egui modifiers for the keyboard modifiers a host reports. On macOS the Command key is
+/// `META`, and egui's `command` and `mac_cmd` follow it; `ctrl` is the Control key. Elsewhere
+/// `command` is Control, as egui expects.
+pub(crate) fn egui_modifiers(m: Modifiers) -> egui::Modifiers {
+    egui_modifiers_for(m, cfg!(target_os = "macos"))
+}
+
+fn egui_modifiers_for(m: Modifiers, mac: bool) -> egui::Modifiers {
+    let ctrl = m.contains(Modifiers::CONTROL);
+    let mac_cmd = mac && m.contains(Modifiers::META);
+    egui::Modifiers {
+        alt: m.contains(Modifiers::ALT),
+        shift: m.contains(Modifiers::SHIFT),
+        ctrl,
+        mac_cmd,
+        command: if mac { mac_cmd } else { ctrl },
+    }
+}
+
 pub(crate) fn translate_mouse_button(button: baseview::MouseButton) -> Option<egui::PointerButton> {
     match button {
         baseview::MouseButton::Left => Some(egui::PointerButton::Primary),
@@ -29,8 +50,16 @@ pub(crate) fn translate_virtual_key(key: &keyboard_types::Key) -> Option<egui::K
         K::PageUp => Key::PageUp,
         K::PageDown => Key::PageDown,
 
-        K::Character(s) => match s.chars().next()? {
+        K::Character(s) => match s.chars().next()?.to_ascii_lowercase() {
             ' ' => Key::Space,
+            '-' => Key::Minus,
+            '+' => Key::Plus,
+            '=' => Key::Equals,
+            '.' => Key::Period,
+            ',' => Key::Comma,
+            '/' => Key::Slash,
+            ';' => Key::Semicolon,
+            ':' => Key::Colon,
             '0' => Key::Num0,
             '1' => Key::Num1,
             '2' => Key::Num2,
@@ -114,5 +143,33 @@ pub(crate) fn translate_cursor_icon(cursor: egui::CursorIcon) -> baseview::Mouse
         egui::CursorIcon::ResizeRow => baseview::MouseCursor::RowResize,
         egui::CursorIcon::ZoomIn => baseview::MouseCursor::ZoomIn,
         egui::CursorIcon::ZoomOut => baseview::MouseCursor::ZoomOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keyboard_types::Key as K;
+
+    #[test]
+    fn typed_characters_map_to_egui_keys_including_punctuation() {
+        assert_eq!(translate_virtual_key(&K::Character("A".into())), Some(egui::Key::A));
+        assert_eq!(translate_virtual_key(&K::Character("-".into())), Some(egui::Key::Minus));
+        assert_eq!(translate_virtual_key(&K::Character(".".into())), Some(egui::Key::Period));
+    }
+
+    #[test]
+    fn command_is_the_meta_key_on_mac_and_control_elsewhere() {
+        let mac = egui_modifiers_for(Modifiers::META | Modifiers::CONTROL, true);
+        assert!(mac.mac_cmd && mac.command && mac.ctrl);
+
+        let mac_ctrl_only = egui_modifiers_for(Modifiers::CONTROL, true);
+        assert!(!mac_ctrl_only.mac_cmd && !mac_ctrl_only.command && mac_ctrl_only.ctrl);
+
+        let other = egui_modifiers_for(Modifiers::CONTROL, false);
+        assert!(other.command && other.ctrl && !other.mac_cmd);
+
+        let other_meta_only = egui_modifiers_for(Modifiers::META, false);
+        assert!(!other_meta_only.command && !other_meta_only.ctrl && !other_meta_only.mac_cmd);
     }
 }

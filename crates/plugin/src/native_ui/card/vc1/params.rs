@@ -175,3 +175,39 @@ pub const K_CHASE_LEVEL: Param = Param::new(0x23, 0, 100);
 pub const K_CHASE_TIME: Param = Param::new(0x24, 0, 100);
 pub const K_CHASE_SW: Param = Param::new(0x28, 0, 1);
 pub const K_PORTA_SW: Param = Param::new(0x29, 0, 1);
+
+/// Every parameter of the VC-1 tables, for the tests that read every label back. A new
+/// parameter goes in this list too.
+#[cfg(test)]
+pub(crate) fn all() -> Vec<Param> {
+    let mut all = SINGLES.to_vec();
+    all.extend(P_TVF_T);
+    all.extend(P_TVF_L);
+    all.extend(P_TVA_T);
+    all.extend(P_TVA_L);
+    all.extend(C_PENV_T);
+    all.extend(C_PENV_L);
+    all.extend(C_LFO_WAVE);
+    all.extend(C_LFO_RATE);
+    all.extend(C_LFO_DELAY);
+    all.extend(C_LFO_SYNC);
+    all
+}
+
+/// The single-byte parameters of the VC-1 tables (the arrays are added by [`all`]).
+#[cfg(test)]
+const SINGLES: &[Param] = &[
+    STRUCTURE, P_COARSE, P_FINE, P_KEYFOLLOW, P_LFO_MODE, P_ENV_MODE, P_BENDER_MODE, P_WAVE,
+    P_PCM, P_PW, P_PW_VELO, P_PW_LFO_SEL, P_PW_LFO_DEPTH, P_PW_AFT, P_CUTOFF, P_RESO, P_TVF_KF,
+    P_TVF_BIAS_PT, P_TVF_BIAS_LV, P_TVF_ENV_DEPTH, P_TVF_ENV_VELO, P_TVF_DEPTH_KF,
+    P_TVF_TIME_KF, P_TVF_SUSTAIN, P_TVF_END, P_TVF_LFO_SEL, P_TVF_LFO_DEPTH, P_TVF_AFT,
+    P_LEVEL, P_VELO, P_TVA_BIAS_PT, P_TVA_BIAS_LV, P_TVA_SUSTAIN, P_TVA_END, P_TVA_VELO_FOLLOW,
+    P_TVA_TIME_KF, P_TVA_LFO_SEL, P_TVA_LFO_DEPTH, P_TVA_AFT, C_STRUCTURE, C_PENV_VELO,
+    C_PENV_TIME_KF, C_PENV_SUSTAIN, C_PENV_END, C_PITCH_LFO_DEPTH, C_LEVER, C_AFT, C_LFO1_WAVE,
+    C_LFO1_RATE, C_LFO1_DELAY, C_LFO1_SYNC, C_EQ_LOW_FREQ, C_EQ_LOW_GAIN, C_EQ_HIGH_FREQ,
+    C_EQ_HIGH_Q, C_EQ_HIGH_GAIN, C_CHORUS_TYPE, C_CHORUS_RATE, C_CHORUS_DEPTH,
+    C_CHORUS_BALANCE, C_PARTIAL_MUTE, C_PARTIAL_BALANCE, K_KEY_MODE, K_SPLIT, K_PORTA_MODE,
+    K_HOLD_MODE, K_U_SHIFT, K_L_SHIFT, K_U_FINE, K_L_FINE, K_BENDER_RANGE, K_AFT_BEND,
+    K_PORTA_TIME, K_OUTPUT_MODE, K_REVERB_TYPE, K_REVERB_BAL, K_TOTAL_VOL, K_TONE_BAL,
+    K_CHASE_MODE, K_CHASE_LEVEL, K_CHASE_TIME, K_CHASE_SW, K_PORTA_SW,
+];

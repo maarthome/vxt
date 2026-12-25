@@ -13,7 +13,7 @@ use std::sync::Arc;
 use nih_plug_egui::egui::{Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 
 use crate::hub::Snapshot;
-use crate::skin::assets::{GEIST, GEIST_MONO, JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};
+use crate::skin::assets::{JETBRAINS_MONO, ROBOTO_CONDENSED, ROBOTO_CONDENSED_BOLD};
 use crate::skin::layout::Backlight;
 use vxt_engine::Status;
 
@@ -22,9 +22,9 @@ const MONO: &str = "JetBrains Mono";
 /// Family names of the Roboto Condensed faces (the loading screen's text).
 const ROBOTO: &str = "Roboto Condensed";
 const ROBOTO_BOLD: &str = "Roboto Condensed Bold";
-/// Family names of the Geist faces (the native UI's text and numerals).
-const GEIST_UI: &str = "Geist";
-const GEIST_NUMERAL: &str = "Geist Mono";
+/// Family names of the Geist faces (the native UI's text and numerals): the UI kit's.
+const GEIST_UI: &str = zerosize_ui::text::SANS;
+const GEIST_NUMERAL: &str = zerosize_ui::text::MONO;
 /// Font definitions with the readout font and the Roboto Condensed faces added. Set once when the
 /// editor opens.
 #[must_use]
@@ -36,10 +36,7 @@ pub fn fonts() -> FontDefinitions {
     fonts.families.insert(FontFamily::Name(ROBOTO.into()), vec![ROBOTO.to_owned()]);
     fonts.font_data.insert(ROBOTO_BOLD.to_owned(), Arc::new(FontData::from_static(ROBOTO_CONDENSED_BOLD)));
     fonts.families.insert(FontFamily::Name(ROBOTO_BOLD.into()), vec![ROBOTO_BOLD.to_owned()]);
-    fonts.font_data.insert(GEIST_UI.to_owned(), Arc::new(FontData::from_static(GEIST)));
-    fonts.families.insert(FontFamily::Name(GEIST_UI.into()), vec![GEIST_UI.to_owned()]);
-    fonts.font_data.insert(GEIST_NUMERAL.to_owned(), Arc::new(FontData::from_static(GEIST_MONO)));
-    fonts.families.insert(FontFamily::Name(GEIST_NUMERAL.into()), vec![GEIST_NUMERAL.to_owned()]);
+    zerosize_ui::text::add_fonts(&mut fonts);
     fonts
 }
 
@@ -77,9 +74,13 @@ pub enum Led {
     Idle,
 }
 
-/// The LED and the state word the status strip shows for a snapshot.
+/// Shown on hover where the screens name a JIT compile backlog.
+pub const COMPILING_TIP: &str = "Compiling the synth's code for this computer. Until it finishes, the CPU runs higher and audio can drop out. This happens once after an update or after the cache is cleared.";
+
+/// The LED and the state word the status strip shows for a snapshot. `compiling` is the JIT
+/// backlog's percent while one is shown: a ready engine with a backlog says COMPILING.
 #[must_use]
-pub fn state_of(snap: &Snapshot) -> (Led, &'static str) {
+pub fn state_of(snap: &Snapshot, compiling: Option<f32>) -> (Led, &'static str) {
     if snap.error.is_some() {
         return (Led::Warn, "ERROR");
     }
@@ -87,6 +88,8 @@ pub fn state_of(snap: &Snapshot) -> (Led, &'static str) {
         None if snap.package.is_none() => (Led::Idle, "NO PACKAGE"),
         None | Some(Status::Starting | Status::Booting { .. }) => (Led::Busy, "BOOTING\u{2026}"),
         Some(Status::LoadingSnapshot) => (Led::Busy, "LOADING\u{2026}"),
+        Some(Status::Compiling { .. }) => (Led::Busy, "COMPILING\u{2026}"),
+        Some(Status::Ready { .. }) if compiling.is_some() => (Led::Busy, "COMPILING\u{2026}"),
         Some(Status::Ready { .. }) => {
             let dropouts = snap.stats.map_or(0, |s| s.underrun_calls);
             (if dropouts > 0 { Led::Warn } else { Led::Ready }, "READY")
@@ -100,7 +103,11 @@ pub struct Readouts {
     pub state: &'static str,
     pub speed: String,
     pub dropouts: String,
+    /// The latency the audio has now: the setting's, or more while the engine keeps extra frames
+    /// queued after drop-outs.
     pub latency: String,
+    /// Set while the latency is above the setting's (which is what the host is told): explains it.
+    pub latency_note: Option<String>,
 }
 
 /// The readout colour of a backlight.
@@ -150,6 +157,8 @@ pub enum Loading {
     Booting(f32),
     /// Reading the cached boot snapshot. No percentage is known.
     ReadingSnapshot,
+    /// Compiling the warm-up blocks the code cache did not hold: the percentage of them, 0 to 100.
+    Compiling(f32),
     /// The engine could not start or stopped, with its message.
     Error(String),
     /// No package has been chosen.
@@ -167,6 +176,7 @@ pub fn loading_of(snap: &Snapshot, first_frame: bool) -> Option<Loading> {
         None if snap.package.is_none() => Some(Loading::NoPackage),
         Some(Status::LoadingSnapshot) => Some(Loading::ReadingSnapshot),
         Some(Status::Booting { percent }) => Some(Loading::Booting(percent.clamp(0.0, 100.0))),
+        Some(Status::Compiling { percent }) => Some(Loading::Compiling(percent.clamp(0.0, 100.0))),
         Some(Status::Failed(message)) => Some(Loading::Error(message.clone())),
         Some(Status::Ready { .. }) if first_frame => None,
         None | Some(Status::Starting | Status::Ready { .. }) => Some(Loading::Starting),
@@ -187,7 +197,7 @@ enum Bar {
 impl Loading {
     fn bar(&self) -> Bar {
         match self {
-            Loading::Booting(percent) => Bar::Fraction(percent / 100.0),
+            Loading::Booting(percent) | Loading::Compiling(percent) => Bar::Fraction(percent / 100.0),
             Loading::Starting | Loading::ReadingSnapshot => Bar::Moving,
             Loading::Error(_) | Loading::NoPackage => Bar::Hidden,
         }
@@ -198,6 +208,7 @@ impl Loading {
         match self {
             Loading::Starting => "Starting\u{2026}".into(),
             Loading::Booting(percent) => format!("Booting the V-Synth XT OS\u{2026} {percent:.0}%"),
+            Loading::Compiling(percent) => format!("Compiling for this computer\u{2026} {percent:.0}%"),
             Loading::ReadingSnapshot => "Loading saved state\u{2026}".into(),
             Loading::Error(_) => "The engine did not start".into(),
             Loading::NoPackage => "No package chosen".into(),
@@ -301,6 +312,18 @@ mod tests {
             loading_of(&snap(Some(Status::Booting { percent: 42.4 }), Some("a.zip"), None), false),
             Some(Loading::Booting(42.4))
         );
+        let compiling = snap(Some(Status::Compiling { percent: 63.4 }), Some("a.zip"), None);
+        assert_eq!(loading_of(&compiling, false), Some(Loading::Compiling(63.4)));
+        assert_eq!(loading_of(&compiling, true), Some(Loading::Compiling(63.4)));
+        assert_eq!(state_of(&compiling, None), (Led::Busy, "COMPILING\u{2026}"));
+        assert_eq!(
+            loading_of(&snap(Some(Status::Compiling { percent: 140.0 }), Some("a.zip"), None), false),
+            Some(Loading::Compiling(100.0))
+        );
+        assert_eq!(
+            loading_of(&snap(Some(Status::Compiling { percent: -3.0 }), Some("a.zip"), None), false),
+            Some(Loading::Compiling(0.0))
+        );
         assert_eq!(
             loading_of(&snap(Some(Status::Failed("bad zip".into())), Some("a.zip"), None), true),
             Some(Loading::Error("bad zip".into()))
@@ -314,8 +337,22 @@ mod tests {
     fn boot_line_and_bar_follow_the_percentage() {
         assert_eq!(Loading::Booting(42.4).line(), "Booting the V-Synth XT OS\u{2026} 42%");
         assert!(matches!(Loading::Booting(42.4).bar(), Bar::Fraction(f) if (f - 0.424).abs() < 1e-6));
+        assert_eq!(Loading::Compiling(63.4).line(), "Compiling for this computer\u{2026} 63%");
+        assert_eq!(Loading::Compiling(63.4).bar(), Bar::Fraction(0.634));
         assert_eq!(Loading::ReadingSnapshot.bar(), Bar::Moving);
         assert_eq!(Loading::NoPackage.bar(), Bar::Hidden);
+    }
+
+    #[test]
+    fn the_state_word_says_compiling_only_while_a_backlog_is_shown() {
+        let ready = Snapshot {
+            package: Some("a.zip".into()),
+            status: Some(Status::Ready { from_cache: true, elapsed: std::time::Duration::ZERO }),
+            error: None,
+            stats: None,
+        };
+        assert_eq!(state_of(&ready, Some(42.0)), (Led::Busy, "COMPILING\u{2026}"));
+        assert_eq!(state_of(&ready, None), (Led::Ready, "READY"));
     }
 
     #[test]

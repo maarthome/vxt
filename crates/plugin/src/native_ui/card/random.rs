@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn only_vc2_has_type_entries() {
-        assert!(type_offsets(Model::Vc1).is_empty());
+        assert_eq!(type_offsets(Model::Vc1), Vec::<usize>::new());
         assert_eq!(
             type_offsets(Model::Vc2),
             vec![v2::ALGORITHM.offset, v2::MFX_TYPE.offset, v2::CHO_TYPE.offset, v2::REV_TYPE.offset]

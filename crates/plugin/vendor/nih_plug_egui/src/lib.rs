@@ -19,6 +19,8 @@ compile_error!("There's currently no software rendering support for egui");
 
 /// Re-export for convenience.
 pub use egui_baseview::egui;
+/// Re-export for the HD skin's 3D background, which paints with OpenGL.
+pub use egui_baseview::egui_glow;
 
 mod editor;
 pub mod resizable_window;
@@ -58,6 +60,7 @@ where
         scaling_factor: AtomicCell::new(None),
         #[cfg(not(target_os = "macos"))]
         scaling_factor: AtomicCell::new(Some(1.0)),
+        keyboard_bridge: Arc::new(egui_baseview::KeyboardBridge::new()),
     }))
 }
 

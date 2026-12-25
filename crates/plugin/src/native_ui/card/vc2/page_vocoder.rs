@@ -73,22 +73,22 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     let painter = ui.painter().clone();
     let (left, top) = (rect.left(), rect.top());
 
-    let _ = kit::spaced_label(&painter, Pos2::new(left, top + 8.0), Align2::LEFT_CENTER, "FORMANT TYPE", 7.5, 1.2, theme::INK_SEC);
-    super::hero_word(ui, "voc_formant", Pos2::new(left, top + 40.0), 40.0, st, actions, &params::VOC_FORMANT_TYPE);
-    let auto = Rect::from_min_size(Pos2::new(rect.right() - 120.0, top + 10.0), Vec2::new(120.0, 16.0));
+    let _ = card::caption_at(&painter, Pos2::new(left, top + 16.0), Align2::LEFT_CENTER, "FORMANT TYPE", theme::INK_SEC);
+    super::hero_word(ui, "voc_formant", Pos2::new(left, top + 80.0), 80.0, st, actions, &params::VOC_FORMANT_TYPE);
+    let auto = Rect::from_min_size(Pos2::new(rect.right() - 240.0, top + 20.0), Vec2::new(240.0, zerosize_ui::metrics::BUTTON_H));
     card::switch(ui, "voc_auto_note", auto, "AUTO NOTE ON", st, actions, &params::VOC_AUTO_NOTE_ON);
 
     // The attack and release graph.
     let attack = st.value(&params::VOC_ATTACK);
     let release = st.value(&params::VOC_RELEASE);
-    let caption_y = top + 84.0;
-    let attack_w = kit::spaced_label(&painter, Pos2::new(left, caption_y), Align2::LEFT_CENTER, "ATTACK", 7.5, 1.2, theme::INK_SEC);
-    painter.text(Pos2::new(left + attack_w + 8.0, caption_y), Align2::LEFT_CENTER, attack.to_string(), theme::font_mono(&painter, 11.0), theme::INK);
-    let rel_x = rect.right() - 120.0;
-    let rel_w = kit::spaced_label(&painter, Pos2::new(rel_x, caption_y), Align2::LEFT_CENTER, "RELEASE", 7.5, 1.2, theme::INK_SEC);
-    painter.text(Pos2::new(rel_x + rel_w + 8.0, caption_y), Align2::LEFT_CENTER, release.to_string(), theme::font_mono(&painter, 11.0), theme::INK);
+    let caption_y = top + 168.0;
+    let attack_w = card::caption_at(&painter, Pos2::new(left, caption_y), Align2::LEFT_CENTER, "ATTACK", theme::INK_SEC);
+    painter.text(Pos2::new(left + attack_w + 16.0, caption_y), Align2::LEFT_CENTER, attack.to_string(), theme::font_mono(&painter, 18.0), theme::INK);
+    let rel_x = rect.right() - 240.0;
+    let rel_w = card::caption_at(&painter, Pos2::new(rel_x, caption_y), Align2::LEFT_CENTER, "RELEASE", theme::INK_SEC);
+    painter.text(Pos2::new(rel_x + rel_w + 16.0, caption_y), Align2::LEFT_CENTER, release.to_string(), theme::font_mono(&painter, 18.0), theme::INK);
 
-    let well = Rect::from_min_max(Pos2::new(left, top + 100.0), Pos2::new(rect.right(), top + 256.0));
+    let well = Rect::from_min_max(Pos2::new(left, top + 200.0), Pos2::new(rect.right(), top + 512.0));
     let (line, nodes) = envelope_points(attack, release);
     if let Some((node, p)) = kit::line_graph(ui, "voc_env", well, &line, &nodes) {
         if node == 0 {
@@ -113,7 +113,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         ("UNVOICE LVL", params::VOC_UNVOICE_LEVEL),
         ("TONE", params::VOC_TONE),
     ];
-    super::ring_grid(ui, "voc_rings", Pos2::new(left, top + 280.0), rect.width(), 7, RingSize::Small, st, actions, &items);
+    super::ring_grid(ui, "voc_rings", Pos2::new(left, top + 560.0), rect.width(), 7, RingSize::Small, st, actions, &items);
 }
 
 #[cfg(test)]

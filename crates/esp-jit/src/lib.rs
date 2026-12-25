@@ -92,6 +92,7 @@ extern "C" fn eram_helper<const L: u32>(rt: *mut u8, field: u32, accept: u32) {
 /// A compiled frame for one program. Owns its code; the kernel is valid for the program
 /// generation it was compiled for.
 pub struct Kernel<const L: u32> {
+    #[allow(dead_code, reason = "owns the compiled code that `entry` points into")]
     module: JITModule,
     entry: Entry,
     meta: Box<[[Meta; PRAM_WORDS]; 2]>,
@@ -112,7 +113,7 @@ impl<const L: u32> Kernel<L> {
     /// Fails when Cranelift cannot target this host or rejects the generated IR.
     pub fn compile(esp: &Esp<L>, generation: u64) -> Result<Self, String> {
         let started = Instant::now();
-        let mut instrs: Box<[[Instr; PRAM_WORDS]; 2]> = Box::new(std::array::from_fn(|c| {
+        let instrs: Box<[[Instr; PRAM_WORDS]; 2]> = Box::new(std::array::from_fn(|c| {
             std::array::from_fn(|pc| *esp.instruction(c, pc))
         }));
         let meta: Box<[[Meta; PRAM_WORDS]; 2]> = Box::new(std::array::from_fn(|c| {

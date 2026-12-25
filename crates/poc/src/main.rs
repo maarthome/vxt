@@ -878,6 +878,7 @@ fn run_batch(m: &mut Machine, args: &Args) -> HashMap<u32, u64> {
     let mut window_start: Option<CostMark> = None;
     while m.steps < final_limit && m.cycles < cycle_limit {
         if window_start.is_none() && args.cost_window.is_some_and(|c| m.cycles >= c) {
+            m.board.dsp.time_program = true;
             window_start = Some(CostMark::take(m));
         }
         m.step_limit = final_limit.min(next_progress);

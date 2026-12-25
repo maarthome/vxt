@@ -230,3 +230,25 @@ pub fn set_tempo(st: &mut CardUiState, actions: &mut Vec<NativeAction>, x10: i32
         st.set_bytes(actions, TEMPO_OFFSET, &tempo_nibbles(next));
     }
 }
+
+/// Every parameter of the VC-2 tables, for the tests that read every label back. A new
+/// parameter goes in this list too.
+#[cfg(test)]
+pub(crate) fn all() -> Vec<Param> {
+    SINGLES.to_vec()
+}
+
+/// The single-byte parameters of the VC-2 tables. [`all`] returns exactly these: the array
+/// parameters are not in it.
+#[cfg(test)]
+const SINGLES: &[Param] = &[
+    ALGORITHM, MFX_SW, CHO_SW, REV_SW, MFX_TYPE, MFX_LEVEL, MFX_CHO_SEND, MFX_REV_SEND,
+    CHO_TYPE, CHO_LEVEL, CHO_REV_SEND, REV_TYPE, REV_LEVEL, PORTA_SW, PORTA_MODE, PORTA_TYPE,
+    PORTA_TIME, MONO_POLY, BENDER_RANGE, GLIDE_TIME, VIB_TYPE, VIB_RATE, GROWL_SW,
+    GROWL_INTENSITY, GROWL_SPEED, GROWL_INTENSITY_MOD, GROWL_SPEED_MOD, EQ1_FREQ, EQ1_Q,
+    EQ1_GAIN, EQ2_FREQ, EQ2_Q, EQ2_GAIN, TVA_LEVEL, TVA_VELO, TVA_ATTACK, TVA_ATTACK_VELO,
+    TVA_RELEASE, TVA_PAN, MOD_KEY_MODE, MOD_PITCH, MOD_TIME, MOD_FORMANT, MOD_SYNC, MOD_LEVEL,
+    MOD_PITCH_DEPTH, MOD_TIME_DEPTH, MOD_FORMANT_DEPTH, MOD_LEVEL_DEPTH, VOC_NATURAL,
+    VOC_NATURAL_REVERB, VOC_LEVEL, VOC_ATTACK, VOC_RELEASE, VOC_AUTO_NOTE_ON, VOC_HOLD,
+    VOC_UNVOICE_DETECT, VOC_UNVOICE_LEVEL, VOC_FORMANT_TYPE, VOC_TONE,
+];

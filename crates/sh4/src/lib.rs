@@ -3,7 +3,10 @@
 //! The CPU talks to the outside world through [`Bus`]. Address translation is done by the CPU:
 //! P0–P3 addresses reach the bus as physical (`va & 0x1FFF_FFFF`, MMU assumed off); P4 addresses
 //! (on-chip peripherals) reach it unchanged, except the CCN registers, store queues and cache
-//! arrays, which the CPU models itself.
+//! arrays, which the CPU models itself. One CCN register is also the bus's business: a write to
+//! PTEA (any width) updates the CPU's copy and then reaches the bus as a 32-bit write of the
+//! register's whole new value at [`cpu::PTEA`], because PTEA.SA selects which PCMCIA space an
+//! area-5 access goes to. It is an ordinary bus write, so every [`Bus`] wrapper passes it on.
 
 pub mod cpu;
 pub mod decode;

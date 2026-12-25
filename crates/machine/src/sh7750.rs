@@ -16,7 +16,7 @@ use crate::dmac::{self, Dmac};
 /// Hasher for register addresses. Addresses are word-aligned, so the low bits of the raw value
 /// carry little information; the product is mixed and its high half folded into the low bits.
 #[derive(Default)]
-struct AddrHasher(u64);
+pub(crate) struct AddrHasher(u64);
 
 impl Hasher for AddrHasher {
     fn finish(&self) -> u64 {
@@ -34,8 +34,11 @@ impl Hasher for AddrHasher {
     }
 }
 
+/// Builds [`AddrHasher`]s.
+pub(crate) type AddrBuildHasher = BuildHasherDefault<AddrHasher>;
+
 /// Plain register store keyed by address (only get/insert are used, never iteration).
-type AddrMap = HashMap<u32, u32, BuildHasherDefault<AddrHasher>>;
+type AddrMap = HashMap<u32, u32, AddrBuildHasher>;
 
 /// Peripheral clock divider relative to CPU steps (Iφ : Pφ). Refined later from FRQCR.
 const STEPS_PER_PCLK: u64 = 4;
@@ -65,6 +68,8 @@ const PDTRA: u32 = 0xFF80_0030;
 const PORTA_NAND_READY: u16 = 1 << 14;
 /// Port A bit 8 is the DSP ready input (high = ready); the firmware waits for it after DSP init.
 const PORTA_DSP_READY: u16 = 1 << 8;
+/// Port A bit 9: PC card detect, low while a card is in the slot.
+const PORTA_CARD_DETECT: u16 = 1 << 9;
 
 // Interrupt priority registers.
 const IPRA: u32 = 0xFFD0_0004;
@@ -125,8 +130,17 @@ impl Timer {
     }
 }
 
+/// What a register write can change of the pending interrupt and the next event (see
+/// [`Sh7750::event_key`]).
+pub(crate) struct EventKey {
+    /// Everything but the time of the WDT's overflow.
+    pub(crate) state: [u64; 3],
+    /// Cycles until the WDT overflows, for its own registers.
+    pub(crate) after: Option<u64>,
+}
+
 /// SH7750 on-chip peripheral block.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Sh7750 {
     /// Written in key order so that equal states give equal snapshot bytes.
     #[serde(serialize_with = "crate::board::sorted_map")]
@@ -135,6 +149,9 @@ pub struct Sh7750 {
     scscr1: u32,
     /// Cached SCSCR2 (SCIF control), see [`Sh7750::store`].
     scscr2: u32,
+    /// IPRA, IPRB and IPRC of `regs`, once read (see [`Sh7750::cache_priorities`]).
+    #[serde(skip)]
+    priorities: Option<[u32; 3]>,
     timers: [Timer; 3],
     tstr: u8,
     pclk_frac: u64,
@@ -173,6 +190,15 @@ pub struct Sh7750 {
     wdt_frac: u64,
     /// DMA controller (channels 0..=3). The board performs the copies, see [`Sh7750::dmac`].
     pub dmac: Dmac,
+    /// The PC card slot as card detect (port A bit 9) shows it: `Some(true)` while a card is in
+    /// (the pin reads low), `Some(false)` once one has been taken out (high). `None` until a card
+    /// has been inserted in this machine's life: the pin then keeps the level of `porta_inputs`
+    /// (low), the level every build before the card slot booted with, so a boot and every state
+    /// without a card stay bit-identical to theirs and their saved states restore on each other's
+    /// boot snapshots. Transient, like the card itself (see [`crate::Machine::insert_card`]); a
+    /// restored machine starts at `None`.
+    #[serde(skip)]
+    pub card_present: Option<bool>,
 }
 
 impl Default for Sh7750 {
@@ -207,6 +233,7 @@ impl Sh7750 {
             regs: AddrMap::default(),
             scscr1: 0,
             scscr2: 0,
+            priorities: None,
             timers: [Timer { tcor: u32::MAX, tcnt: u32::MAX, ..Timer::default() }; 3],
             tstr: 0,
             pclk_frac: 0,
@@ -226,6 +253,7 @@ impl Sh7750 {
             wdt_csr: 0,
             wdt_frac: 0,
             dmac: Dmac::default(),
+            card_present: None,
         }
     }
 
@@ -246,9 +274,50 @@ impl Sh7750 {
             SCSCR1 => self.scscr1 = v,
             SCSCR2 => self.scscr2 = v,
             _ => {
+                if matches!(addr, IPRA | IPRB | IPRC) {
+                    self.priorities = None;
+                }
                 self.regs.insert(addr, v);
             }
         }
+    }
+
+    /// Read the priority registers once for all: `pending` looks at them on every interrupt check.
+    #[inline]
+    pub(crate) fn cache_priorities(&mut self) {
+        if self.priorities.is_none() {
+            self.priorities = Some([IPRA, IPRB, IPRC].map(|r| self.stored(r)));
+        }
+    }
+
+    /// Whether a read of the register at `addr` may change the pending interrupt or the time of the
+    /// next event: only a FIFO's does.
+    #[must_use]
+    pub(crate) fn read_changes_events(addr: u32) -> bool {
+        matches!(addr & !3, SCRDR1 | SCFRDR2)
+    }
+
+    /// What a write of the register at `addr` can change of the pending interrupt and the time of the
+    /// next event: neither changes when this is the same after it. `None`: anything.
+    pub(crate) fn event_key(&self, addr: u32) -> Option<EventKey> {
+        let state = |state| Some(EventKey { state, after: None });
+        match addr {
+            WTCNT | WTCSR => Some(EventKey {
+                state: [u64::from(self.wdt_csr & (WTCSR_IOVF | WTCSR_WT_IT)), 0, 0],
+                after: self.wdt_pclks().map(|p| p * STEPS_PER_PCLK - self.pclk_frac),
+            }),
+            0xFFD8_0010 | 0xFFD8_001C | 0xFFD8_0028 => state([u64::from(self.timers[Self::tmu_ch(addr)].tcr), 0, 0]),
+            _ if dmac::is_address_reg(addr) => state([0; 3]),
+            _ => self.dmac.event_key(addr).and_then(state),
+        }
+    }
+
+    /// Peripheral clocks until the running WDT overflows.
+    fn wdt_pclks(&self) -> Option<u64> {
+        (self.wdt_csr & WTCSR_TME != 0).then(|| {
+            let shift = 5 + u32::from(self.wdt_csr & WTCSR_CKS);
+            ((256 - u64::from(self.wdt_cnt)) << shift) - self.wdt_frac
+        })
     }
 
     /// Port A pins configured as outputs: bit n is set when PCTRA.PBnIO (bit 2n) is 1.
@@ -266,6 +335,11 @@ impl Sh7750 {
             inputs |= PORTA_NAND_READY;
         } else {
             inputs &= !PORTA_NAND_READY;
+        }
+        match self.card_present {
+            Some(true) => inputs &= !PORTA_CARD_DETECT,
+            Some(false) => inputs |= PORTA_CARD_DETECT,
+            None => {}
         }
         (latch & out) | (inputs & !out)
     }
@@ -527,9 +601,8 @@ impl Sh7750 {
                 consider(((u64::from(t.tcnt) + 1) << shift) - t.frac);
             }
         }
-        if self.wdt_csr & WTCSR_TME != 0 {
-            let shift = 5 + u32::from(self.wdt_csr & WTCSR_CKS);
-            consider(((256 - u64::from(self.wdt_cnt)) << shift) - self.wdt_frac);
+        if let Some(pclks) = self.wdt_pclks() {
+            consider(pclks);
         }
         // Serial character completions: TDRE/TEND (SCI) and TDFE/TEND (SCIF) change then.
         if self.sci_tx_pclks > 0 {
@@ -599,7 +672,13 @@ impl Sh7750 {
     }
 
     fn ipr(&self, reg: u32, shift: u32) -> u8 {
-        ((self.stored(reg) >> shift) & 0xF) as u8
+        let v = match (self.priorities, reg) {
+            (Some(p), IPRA) => p[0],
+            (Some(p), IPRB) => p[1],
+            (Some(p), IPRC) => p[2],
+            _ => self.stored(reg),
+        };
+        ((v >> shift) & 0xF) as u8
     }
 
     /// Highest-priority pending on-chip interrupt as `(level, INTEVT)`.
@@ -871,9 +950,29 @@ mod tests {
     fn porta_defaults_all_inputs_nand_and_dsp_ready() {
         let mut s = Sh7750::new();
         assert_eq!(s.read(PCTRA, 4), 0);
+        // The level every build before the card slot had: card detect low.
         assert_eq!(s.read(PDTRA, 2), 0x4100);
         assert_eq!(s.read(PDTRA, 4), 0x4100);
         assert_eq!(s.read(PDTRA, 2) & (1 << 8), 1 << 8);
+    }
+
+    #[test]
+    fn porta_bit_nine_keeps_its_old_level_until_a_card_goes_in_then_follows_the_slot() {
+        let mut s = Sh7750::new();
+        // Never a card: bit 9 is an ordinary input, low as before.
+        assert_eq!(s.card_present, None);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9);
+        s.set_porta_input(9, false);
+        s.card_present = Some(true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        // The pin follows the slot, not porta_inputs.
+        s.set_porta_input(9, true);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 0);
+        s.card_present = Some(false);
+        s.set_porta_input(9, false);
+        assert_eq!(s.read(PDTRA, 2) & (1 << 9), 1 << 9, "a card was taken out: empty slot reads high");
     }
 
     #[test]

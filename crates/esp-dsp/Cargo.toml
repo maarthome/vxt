@@ -10,11 +10,10 @@ repository = "https://github.com/dsp56300/gearmulator"
 
 [dependencies]
 serde = { workspace = true, optional = true }
-serde_bytes = { workspace = true, optional = true }
 
 [features]
 # Serialisable chip state (used by the machine snapshot).
-serde = ["dep:serde", "dep:serde_bytes"]
+serde = ["dep:serde"]
 
 [lints.rust]
 unsafe_code = "forbid"

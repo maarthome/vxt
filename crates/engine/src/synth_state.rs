@@ -20,6 +20,7 @@ use machine::Machine;
 
 use crate::controllers::PAD_HOLD_PID;
 use crate::p00::BODY_LEN;
+use crate::patch_waves::PatchLayout;
 
 /// Base P1 virtual address of `m.board.xt_ram` (Area 2).
 const XT_RAM_BASE: u32 = 0x8800_0000;
@@ -59,9 +60,41 @@ const MAX_WAVES: usize = 512;
 const SLOT_BASE: usize = 0x0197_9F30;
 /// Number of user patch slots.
 const SLOTS: usize = 512;
+/// Bytes of a preset read ([`copy_patch_memory`]): the temporary patch, then every user slot.
+pub const PRESET_BYTES: usize = BODY_LEN * (1 + SLOTS);
 
 /// Roland V-Synth XT SysEx Manufacturer / Device / Model ID (`41 10 00 53`, command `12` = DT1).
 const SYSEX_HEADER: [u8; 6] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12];
+
+/// MIDI-in listener port. Its first `u32` is the head node of a circular doubly linked list of
+/// listener nodes, or 0 when the list is empty.
+const MIDI_PORT_VA: u32 = 0x8997_685C;
+/// Listener node that relays MIDI-in to the rest of the OS. Always subscribed outside DISK screens.
+pub(crate) const MIDI_RELAY_NODE_VA: u32 = 0x89C1_D51C;
+/// The relay node's vtable pointer (at `NODE_VTABLE`), checked before anything is changed.
+const MIDI_RELAY_VTABLE: u32 = 0x8982_FB30;
+/// Listener node of the MIDI clock receiver: subscribed while the System clock source is MIDI.
+pub(crate) const CLOCK_RX_NODE_VA: u32 = 0x8997_9BFC;
+/// The clock receiver node's vtable pointer (at `NODE_VTABLE`).
+const CLOCK_RX_VTABLE: u32 = 0x8982_FA58;
+/// Byte in the clock receiver node: 1 while it is subscribed to `MIDI_PORT_VA`, 0 when not.
+const CLOCK_RX_SUBSCRIBED: u32 = 0x40;
+/// Listener node layout: previous node, next node, vtable (each a `u32`).
+const NODE_PREV: u32 = 0x00;
+const NODE_NEXT: u32 = 0x04;
+const NODE_VTABLE: u32 = 0x08;
+/// The OS's MIDI-in ring: 4-byte entries the receive interrupt writes and the MIDI task reads.
+const MIDI_RING_VA: u32 = 0x8988_1230;
+/// Ring fields (each a `u32` except `RING_SYSEX`): first entry, end (one past the last), the
+/// entry read last, the entry written last, and a byte that is non-zero while a `SysEx` is read.
+const RING_START: u32 = 0x14;
+const RING_END: u32 = 0x18;
+const RING_READ: u32 = 0x1C;
+const RING_WRITE: u32 = 0x20;
+const RING_SYSEX: u32 = 0x30;
+/// The ring's fixed bounds in OS 2.02 (8 KiB of entries), checked as a layout guard.
+pub(crate) const MIDI_RING_START_VA: u32 = 0x8988_126C;
+const MIDI_RING_END_VA: u32 = 0x8988_326C;
 
 pub const OSC_TYPES: &[&str] = &["Analog", "PCM", "Ext In"];
 
@@ -361,6 +394,81 @@ pub const fn matrix_pid(slot: usize, field: MatrixField) -> usize {
     0x014D + 5 * slot + field as usize
 }
 
+/// Number of arpeggio pattern lines (one per motif step line).
+pub const ARP_LINES: usize = 16;
+/// Number of steps in each arpeggio pattern line.
+pub const ARP_STEPS: usize = 32;
+/// Bytes per pattern line in the arpeggio block: a 33-byte record (control byte, then the steps)
+/// followed by a one-byte gap.
+const ARP_LINE_STRIDE: usize = 34;
+/// Offset of the first pattern line from the arpeggio block base.
+const ARP_LINES_OFFSET: usize = 6;
+
+/// One arpeggio pattern line, as raw step bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArpLine {
+    /// Whether the line is a control-change line (bit 7 of the line's first byte).
+    pub ctrl: bool,
+    /// The line's note or controller number (bits 0..=6 of the first byte).
+    pub number: u8,
+    /// The raw step bytes, decoded with [`ArpStep::decode`].
+    pub steps: [u8; ARP_STEPS],
+}
+
+/// The arpeggio pattern and its common settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArpState {
+    pub motif: u8,
+    pub duration: u8,
+    pub shuffle_rate: u8,
+    pub shuffle_res: u8,
+    pub kbd_velo: u8,
+    /// Octave range, `-3..=3`.
+    pub octave_range: i8,
+    pub grid: u8,
+    /// End point of the pattern, `0..=31`.
+    pub end_point: u8,
+    pub lines: [ArpLine; ARP_LINES],
+}
+
+/// One step of an arpeggio pattern line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArpStep {
+    Empty,
+    Tie,
+    /// A note with this velocity, `1..=127` (byte 1 is the tie).
+    Velocity(u8),
+    /// A controller event with this value, `0..=127`.
+    Cc(u8),
+}
+
+impl ArpStep {
+    /// Decode a raw step byte. Note lines (`ctrl` false) read 0 as empty, 1 as tie and `b` as
+    /// velocity `b - 1`. Control lines read 0 as empty and `b` as controller value `b - 1`.
+    /// Bytes past 128 read as 128.
+    #[must_use]
+    pub fn decode(ctrl: bool, byte: u8) -> Self {
+        match (ctrl, byte.min(128)) {
+            (_, 0) => Self::Empty,
+            (false, 1) => Self::Tie,
+            (false, b) => Self::Velocity(b - 1),
+            (true, b) => Self::Cc(b - 1),
+        }
+    }
+
+    /// The raw step byte that [`ArpStep::decode`] reads back as `self`. Velocity and controller
+    /// values are clamped into their ranges.
+    #[must_use]
+    pub fn encode(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::Tie => 1,
+            Self::Velocity(v) => v.clamp(1, 127) + 1,
+            Self::Cc(c) => c.min(127) + 1,
+        }
+    }
+}
+
 /// Complete live V-Synth XT Temporary Patch state snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SynthState {
@@ -407,6 +515,8 @@ pub struct SynthState {
     pub zones: [ZoneState; 16],
     /// The patch's modulation matrix, one [`MatrixSlot`] per slot.
     pub matrix: [MatrixSlot; MATRIX_SLOTS],
+    /// The arpeggio pattern and its settings.
+    pub arp: ArpState,
     /// The raw `DT1` bytes of the blocks the fields above are written through.
     pub sysex: Arc<SysexImage>,
 }
@@ -449,16 +559,89 @@ fn last_nibble(xt_ram: &[u8], pid: usize) -> Option<usize> {
 
 /// The value as stored (unclamped, unbiased bits) for descriptor `d` in the block at `block_va`.
 fn stored_bits(xt_ram: &[u8], block_va: u32, d: &Desc) -> Option<u32> {
-    let aw = u32::from(d.width.unsigned_abs());
-    if aw == 0 || aw > 24 {
+    let base = block_va.checked_sub(XT_RAM_BASE)? as usize;
+    bits_in(xt_ram.get(base..)?, d.boff, u32::from(d.width.unsigned_abs()), d.bpos)
+}
+
+/// The `width` bits that start `bpos` bits into byte `boff` of `block`, most significant first, as
+/// the firmware packs its parameters. `None` for a width the table does not use or bits past the end.
+fn bits_in(block: &[u8], boff: usize, width: u32, bpos: u32) -> Option<u32> {
+    if width == 0 || width > 24 {
         return None;
     }
-    let nbytes = (d.bpos + aw).div_ceil(8) as usize;
-    let base = block_va.checked_sub(XT_RAM_BASE)? as usize + d.boff;
-    let bytes = xt_ram.get(base..base + nbytes)?;
+    let nbytes = (bpos + width).div_ceil(8) as usize;
+    let bytes = block.get(boff..boff + nbytes)?;
     let acc = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
-    let rshift = (nbytes as u32 * 8) - (d.bpos + aw);
-    Some((acc >> rshift) & ((1u32 << aw) - 1))
+    let rshift = (nbytes as u32 * 8) - (bpos + width);
+    Some((acc >> rshift) & ((1u32 << width) - 1))
+}
+
+/// Where one parameter sits in a patch block and how its bits map to a value, as the OS's descriptor
+/// table says. It reads and writes a copy of a patch body (a user slot, a `.p00` body converted to the
+/// RAM layout) the way [`read_param`] reads the live temporary patch, so the OS's own layout decides
+/// the offsets and nothing about them is hard-coded here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ParamField {
+    boff: usize,
+    width: u32,
+    bpos: u32,
+    zoff: i32,
+    defv: i32,
+    mn: i32,
+    mx: i32,
+}
+
+impl ParamField {
+    /// The field of parameter `pid` (for a value sent as nibbles, any of its ids), from the table in
+    /// `xt_ram`. `None` when the table has no usable entry for it.
+    pub(crate) fn from_table(xt_ram: &[u8], pid: usize) -> Option<Self> {
+        let d = desc(xt_ram, last_nibble(xt_ram, pid)?)?;
+        let width = u32::from(d.width.unsigned_abs());
+        (1..=24).contains(&width).then_some(Self {
+            boff: d.boff,
+            width,
+            bpos: d.bpos,
+            zoff: d.zoff,
+            defv: d.defv,
+            mn: d.mn,
+            mx: d.mx,
+        })
+    }
+
+    /// A field from its parts, for tests that build patch bodies without the OS's table.
+    #[cfg(test)]
+    pub(crate) const fn new(boff: usize, width: u32, bpos: u32, zoff: i32, mn: i32, mx: i32) -> Self {
+        Self { boff, width, bpos, zoff, defv: mn + zoff, mn, mx }
+    }
+
+    /// The value in `block` (the bytes of the block the parameter belongs to), clamped like
+    /// [`read_param`]: a stored value outside the range reads as the default.
+    pub(crate) fn read(&self, block: &[u8]) -> Option<i32> {
+        let raw = bits_in(block, self.boff, self.width, self.bpos)? as i32;
+        let clamped = if self.mn != self.mx && !(self.mn..=self.mx).contains(&raw) { self.defv } else { raw };
+        Some(clamped - self.zoff)
+    }
+
+    /// Store `value` in `block`, leaving every other bit as it was. Returns `false` and writes
+    /// nothing when the value is outside the parameter's range or the bits lie past the end.
+    pub(crate) fn write(&self, block: &mut [u8], value: i32) -> bool {
+        let stored = value + self.zoff;
+        if stored < 0 || stored >= 1 << self.width || (self.mn != self.mx && !(self.mn..=self.mx).contains(&stored)) {
+            return false;
+        }
+        let nbytes = (self.bpos + self.width).div_ceil(8) as usize;
+        let Some(bytes) = block.get_mut(self.boff..self.boff + nbytes) else {
+            return false;
+        };
+        let shift = nbytes as u32 * 8 - (self.bpos + self.width);
+        let mask = ((1u32 << self.width) - 1) << shift;
+        let acc = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+        let acc = (acc & !mask) | ((stored as u32) << shift);
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (acc >> (8 * (nbytes - 1 - i))) as u8;
+        }
+        true
+    }
 }
 
 /// Read one bit-packed parameter from `xt_ram` using the firmware's master descriptor table.
@@ -547,10 +730,13 @@ impl SysexImage {
 /// `false` while booting or when a VC-1/VC-2 card OS is running instead).
 #[must_use]
 pub fn is_vsynth_os_active(m: &Machine) -> bool {
-    if m.board.model != machine::Model::VSynthXt {
-        return false;
-    }
-    let ram = &m.board.xt_ram;
+    m.board.model == machine::Model::VSynthXt && is_vsynth_os_in(&m.board.xt_ram)
+}
+
+/// [`is_vsynth_os_active`] for an XT's `xt_ram` alone (from a saved state, say): whether V-Synth XT
+/// OS 2.02 is resident in it.
+#[must_use]
+pub fn is_vsynth_os_in(ram: &[u8]) -> bool {
     // Check `pid 0x0103` (Patch Name char 0) and `pid 0x0104` (char 1) in the master descriptor table:
     // byte_off=1, width=7, bit_pos=0/7, min=0x20, max=0x7F.
     let desc0 = (DESC_TABLE_VA - XT_RAM_BASE) as usize + 0x0103 * 12;
@@ -562,6 +748,295 @@ pub fn is_vsynth_os_active(m: &Machine) -> bool {
         && ram[desc1..desc1 + 12] == [0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]
 }
 
+/// The little-endian `u32` at virtual address `va` of `ram`, or `None` when it lies outside `ram`.
+fn ram_u32(ram: &[u8], va: u32) -> Option<u32> {
+    let at = va.checked_sub(XT_RAM_BASE)? as usize;
+    Some(u32::from_le_bytes(ram.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// Store `value` as a little-endian `u32` at virtual address `va` of `ram`. `None`, and nothing
+/// written, when it does not fit in `ram`.
+fn set_ram_u32(ram: &mut [u8], va: u32, value: u32) -> Option<()> {
+    let at = va.checked_sub(XT_RAM_BASE)? as usize;
+    ram.get_mut(at..at.checked_add(4)?)?.copy_from_slice(&value.to_le_bytes());
+    Some(())
+}
+
+/// The byte at virtual address `va` of `ram`, or `None` when it lies outside `ram`.
+fn ram_byte(ram: &[u8], va: u32) -> Option<u8> {
+    ram.get(va.checked_sub(XT_RAM_BASE)? as usize).copied()
+}
+
+/// Store `value` at virtual address `va` of `ram`. `None` when it lies outside `ram`.
+fn set_ram_byte(ram: &mut [u8], va: u32, value: u8) -> Option<()> {
+    *ram.get_mut(va.checked_sub(XT_RAM_BASE)? as usize)? = value;
+    Some(())
+}
+
+/// A field of the listener node at `node`: a `u32` at `offset` (`NODE_PREV`, `NODE_NEXT` or
+/// `NODE_VTABLE`).
+fn node_u32(ram: &[u8], node: u32, offset: u32) -> Option<u32> {
+    ram_u32(ram, node.checked_add(offset)?)
+}
+
+/// Whether the MIDI listener layout is the one these guards know: the V-Synth OS is resident
+/// (`is_vsynth_os_in`), both nodes carry their vtables, and the ring has its fixed bounds.
+#[must_use]
+pub(crate) fn midi_layout_known(ram: &[u8]) -> bool {
+    is_vsynth_os_in(ram)
+        && ram_u32(ram, MIDI_RELAY_NODE_VA + NODE_VTABLE) == Some(MIDI_RELAY_VTABLE)
+        && ram_u32(ram, CLOCK_RX_NODE_VA + NODE_VTABLE) == Some(CLOCK_RX_VTABLE)
+        && ram_u32(ram, MIDI_RING_VA + RING_START) == Some(MIDI_RING_START_VA)
+        && ram_u32(ram, MIDI_RING_VA + RING_END) == Some(MIDI_RING_END_VA)
+}
+
+/// Keep the relay first on the MIDI-in port: when the clock receiver is the head and the list is
+/// exactly the receiver and the relay (two nodes, consistent links), move the head pointer to the
+/// receiver's next node. Nothing is unlinked. Returns whether the head was moved.
+pub(crate) fn keep_midi_relay_first(ram: &mut [u8]) -> bool {
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    let two_nodes = ram_u32(ram, MIDI_PORT_VA) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(1);
+    two_nodes && set_ram_u32(ram, MIDI_PORT_VA, relay).is_some()
+}
+
+/// The MIDI-in ring's read and write positions, when the layout is known and both lie inside the
+/// ring on an entry boundary.
+#[must_use]
+pub(crate) fn midi_ring(ram: &[u8]) -> Option<MidiRing> {
+    if !midi_layout_known(ram) {
+        return None;
+    }
+    let in_ring = |pos: u32| (MIDI_RING_START_VA..MIDI_RING_END_VA).contains(&pos) && pos.is_multiple_of(4);
+    let read = ram_u32(ram, MIDI_RING_VA + RING_READ).filter(|&pos| in_ring(pos))?;
+    let write = ram_u32(ram, MIDI_RING_VA + RING_WRITE).filter(|&pos| in_ring(pos))?;
+    let sysex = ram_byte(ram, MIDI_RING_VA + RING_SYSEX)? != 0;
+    Some(MidiRing { read, write, sysex })
+}
+
+/// The MIDI-in ring as [`midi_ring`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MidiRing {
+    pub read: u32,
+    pub write: u32,
+    /// A `SysEx` is being read (`RING_SYSEX` byte non-zero).
+    pub sysex: bool,
+}
+
+/// Whether the relay heads the MIDI-in list: the relay alone on the port, or the relay with the clock
+/// receiver linked behind it (both links consistent), on a known layout. The receiver's subscription
+/// flag is not read: a receiver still queued to subscribe does not stop a park (see `ClockPark`).
+#[must_use]
+pub(crate) fn midi_relay_head(ram: &[u8]) -> bool {
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    if ram_u32(ram, MIDI_PORT_VA) != Some(relay) || node_u32(ram, relay, NODE_PREV) != node_u32(ram, relay, NODE_NEXT) {
+        return false;
+    }
+    let alone = node_u32(ram, relay, NODE_NEXT) == Some(relay);
+    let with_receiver = node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay);
+    alone || with_receiver
+}
+
+/// Whether the clock receiver is subscribed to the MIDI-in port: `Some(true)` or `Some(false)` from
+/// its flag, `None` when the layout is unknown or the flag holds neither value.
+#[must_use]
+pub(crate) fn clock_rx_subscribed(ram: &[u8]) -> Option<bool> {
+    if !midi_layout_known(ram) {
+        return None;
+    }
+    match ram_byte(ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the listener lists have the exact shape the hang leaves: the relay alone on the port,
+/// and the clock receiver unlinked but still pointing at the relay, with its flag cleared.
+#[must_use]
+pub(crate) fn midi_hang_shape(ram: &[u8]) -> bool {
+    midi_list_hang_shape(ram) && midi_ring(ram).is_some_and(|ring| !ring.sysex)
+}
+
+/// Where a clock-source `DT1` stands in the MIDI-in ring, judged against the ring's read position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClockDt1 {
+    /// Not written into the ring since the push.
+    Unwritten,
+    /// Written, and the read position is before its first body entry.
+    Unread,
+    /// The read position is on one of its four body entries.
+    AtRead,
+    /// The read position is past its last body entry.
+    Passed,
+}
+
+/// The ring address `by` bytes on from `va`, wrapping at the ring's end.
+fn ring_at(va: u32, by: u32) -> u32 {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    MIDI_RING_START_VA + (va - MIDI_RING_START_VA + by) % len
+}
+
+/// Whether the clock-source DT1 header (`PREFIX`, the clock-source address included) starts at entry `va`.
+fn starts_clock_dt1(ram: &[u8], va: u32) -> bool {
+    /// Header and clock-source address of the DT1 as the ring holds it, from its first entry.
+    const PREFIX: [u8; 10] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08];
+    PREFIX.iter().enumerate().all(|(i, &b)| ram_byte(ram, ring_at(va, i as u32)) == Some(b))
+}
+
+/// The entries from `first` on, `entries` of them in ring order, that start a clock-source DT1.
+fn clock_dt1_starts(ram: &[u8], first: u32, entries: u32) -> Vec<u32> {
+    (0..entries).map(|k| ring_at(first, 4 * k)).filter(|&va| starts_clock_dt1(ram, va)).collect()
+}
+
+/// Where the clock-source `DT1` pushed when the ring's write position was `written_at` stands in the
+/// MIDI-in ring (see [`ClockDt1`]). `None` when the layout is unknown.
+#[must_use]
+pub(crate) fn clock_dt1_state(ram: &[u8], written_at: u32) -> Option<ClockDt1> {
+    /// Bytes from a DT1's first entry to its last body entry: the four body entries, and nothing after them
+    /// (the next message's type-01 entry follows at the fifth).
+    const TO_LAST_BODY: u32 = 4 * 3;
+    let ring = midi_ring(ram)?;
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    // Entries written since the push: from the one after the recorded write to the current write.
+    let written = (ring.write + len - written_at) % len;
+    // The last DT1 pushed is the one the position is judged against: an earlier one still in the ring is
+    // superseded by it.
+    let Some(start) = clock_dt1_starts(ram, ring_at(written_at, 4), written / 4).last().copied() else {
+        return Some(ClockDt1::Unwritten);
+    };
+    // The read position's distance past the DT1's first entry, when it is on the DT1's body.
+    let past = (ring.read + len - start) % len;
+    if past <= TO_LAST_BODY {
+        return Some(ClockDt1::AtRead);
+    }
+    // Ahead of the read and within what is written: not read yet. Otherwise the read is beyond it.
+    let ahead = (start + len - ring.read) % len;
+    if ahead <= (ring.write + len - ring.read) % len {
+        Some(ClockDt1::Unread)
+    } else {
+        Some(ClockDt1::Passed)
+    }
+}
+
+/// Rewrite the clock-source DT1s the guest ring still holds to the internal value, with its checksum, so a
+/// replayed backlog never subscribes the receiver. The DT1s scanned are those from three entries before the read
+/// (a DT1 being read) up to the write. Returns how many were rewritten; `0` when the layout is unknown.
+pub(crate) fn hold_clock_dt1(ram: &mut [u8]) -> usize {
+    let Some(ring) = midi_ring(ram) else {
+        return 0;
+    };
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = ring_at(ring.read, len - 12);
+    let entries = (ring.write + len - first) % len / 4 + 1;
+    let starts = clock_dt1_starts(ram, first, entries);
+    let internal = crate::controllers::clock_source_message(false);
+    for &start in &starts {
+        for (i, &byte) in internal.iter().enumerate() {
+            let _ = set_ram_byte(ram, ring_at(start, i as u32), byte);
+        }
+    }
+    starts.len()
+}
+
+/// Drop the MIDI-in backlog a hang left unread: the read position moves to the write position. Only
+/// when the layout is known and no `SysEx` is being read (its body waits for its F7). Returns
+/// whether it drained.
+pub(crate) fn drain_midi_ring(ram: &mut [u8]) -> bool {
+    match midi_ring(ram) {
+        Some(ring) if !ring.sysex => set_ram_u32(ram, MIDI_RING_VA + RING_READ, ring.write).is_some(),
+        _ => false,
+    }
+}
+
+/// Relink the clock receiver behind the relay (see [`rescue_midi_hang`]). Its subscription flag stays clear:
+/// a clock-source `DT1` sent while the receiver is linked would insert it a second time, and a re-delivered
+/// one would only clear the flag again. `None` when a write falls outside `ram`, which a checked shape never does.
+fn relink_clock_receiver(ram: &mut [u8]) -> Option<()> {
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    set_ram_u32(ram, relay + NODE_NEXT, clock)?;
+    set_ram_u32(ram, relay + NODE_PREV, clock)?;
+    set_ram_u32(ram, clock + NODE_NEXT, relay)?;
+    set_ram_u32(ram, clock + NODE_PREV, relay)
+}
+
+/// The list part of the hang's shape: the relay alone on the port and the receiver unlinked, pointing
+/// at the relay (see `midi_hang_shape`, which also needs the ring not to be read in a `SysEx`).
+#[must_use]
+pub(crate) fn midi_list_hang_shape(ram: &[u8]) -> bool {
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_PREV) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
+}
+
+/// Relink the receiver behind the relay when only the list is the hang's shape, whatever the `SysEx` byte
+/// says (the rescue at the drain deadline, which drops nothing). Returns whether it relinked.
+pub(crate) fn rescue_midi_list(ram: &mut [u8]) -> bool {
+    midi_list_hang_shape(ram) && relink_clock_receiver(ram).is_some()
+}
+
+/// Undo a relink (see [`rescue_midi_list`]) once the ring has moved: the receiver is unlinked again, so the
+/// list is the unsubscribed shape `midi_list_hang_shape` describes. Only a list linked as the relink left it
+/// (receiver behind the relay, flag clear) is changed; a list already in that shape is left as it is. Returns
+/// whether the list is in that shape afterwards.
+pub(crate) fn unlink_relinked_receiver(ram: &mut [u8]) -> bool {
+    if midi_list_hang_shape(ram) {
+        return true;
+    }
+    if !midi_layout_known(ram) {
+        return false;
+    }
+    let relay = MIDI_RELAY_NODE_VA;
+    relinked_unsubscribed(ram)
+        && set_ram_u32(ram, relay + NODE_NEXT, relay).is_some()
+        && set_ram_u32(ram, relay + NODE_PREV, relay).is_some()
+}
+
+/// The receiver linked behind the relay with its subscription flag clear: the one list state a clock-source
+/// `DT1` must not reach (see `relink_clock_receiver`).
+fn relinked_unsubscribed(ram: &[u8]) -> bool {
+    let (clock, relay) = (CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA);
+    ram_u32(ram, MIDI_PORT_VA) == Some(relay)
+        && node_u32(ram, relay, NODE_NEXT) == Some(clock)
+        && node_u32(ram, relay, NODE_PREV) == Some(clock)
+        && node_u32(ram, clock, NODE_NEXT) == Some(relay)
+        && node_u32(ram, clock, NODE_PREV) == Some(relay)
+        && ram_byte(ram, clock + CLOCK_RX_SUBSCRIBED) == Some(0)
+}
+
+/// Whether a clock-source `DT1` is unsafe to send now: the receiver is relinked unsubscribed, or the layout
+/// is unknown so the list cannot be checked.
+#[must_use]
+pub(crate) fn clock_rx_unsafe_to_write(ram: &[u8]) -> bool {
+    !midi_layout_known(ram) || relinked_unsubscribed(ram)
+}
+
+/// End the hang: relink the clock receiver behind the relay, so the stuck broadcast reaches its
+/// old head and returns. Only when `midi_hang_shape` holds. Returns whether it relinked.
+pub(crate) fn rescue_midi_hang(ram: &mut [u8]) -> bool {
+    midi_hang_shape(ram) && relink_clock_receiver(ram).is_some()
+}
+
 fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
     read_param(ram, va, pid).unwrap_or(0)
 }
@@ -569,6 +1044,36 @@ fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
 /// Whether the pad's Hold switch is on. It sits in the arpeggio block at `arp_va`.
 fn read_pad_hold(ram: &[u8], arp_va: u32) -> bool {
     rp(ram, arp_va, PAD_HOLD_PID) != 0
+}
+
+/// The arpeggio pattern lines in the arpeggio block at `arp_va`, as raw step bytes. A line that
+/// lies outside `ram` reads as empty.
+fn read_arp_lines(ram: &[u8], arp_va: u32) -> [ArpLine; ARP_LINES] {
+    let base = arp_va.saturating_sub(XT_RAM_BASE) as usize + ARP_LINES_OFFSET;
+    std::array::from_fn(|r| {
+        let at = base + ARP_LINE_STRIDE * r;
+        let Some(raw) = ram.get(at..at + 1 + ARP_STEPS) else {
+            return ArpLine::default();
+        };
+        let mut steps = [0u8; ARP_STEPS];
+        steps.copy_from_slice(&raw[1..]);
+        ArpLine { ctrl: raw[0] & 0x80 != 0, number: raw[0] & 0x7F, steps }
+    })
+}
+
+/// The arpeggio pattern and its common settings, from the arpeggio block at `arp_va`.
+fn read_arp(ram: &[u8], arp_va: u32) -> ArpState {
+    ArpState {
+        motif: rp(ram, arp_va, 0x0430).clamp(0, 255) as u8,
+        duration: rp(ram, arp_va, 0x0431).clamp(0, 255) as u8,
+        shuffle_rate: rp(ram, arp_va, 0x0432).clamp(0, 255) as u8,
+        shuffle_res: rp(ram, arp_va, 0x0433).clamp(0, 255) as u8,
+        kbd_velo: rp(ram, arp_va, 0x0434).clamp(0, 255) as u8,
+        octave_range: rp(ram, arp_va, 0x0435).clamp(-3, 3) as i8,
+        grid: rp(ram, arp_va, 0x0436).clamp(0, 255) as u8,
+        end_point: rp(ram, arp_va, 0x0437).clamp(0, 31) as u8,
+        lines: read_arp_lines(ram, arp_va),
+    }
 }
 
 fn read_matrix(ram: &[u8], patch_va: u32) -> [MatrixSlot; MATRIX_SLOTS] {
@@ -757,6 +1262,7 @@ impl SynthState {
             arp_sw: rp(ram, ARP_BASE_VA, 0x042E) != 0,
             arp_hold: rp(ram, ARP_BASE_VA, 0x042F) != 0,
             pad_hold: read_pad_hold(ram, ARP_BASE_VA),
+            arp: read_arp(ram, ARP_BASE_VA),
             mfx_type: rp(ram, MFX_BASE_VA, 0x0177).clamp(0, (MFX_TYPES.len() - 1) as i32) as u8,
             mfx_level: rp(ram, MFX_BASE_VA, 0x0178).clamp(0, 127) as u8,
             mfx_cho_send: rp(ram, MFX_BASE_VA, 0x0179).clamp(0, 127) as u8,
@@ -802,7 +1308,7 @@ fn slot_name(xt_ram: &[u8], slot: usize) -> Option<String> {
         let c = u8::try_from(c).ok().filter(|c| (0x20..=0x7E).contains(c))?;
         name.push(char::from(c));
     }
-    Some(name.trim_end().to_owned())
+    Some(name.trim().to_owned())
 }
 
 /// The names of the 512 user patch slots, in slot order. `None` unless the V-Synth OS is running and
@@ -813,6 +1319,312 @@ pub fn user_slot_names(m: &Machine) -> Option<Vec<String>> {
         return None;
     }
     (0..SLOTS).map(|slot| slot_name(&m.board.xt_ram, slot)).collect()
+}
+
+/// Offset in `xt_ram` of the temporary patch, laid out like a user slot.
+pub(crate) const EDIT_BUFFER: usize = (PATCH_BASE_VA - XT_RAM_BASE) as usize;
+/// Offset of zone 0's record inside a patch body in RAM layout, and the stride of the 16 records.
+pub(crate) const BODY_ZONE_OFFSET: usize = (ZONE_BASE_VA - PATCH_BASE_VA) as usize;
+pub(crate) const BODY_ZONE_STRIDE: usize = ZONE_STRIDE as usize;
+const _: () = assert!(BODY_ZONE_OFFSET == crate::p00::HEAD_LEN && BODY_ZONE_STRIDE == crate::p00::RAM_ZONE_LEN);
+
+/// The temporary patch (what the OS plays and edits) as a body in RAM layout. `None` if `xt_ram` is
+/// too small.
+#[must_use]
+pub fn edit_buffer(xt_ram: &[u8]) -> Option<[u8; BODY_LEN]> {
+    xt_ram.get(EDIT_BUFFER..EDIT_BUFFER + BODY_LEN)?.try_into().ok()
+}
+
+/// Set the OS's "edited" mark of the temporary patch (byte 0 of the edit buffer; 0 = unedited).
+/// Only the mark: what the OS plays is not changed by writing the edit buffer (it plays a patch as
+/// it loads it from a slot). `false`, writing nothing, if `xt_ram` is too small.
+#[must_use]
+pub fn write_edit_mark(xt_ram: &mut [u8], mark: u8) -> bool {
+    match xt_ram.get_mut(EDIT_BUFFER) {
+        Some(b) => {
+            *b = mark;
+            true
+        }
+        None => false,
+    }
+}
+
+/// User patch `slot` (0-based) as a body in RAM layout. `None` past the last slot or the end of `xt_ram`.
+#[must_use]
+pub fn user_slot(xt_ram: &[u8], slot: usize) -> Option<[u8; BODY_LEN]> {
+    if slot >= SLOTS {
+        return None;
+    }
+    let start = SLOT_BASE + slot * BODY_LEN;
+    xt_ram.get(start..start + BODY_LEN)?.try_into().ok()
+}
+
+/// The user slots whose body in `xt_ram` differs from the same slot in `base_xt_ram` (the boot
+/// snapshot's), in slot order, as `(slot, body)`. A slot the base is too short to hold counts as
+/// changed; one `xt_ram` is too short to hold is left out.
+#[must_use]
+pub fn changed_slots(xt_ram: &[u8], base_xt_ram: &[u8]) -> Vec<(u16, [u8; BODY_LEN])> {
+    (0..SLOTS)
+        .filter_map(|slot| {
+            let body = user_slot(xt_ram, slot)?;
+            let same = user_slot(base_xt_ram, slot).is_some_and(|base| base == body);
+            (!same).then_some((slot as u16, body))
+        })
+        .collect()
+}
+
+/// The selected patch (0-based, `0..=511`), as the OS keeps it: Part 1's bank LSB and program
+/// number in the setup block (`pid 1` and `pid 2`), the place [`SynthState::read_from_machine`]
+/// reads `patch_num` from. Bank Select LSB `n` and Program Change `p` select patch `128 n + p`
+/// ([`midi_select_patch`]). `None` when the descriptor table has no entry for either, or a value is
+/// out of range (another OS, or the OS still starting).
+#[must_use]
+pub fn current_patch(xt_ram: &[u8]) -> Option<u16> {
+    let bank = read_param(xt_ram, SETUP_BASE_VA, 0x0001).filter(|b| (0..=3).contains(b))?;
+    let program = read_param(xt_ram, SETUP_BASE_VA, 0x0002).filter(|p| (0..=127).contains(p))?;
+    Some(((bank as u16) << 7) | program as u16)
+}
+
+/// Copy the patch memory a preset is saved from into `out`: the temporary patch (the edit buffer),
+/// then the 512 user slots, each as a body in RAM layout. Returns the selected patch
+/// ([`current_patch`]) when the V-Synth OS runs in `xt_ram` with a patch layout it recognises;
+/// otherwise `out` is cleared and `None` is returned. Within [`PRESET_BYTES`] of capacity, `out`
+/// never reallocates, so the copy is safe on the audio worker.
+#[must_use]
+pub fn copy_patch_memory(xt_ram: &[u8], out: &mut Vec<u8>) -> Option<u16> {
+    out.clear();
+    if !is_vsynth_os_in(xt_ram) || PatchLayout::from_xt_ram(xt_ram).is_none() {
+        return None;
+    }
+    let patch = current_patch(xt_ram)?;
+    let edit = xt_ram.get(EDIT_BUFFER..EDIT_BUFFER + BODY_LEN)?;
+    let slots = xt_ram.get(SLOT_BASE..SLOT_BASE + SLOTS * BODY_LEN)?;
+    out.extend_from_slice(edit);
+    out.extend_from_slice(slots);
+    Some(patch)
+}
+
+/// An `xt_ram` the V-Synth OS checks accept, with patch `patch` selected: every descriptor a plain
+/// 7-bit field, Patch Name's first two the OS's own (its signature). The slots are all zero.
+#[cfg(test)]
+pub(crate) fn os_ram_selecting(patch: u8) -> Vec<u8> {
+    let mut ram = vec![0u8; EDIT_BUFFER + BODY_LEN];
+    let table = (DESC_TABLE_VA - XT_RAM_BASE) as usize;
+    for pid in 0..0x0300usize {
+        let boff = if pid < 3 { pid as u8 } else { 0 };
+        let at = table + pid * 12;
+        ram[at..at + 12].copy_from_slice(&[boff, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0]);
+    }
+    let name0 = table + 0x0103 * 12;
+    ram[name0..name0 + 12].copy_from_slice(&[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+    ram[name0 + 12..name0 + 24].copy_from_slice(&[0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]);
+    // Part 1's program is the setup block's pid 2 (see `current_patch`): a 7-bit field at byte 2.
+    ram[(SETUP_BASE_VA - XT_RAM_BASE) as usize + 2] = patch << 1;
+    ram
+}
+
+#[cfg(test)]
+/// Make the MIDI layout unknown (the relay's vtable no longer matches), so no list check can pass.
+pub(crate) fn break_midi_layout(ram: &mut [u8]) {
+    set_ram_u32(ram, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
+}
+
+/// `os_ram_selecting(0)` with the MIDI listener layout: both vtables, the ring bounds, and the
+/// port list `order` (node addresses, head first; empty: no list), linked as a circular list. The
+/// receiver's flag is 1 when it is in `order`. Ring read == write == `MIDI_RING_START_VA`.
+#[cfg(test)]
+pub(crate) fn midi_ram(order: &[u32]) -> Vec<u8> {
+    let mut ram = os_ram_selecting(0);
+    let set = |ram: &mut Vec<u8>, va: u32, value: u32| set_ram_u32(ram, va, value).expect("in test RAM");
+    set(&mut ram, MIDI_RELAY_NODE_VA + NODE_VTABLE, MIDI_RELAY_VTABLE);
+    set(&mut ram, CLOCK_RX_NODE_VA + NODE_VTABLE, CLOCK_RX_VTABLE);
+    set(&mut ram, MIDI_RING_VA + RING_START, MIDI_RING_START_VA);
+    set(&mut ram, MIDI_RING_VA + RING_END, MIDI_RING_END_VA);
+    set(&mut ram, MIDI_RING_VA + RING_READ, MIDI_RING_START_VA);
+    set(&mut ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_START_VA);
+    let n = order.len();
+    set(&mut ram, MIDI_PORT_VA, order.first().copied().unwrap_or(0));
+    for (i, &node) in order.iter().enumerate() {
+        set(&mut ram, node + NODE_NEXT, order[(i + 1) % n]);
+        set(&mut ram, node + NODE_PREV, order[(i + n - 1) % n]);
+    }
+    let flag = u8::from(order.contains(&CLOCK_RX_NODE_VA));
+    set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, flag).expect("in test RAM");
+    ram
+}
+
+/// The healthy listener list: the relay first, the clock receiver subscribed behind it.
+#[cfg(test)]
+pub(crate) fn healthy_midi_ram() -> Vec<u8> {
+    midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])
+}
+
+/// The listener shape the clock-source hang leaves, with the ring empty: the receiver removed as
+/// head, the relay alone on the port. The receiver keeps its links to the relay, and its flag is
+/// cleared.
+#[cfg(test)]
+pub(crate) fn hung_midi_ram() -> Vec<u8> {
+    let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+    set_ram_u32(&mut ram, MIDI_PORT_VA, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_PREV, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_u32(&mut ram, MIDI_RELAY_NODE_VA + NODE_NEXT, MIDI_RELAY_NODE_VA).expect("in test RAM");
+    set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+    ram
+}
+
+/// Empty the MIDI-in port: the list is no longer the hang's shape.
+#[cfg(test)]
+pub(crate) fn unlink_midi_list(ram: &mut [u8]) {
+    set_ram_u32(ram, MIDI_PORT_VA, 0).expect("in test RAM");
+}
+
+/// Set the MIDI-in ring's SysEx-in-progress byte.
+#[cfg(test)]
+pub(crate) fn set_midi_ring_sysex(ram: &mut [u8], sysex: bool) {
+    set_ram_byte(ram, MIDI_RING_VA + RING_SYSEX, u8::from(sysex)).expect("in test RAM");
+}
+
+/// Set the MIDI-in ring's read position to entry `step` and, when `pending`, its write position one
+/// entry on (otherwise both stay at the read).
+#[cfg(test)]
+pub(crate) fn set_midi_ring(ram: &mut [u8], step: u32, pending: bool) {
+    let read = MIDI_RING_START_VA + 4 * step;
+    let write = if pending { read + 4 } else { read };
+    set_ram_u32(ram, MIDI_RING_VA + RING_READ, read).expect("in test RAM");
+    set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, write).expect("in test RAM");
+}
+
+/// Write a clock-source `DT1` into the MIDI-in ring from entry `step`, as the OS's dump shows it: a
+/// type-01 entry before it (entry `step - 1`), then its 13 bytes packed four to an entry (`f0 41 10 00 |
+/// 53 12 02 00 | 00 08 00 76 | f7`), with nothing after the body.
+#[cfg(test)]
+pub(crate) fn put_clock_dt1(ram: &mut [u8], step: u32) {
+    let bytes = [
+        0x01, 0x0F, 0x18, 0x03, 0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x02, 0x00, 0x00, 0x08, 0x00, 0x76, 0xF7, 0,
+        0, 0,
+    ];
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    let first = (4 * step + len - 4) % len;
+    for (i, byte) in bytes.into_iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (first + i as u32) % len, byte).expect("in test RAM");
+    }
+}
+
+/// Write the bytes of a DT1 into the MIDI-in ring from entry `step`, with no type-01 entry before it.
+#[cfg(test)]
+pub(crate) fn put_dt1_at(ram: &mut [u8], step: u32, dt1: &[u8]) {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    for (i, &byte) in dt1.iter().enumerate() {
+        set_ram_byte(ram, MIDI_RING_START_VA + (4 * step + i as u32) % len, byte).expect("in test RAM");
+    }
+}
+
+/// The 13 bytes of the DT1 at ring entry `step`.
+#[cfg(test)]
+pub(crate) fn ring_dt1_bytes(ram: &[u8], step: u32) -> Vec<u8> {
+    let len = MIDI_RING_END_VA - MIDI_RING_START_VA;
+    (0..13).map(|i| ram_byte(ram, MIDI_RING_START_VA + (4 * step + i) % len).expect("in test RAM")).collect()
+}
+
+/// Set the MIDI-in ring's read and write positions to entries `read` and `write`.
+#[cfg(test)]
+pub(crate) fn set_midi_ring_span(ram: &mut [u8], read: u32, write: u32) {
+    set_ram_u32(ram, MIDI_RING_VA + RING_READ, MIDI_RING_START_VA + 4 * read).expect("in test RAM");
+    set_ram_u32(ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_START_VA + 4 * write).expect("in test RAM");
+}
+
+/// Set the clock receiver's subscription flag.
+#[cfg(test)]
+pub(crate) fn set_clock_rx_subscribed(ram: &mut [u8], flag: u8) {
+    set_ram_byte(ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, flag).expect("in test RAM");
+}
+
+/// Offset between a wave number and the id the OS gives a sample it holds in sample RAM.
+const SAMPLE_ID_BASE: u32 = 2999;
+/// Bytes from a sample record's id to its edited flag, and to its NUL-terminated name.
+const SAMPLE_EDITED_AT: usize = 0x30;
+const SAMPLE_NAME_AT: usize = 0x34;
+const SAMPLE_NAME_LEN: usize = 16;
+/// Words of a sample record that are always zero, words that hold `SDRAM` pointers, and words that
+/// hold pointers only for a sample encoded for `VariPhrase` (zero otherwise).
+const SAMPLE_ZERO_WORDS: [usize; 3] = [0x04, 0x28, 0x2C];
+const SAMPLE_POINTER_WORDS: [usize; 2] = [0x08, 0x10];
+const SAMPLE_ENCODED_WORDS: [usize; 3] = [0x0C, 0x14, 0x1C];
+/// Words of a sample record that hold the start and the end of its audio in `SDRAM`. For a plain
+/// sample the span is the WAV's `data` chunk plus about 150 bytes (measured on the real OS).
+const SAMPLE_START_AT: usize = 0x18;
+const SAMPLE_END_AT: usize = 0x24;
+/// The SH-4 P1 addresses of `SDRAM`.
+const SDRAM_P1: std::ops::Range<u32> = 0x8C00_0000..0x9000_0000;
+
+/// A sample the OS holds in sample RAM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserSample {
+    /// Its wave number.
+    pub number: u16,
+    pub name: String,
+    /// The OS's "edited" mark (the `*` before the number in its sample list): set on an imported
+    /// or sampled take until the project is saved, clear on one loaded from the disk.
+    pub edited: bool,
+    /// Bytes of audio the OS holds for it (0 when the record's pointers do not say): about the
+    /// size of the WAV file Save Project writes for a plain sample, less its header.
+    pub bytes: u64,
+}
+
+/// The samples the OS holds in sample RAM (`SDRAM`), by wave number: imported, sampled, or loaded
+/// from the project. Preset waves are not included.
+///
+/// The OS keeps one record per sample on its heap: a 32-bit id (`2999 + number`), zero words and
+/// `SDRAM` pointers at fixed places (three more pointers for an encoded sample, zero for a plain
+/// one), the edited flag at `+0x30` and the name at `+0x34`. No table of
+/// the records was found, so this scans `SDRAM` for that shape. On the real OS it found exactly
+/// the imported and the loaded samples and nothing else; the shape (an id in a narrow range, six
+/// zero words, two pointers, a 0/1 flag and a printable name) does not occur in audio data by
+/// chance in practice. A record of a sample the OS has since deleted could still match, so callers
+/// use the result only to avoid numbers and to warn, never to delete.
+#[must_use]
+pub fn user_samples(sdram: &[u8]) -> Vec<UserSample> {
+    let mut found = BTreeMap::new();
+    let end = sdram.len().saturating_sub(SAMPLE_NAME_AT + SAMPLE_NAME_LEN);
+    for at in (0..end).step_by(4) {
+        let word = |o: usize| u32::from_le_bytes([sdram[at + o], sdram[at + o + 1], sdram[at + o + 2], sdram[at + o + 3]]);
+        let Some(number) = word(0).checked_sub(SAMPLE_ID_BASE).filter(|n| (1..=999).contains(n)) else { continue };
+        let edited = match word(SAMPLE_EDITED_AT) {
+            0 => false,
+            1 => true,
+            _ => continue,
+        };
+        if SAMPLE_ZERO_WORDS.iter().any(|&o| word(o) != 0)
+            || SAMPLE_POINTER_WORDS.iter().any(|&o| !SDRAM_P1.contains(&word(o)))
+            || SAMPLE_ENCODED_WORDS.iter().any(|&o| word(o) != 0 && !SDRAM_P1.contains(&word(o)))
+        {
+            continue;
+        }
+        let raw = &sdram[at + SAMPLE_NAME_AT..at + SAMPLE_NAME_AT + SAMPLE_NAME_LEN];
+        let Some(len) = raw.iter().position(|&b| b == 0).filter(|&l| l > 0) else { continue };
+        if !raw[..len].iter().all(|b| (0x20..=0x7E).contains(b)) {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&raw[..len]).trim_end().to_owned();
+        let (start, end) = (word(SAMPLE_START_AT), word(SAMPLE_END_AT));
+        let bytes = if SDRAM_P1.contains(&start) && SDRAM_P1.contains(&end) { u64::from(end.saturating_sub(start)) } else { 0 };
+        found.entry(number as u16).or_insert(UserSample { number: number as u16, name, edited, bytes });
+    }
+    found.into_values().collect()
+}
+
+/// Where the OS 2.02 keeps its count of free sample RAM in bytes (its Sampling screen shows it as
+/// REMAIN TIME, at 88 200 bytes a second). Found by diffing memory around an import: it drops by
+/// the sample's frames plus about 1.3 KB of the OS's own per sample.
+const SAMPLE_FREE_VA: u32 = 0x89CE_87F4;
+
+/// Free sample RAM in bytes, as the OS counts it. `None` when the word does not hold a plausible
+/// count (another OS, or the OS still starting).
+#[must_use]
+pub fn sample_memory_free(xt_ram: &[u8]) -> Option<u64> {
+    let at = (SAMPLE_FREE_VA - XT_RAM_BASE) as usize;
+    let word = u32::from_le_bytes(xt_ram.get(at..at + 4)?.try_into().ok()?);
+    (u64::from(word) <= crate::disk::SAMPLE_MEMORY_BYTES).then_some(u64::from(word))
 }
 
 /// Copy the `.p00` body `body` into user patch `slot` of `xt_ram`. Returns `false` and writes nothing
@@ -848,8 +1660,62 @@ pub fn read_catalog(m: &Machine) -> SynthCatalog {
             .collect(),
         None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
     };
-    let waves = if is_vsynth_os_active(m) { scan_xt_waves(&m.board.xt_ram) } else { Vec::new() };
+    let waves = if is_vsynth_os_active(m) {
+        merge_user_waves(scan_xt_waves(&m.board.xt_ram), &user_samples(&m.board.sdram))
+    } else {
+        Vec::new()
+    };
     SynthCatalog { patches, waves }
+}
+
+/// Add every user sample whose wave number the preset table `waves` does not already list, and
+/// keep the result sorted by wave number without duplicates.
+fn merge_user_waves(mut waves: Vec<WaveEntry>, samples: &[UserSample]) -> Vec<WaveEntry> {
+    for s in samples {
+        if !waves.iter().any(|w| w.index == s.number) {
+            waves.push(WaveEntry { index: s.number, name: s.name.clone() });
+        }
+    }
+    waves.sort_by_key(|w| w.index);
+    waves
+}
+
+#[cfg(test)]
+mod merge_user_waves_tests {
+    use super::*;
+
+    fn wave(index: u16, name: &str) -> WaveEntry {
+        WaveEntry { index, name: name.to_owned() }
+    }
+    fn sample(number: u16, name: &str) -> UserSample {
+        UserSample { number, name: name.to_owned(), edited: false, bytes: 0 }
+    }
+
+    #[test]
+    fn adds_samples_in_order() {
+        let merged = merge_user_waves(vec![wave(1, "A"), wave(224, "Z")], &[sample(226, "Two"), sample(225, "One")]);
+        let got: Vec<_> = merged.iter().map(|w| (w.index, w.name.as_str())).collect();
+        assert_eq!(got, [(1, "A"), (224, "Z"), (225, "One"), (226, "Two")]);
+    }
+
+    #[test]
+    fn keeps_the_preset_entry_on_a_clash() {
+        let merged = merge_user_waves(vec![wave(5, "Preset")], &[sample(5, "Mine"), sample(5, "Again")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].name, "Preset");
+    }
+
+    #[test]
+    fn no_duplicate_samples() {
+        let merged = merge_user_waves(Vec::new(), &[sample(7, "X"), sample(7, "X")]);
+        assert_eq!(merged.len(), 1);
+    }
+
+    #[test]
+    fn empty_sample_list_changes_nothing() {
+        let merged = merge_user_waves(vec![wave(2, "B"), wave(1, "A")], &[]);
+        assert_eq!(merged.iter().map(|w| w.index).collect::<Vec<_>>(), [1, 2]);
+    }
 }
 
 fn scan_xt_waves(xt_ram: &[u8]) -> Vec<WaveEntry> {
@@ -1038,6 +1904,24 @@ pub const fn addr_patch_common(pid: usize) -> [u8; 4] {
     [0x10, 0x00, 0x00, (pid - 0x0103) as u8]
 }
 
+/// SysEx address helper for the arpeggio common block (`10 00 08 dd`).
+#[must_use]
+pub const fn addr_arp_common(offset: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x08, offset]
+}
+
+/// SysEx address helper for arpeggio pattern line `line` (`0..=15`) at byte `offset` (`10 00 (70+line) dd`).
+#[must_use]
+pub const fn addr_arp_line(line: u8, offset: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x70 + (line & 0x0F), offset]
+}
+
+/// SysEx address helper for step `step` (`0..=31`) of arpeggio pattern line `line` (`0..=15`).
+#[must_use]
+pub const fn addr_arp_step(line: u8, step: u8) -> [u8; 4] {
+    addr_arp_line(line, 0x02 + 2 * step)
+}
+
 /// SysEx address helper for Zone `z` (`0..=15`) Envelope block (`10 00 (20+2*z + hi) lo`).
 /// `env_offset` is `0x00..=0xA8` (e.g. `0x9C` for TVA Env).
 #[must_use]
@@ -1108,6 +1992,54 @@ mod tests {
         assert_eq!(midi_select_patch(0), vec![0xB0, 0x00, 87, 0xB0, 0x20, 0, 0xC0, 0]);
         assert_eq!(midi_select_patch(128), vec![0xB0, 0x00, 87, 0xB0, 0x20, 1, 0xC0, 0]);
         assert_eq!(midi_select_patch(511), vec![0xB0, 0x00, 87, 0xB0, 0x20, 3, 0xC0, 127]);
+    }
+
+    #[test]
+    fn decode_reads_bytes_by_line_kind() {
+        assert_eq!(ArpStep::decode(false, 0), ArpStep::Empty);
+        assert_eq!(ArpStep::decode(false, 1), ArpStep::Tie);
+        assert_eq!(ArpStep::decode(false, 2), ArpStep::Velocity(1));
+        assert_eq!(ArpStep::decode(false, 128), ArpStep::Velocity(127));
+        assert_eq!(ArpStep::decode(true, 0), ArpStep::Empty);
+        assert_eq!(ArpStep::decode(true, 1), ArpStep::Cc(0));
+        assert_eq!(ArpStep::decode(true, 128), ArpStep::Cc(127));
+    }
+
+    #[test]
+    fn decode_clamps_bytes_past_128() {
+        assert_eq!(ArpStep::decode(false, 200), ArpStep::Velocity(127));
+        assert_eq!(ArpStep::decode(true, 255), ArpStep::Cc(127));
+    }
+
+    #[test]
+    fn encode_inverts_decode() {
+        for ctrl in [false, true] {
+            for b in 0..=128u8 {
+                assert_eq!(ArpStep::decode(ctrl, b).encode(), b, "ctrl={ctrl} byte={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn arp_addresses() {
+        assert_eq!(addr_arp_common(0x0A), [0x10, 0x00, 0x08, 0x0A]);
+        assert_eq!(addr_arp_line(15, 1), [0x10, 0x00, 0x7F, 0x01]);
+        assert_eq!(addr_arp_step(5, 3), [0x10, 0x00, 0x75, 0x08]);
+        assert_eq!(addr_arp_step(0, 31), [0x10, 0x00, 0x70, 0x40]);
+    }
+
+    #[test]
+    fn reads_arp_lines_from_ram() {
+        let mut ram = test_ram();
+        let line2 = (ARP_BASE_VA - XT_RAM_BASE) as usize + 6 + 34 * 2;
+        ram[line2] = 0xCA;
+        ram[line2 + 1 + 5] = 64;
+        let lines = read_arp_lines(&ram, ARP_BASE_VA);
+        assert!(lines[2].ctrl);
+        assert_eq!(lines[2].number, 74);
+        assert_eq!(lines[2].steps[5], 64);
+        assert!(!lines[1].ctrl);
+        assert_eq!(lines[1].steps, [0; ARP_STEPS]);
     }
 
     /// Block the synthetic parameters live in, one megabyte into a scratch `xt_ram`.
@@ -1298,12 +2230,89 @@ mod tests {
     }
 
     #[test]
+    fn user_samples_are_found_by_their_record_shape() {
+        let mut sdram = vec![0u8; 4096];
+        let mut record = |at: usize, id: u32, edited: u32, name: &[u8]| {
+            sdram[at..at + 4].copy_from_slice(&id.to_le_bytes());
+            for o in SAMPLE_POINTER_WORDS {
+                sdram[at + o..at + o + 4].copy_from_slice(&0x8E90_F000u32.to_le_bytes());
+            }
+            sdram[at + SAMPLE_START_AT..at + SAMPLE_START_AT + 4].copy_from_slice(&0x8E90_F600u32.to_le_bytes());
+            sdram[at + SAMPLE_END_AT..at + SAMPLE_END_AT + 4].copy_from_slice(&0x8E91_0000u32.to_le_bytes());
+            sdram[at + 0x30..at + 0x34].copy_from_slice(&edited.to_le_bytes());
+            sdram[at + 0x34..at + 0x34 + name.len()].copy_from_slice(name);
+        };
+        record(0x100, 3224, 1, b"SawA\0");
+        record(0x200, 3008, 0, b"Grand C4\0\x06\0\xFB");
+        record(0x300, 3225, 0, b"\x01bad\0");
+        record(0x400, 5000, 0, b"OutOfRange\0");
+        record(0x500, 3226, 2, b"BadFlag\0");
+        record(0x600, 3224, 0, b"Later Copy\0");
+        // An encoded sample has three more pointers; anything else there is not a record.
+        record(0x800, 3000, 0, b"Garage2_B\0");
+        record(0x900, 3001, 0, b"NotPointer\0");
+        sdram[0x700..0x704].copy_from_slice(&3227u32.to_le_bytes());
+        sdram[0x730..0x734].copy_from_slice(&0u32.to_le_bytes());
+        sdram[0x734..0x738].copy_from_slice(b"NoP\0");
+        for o in SAMPLE_ENCODED_WORDS {
+            sdram[0x800 + o..0x804 + o].copy_from_slice(&0x8E4E_B058u32.to_le_bytes());
+            sdram[0x900 + o..0x904 + o].copy_from_slice(&0x0000_1234u32.to_le_bytes());
+        }
+        let found = user_samples(&sdram);
+        assert_eq!(
+            found,
+            [
+                UserSample { number: 1, name: "Garage2_B".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 9, name: "Grand C4".into(), edited: false, bytes: 0xA00 },
+                UserSample { number: 225, name: "SawA".into(), edited: true, bytes: 0xA00 },
+            ]
+        );
+        assert!(user_samples(&[0; 10]).is_empty());
+    }
+
+    #[test]
     fn write_user_slot_changes_exactly_its_body() {
         let mut ram = vec![0u8; SLOT_BASE + SLOTS * BODY_LEN];
         assert!(write_user_slot(&mut ram, 3, &[0xAB; BODY_LEN]));
         let at = SLOT_BASE + 3 * BODY_LEN;
         assert!(ram[at..at + BODY_LEN].iter().all(|&b| b == 0xAB));
         assert_eq!(ram.iter().filter(|&&b| b != 0).count(), BODY_LEN);
+    }
+
+    #[test]
+    fn changed_slots_lists_only_differing_slots() {
+        let base = vec![0x11u8; EDIT_BUFFER + BODY_LEN];
+        let mut ram = base.clone();
+        let mut body3 = [0x11u8; BODY_LEN];
+        body3[BODY_LEN - 1] = 0x22;
+        let body511 = [0x33u8; BODY_LEN];
+        assert!(write_user_slot(&mut ram, 3, &body3));
+        assert!(write_user_slot(&mut ram, 511, &body511));
+        // Bytes outside the slots (the edit buffer, the byte before the first slot) are not slots.
+        ram[EDIT_BUFFER] ^= 0xFF;
+        ram[SLOT_BASE - 1] ^= 0xFF;
+        assert_eq!(changed_slots(&ram, &base), vec![(3, body3), (511, body511)]);
+        assert!(changed_slots(&base, &base).is_empty());
+        // A base too short to hold a slot counts every slot the RAM holds as changed.
+        assert_eq!(changed_slots(&ram, &base[..SLOT_BASE + BODY_LEN]).len(), SLOTS - 1);
+    }
+
+    #[test]
+    fn current_patch_reads_the_part_bank_and_program() {
+        let mut ram = test_ram();
+        assert_eq!(current_patch(&[]), None, "no descriptor table");
+        assert_eq!(current_patch(&ram), None, "no descriptors for the bank and the program");
+        // The setup block: pid 1 the bank LSB at byte 1, pid 2 the program at byte 2.
+        put_desc(&mut ram, 0x0001, &Spec { boff: 1, width: 8, bpos: 0, zoff: 0, defv: 0, min: 0, max: 3 });
+        put_desc(&mut ram, 0x0002, &Spec { boff: 2, width: 8, bpos: 0, zoff: 0, defv: 0, min: 0, max: 127 });
+        let setup = (SETUP_BASE_VA - XT_RAM_BASE) as usize;
+        assert_eq!(current_patch(&ram), Some(0));
+        ram[setup + 1] = 2;
+        ram[setup + 2] = 17;
+        assert_eq!(current_patch(&ram), Some(2 * 128 + 17));
+        ram[setup + 1] = 3;
+        ram[setup + 2] = 127;
+        assert_eq!(current_patch(&ram), Some(511));
     }
 
     #[test]
@@ -1315,7 +2324,27 @@ mod tests {
     }
 
     #[test]
-    fn slot_name_reads_the_stored_characters_and_trims_the_end() {
+    fn copy_patch_memory_copies_edit_buffer_then_slots() {
+        let mut ram = os_ram_selecting(5);
+        ram[EDIT_BUFFER] = 1;
+        ram[SLOT_BASE + 3 * BODY_LEN + 7] = 0xAB;
+        let mut out = Vec::with_capacity(PRESET_BYTES);
+        assert_eq!(copy_patch_memory(&ram, &mut out), Some(5));
+        assert_eq!(out.len(), PRESET_BYTES);
+        assert_eq!(out[0], 1);
+        assert_eq!(out[BODY_LEN + 3 * BODY_LEN + 7], 0xAB);
+        assert_eq!(out.capacity(), PRESET_BYTES, "no growth");
+    }
+
+    #[test]
+    fn copy_patch_memory_gives_none_without_the_vsynth_os() {
+        let mut out = vec![9u8; 4];
+        assert_eq!(copy_patch_memory(&test_ram(), &mut out), None);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn slot_name_reads_the_stored_characters_and_trims_both_ends() {
         let mut ram = test_ram();
         for (i, pid) in (0x0103..0x010F).enumerate() {
             let spec = Spec { boff: i as u16, width: 8, bpos: 0, zoff: 0, defv: 0x20, min: 0x20, max: 0x7E };
@@ -1324,7 +2353,288 @@ mod tests {
         let name = b"ORBIT       ";
         ram[SLOT_BASE..SLOT_BASE + name.len()].copy_from_slice(name);
         assert_eq!(slot_name(&ram, 0).as_deref(), Some("ORBIT"));
+        let name = b" BREAKWILD  ";
+        ram[SLOT_BASE..SLOT_BASE + name.len()].copy_from_slice(name);
+        assert_eq!(slot_name(&ram, 0).as_deref(), Some("BREAKWILD"));
         ram[SLOT_BASE + 2] = 0x07;
         assert_eq!(slot_name(&ram, 0), None);
+    }
+
+    /// The two listener nodes' links, in the order `[clock receiver, relay]`.
+    fn node_links(ram: &[u8]) -> [(Option<u32>, Option<u32>); 2] {
+        [CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA].map(|node| (node_u32(ram, node, NODE_PREV), node_u32(ram, node, NODE_NEXT)))
+    }
+
+    #[test]
+    fn the_backlog_is_drained_unless_a_sysex_is_being_read() {
+        let mut ram = healthy_midi_ram();
+        set_midi_ring(&mut ram, 2, true);
+        set_midi_ring_sysex(&mut ram, true);
+        assert!(!drain_midi_ring(&mut ram), "a SysEx body waits for its F7");
+        assert_eq!(midi_ring(&ram).map(|r| r.read), Some(MIDI_RING_START_VA + 8));
+        set_midi_ring_sysex(&mut ram, false);
+        assert!(drain_midi_ring(&mut ram));
+        let ring = midi_ring(&ram).expect("the ring is known");
+        assert_eq!(ring.read, ring.write);
+        assert!(!drain_midi_ring(&mut vec![0; 0x20000]), "an unknown layout is never touched");
+    }
+
+    #[test]
+    fn healthy_list_is_left_alone() {
+        let mut ram = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        let before = ram.clone();
+        assert!(midi_layout_known(&ram));
+        assert!(!keep_midi_relay_first(&mut ram));
+        assert!(!midi_hang_shape(&ram));
+        assert!(!rescue_midi_hang(&mut ram));
+        assert_eq!(ram, before);
+    }
+
+    #[test]
+    fn receiver_at_head_is_rotated() {
+        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        let before = ram.clone();
+        let links = node_links(&ram);
+        assert!(keep_midi_relay_first(&mut ram));
+        assert_eq!(ram_u32(&ram, MIDI_PORT_VA), Some(MIDI_RELAY_NODE_VA));
+        assert_eq!(node_links(&ram), links, "no link changed");
+        assert_eq!(ram_byte(&ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED), Some(1), "still subscribed");
+        let port = (MIDI_PORT_VA - XT_RAM_BASE) as usize;
+        let changed: Vec<usize> = (0..ram.len()).filter(|&i| ram[i] != before[i]).collect();
+        assert!(changed.iter().all(|i| (port..port + 4).contains(i)), "only the head pointer moved");
+        assert!(!keep_midi_relay_first(&mut ram), "already relay first");
+    }
+
+    /// Anything beyond the observed two-node list changes nothing, and so does a changed layout.
+    #[test]
+    fn unknown_layout_is_never_touched() {
+        let desc0 = (DESC_TABLE_VA - XT_RAM_BASE) as usize + 0x0103 * 12;
+        // (why, ram, whether the layout itself is unknown)
+        let mut cases: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        let mut vtable = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        set_ram_u32(&mut vtable, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
+        cases.push(("relay vtable changed", vtable, true));
+        let mut bounds = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        set_ram_u32(&mut bounds, MIDI_RING_VA + RING_END, MIDI_RING_END_VA + 4).expect("in test RAM");
+        cases.push(("ring bounds changed", bounds, true));
+        let mut os = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        os[desc0] = 0;
+        cases.push(("OS not resident", os, true));
+        cases.push(("third node on the port", midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA, 0x8990_0000]), false));
+        cases.push(("receiver alone", midi_ram(&[CLOCK_RX_NODE_VA]), false));
+        for (why, mut ram, unknown_layout) in cases {
+            let before = ram.clone();
+            if unknown_layout {
+                assert!(!midi_layout_known(&ram), "{why}: not the known layout");
+                assert_eq!(midi_ring(&ram), None, "{why}: no ring reading");
+                assert_eq!(clock_rx_subscribed(&ram), None, "{why}: no subscription reading");
+                assert!(!drain_midi_ring(&mut ram), "{why}");
+            }
+            assert!(!keep_midi_relay_first(&mut ram), "{why}");
+            assert!(!rescue_midi_hang(&mut ram), "{why}");
+            assert_eq!(ram, before, "{why}: unchanged");
+        }
+    }
+
+    #[test]
+    fn hang_shape_is_recognised() {
+        let ram = hung_midi_ram();
+        assert!(midi_layout_known(&ram));
+        assert!(midi_hang_shape(&ram));
+        let mut sysex = ram;
+        set_ram_byte(&mut sysex, MIDI_RING_VA + RING_SYSEX, 1).expect("in test RAM");
+        assert!(!midi_hang_shape(&sysex), "a SysEx being read is not the hang");
+    }
+
+    /// Removing the relay while the receiver stays subscribed, or an empty port, is no hang.
+    #[test]
+    fn disk_flow_removal_is_no_hang() {
+        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        set_ram_u32(&mut ram, MIDI_PORT_VA, CLOCK_RX_NODE_VA).expect("in test RAM");
+        set_ram_u32(&mut ram, CLOCK_RX_NODE_VA + NODE_PREV, CLOCK_RX_NODE_VA).expect("in test RAM");
+        set_ram_u32(&mut ram, CLOCK_RX_NODE_VA + NODE_NEXT, CLOCK_RX_NODE_VA).expect("in test RAM");
+        assert!(!midi_hang_shape(&ram));
+        assert!(!rescue_midi_hang(&mut ram));
+        let mut empty = midi_ram(&[]);
+        assert!(!midi_hang_shape(&empty));
+        assert!(!rescue_midi_hang(&mut empty));
+    }
+
+    #[test]
+    fn rescue_relinks_the_receiver_behind_the_relay() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_hang(&mut ram));
+        let mut linked = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_byte(&mut linked, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+        assert_eq!(ram, linked, "the list is the two nodes, relay first, the flag clear");
+        assert!(!midi_hang_shape(&ram));
+        assert!(!keep_midi_relay_first(&mut ram), "already relay first");
+        assert!(!rescue_midi_hang(&mut ram), "a second rescue does nothing");
+    }
+
+    #[test]
+    fn ring_positions_are_checked() {
+        let start = MIDI_RING_START_VA;
+        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        let ring = |read, write| MidiRing { read, write, sysex: false };
+        assert_eq!(midi_ring(&ram), Some(ring(start, start)));
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_END_VA - 4).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), Some(ring(start, MIDI_RING_END_VA - 4)), "last entry is inside");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, MIDI_RING_END_VA).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), None, "one past the last is outside");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, start).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, start + 2).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), None, "not on an entry boundary");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, start - 4).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), None, "before the first entry");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, start).expect("in test RAM");
+        set_ram_byte(&mut ram, MIDI_RING_VA + RING_SYSEX, 1).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), Some(MidiRing { read: start, write: start, sysex: true }));
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_END, MIDI_RING_END_VA + 8).expect("in test RAM");
+        assert_eq!(midi_ring(&ram), None, "unknown bounds");
+    }
+
+    #[test]
+    fn the_relay_heads_the_list_alone_or_with_the_receiver_behind_it() {
+        assert!(midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA])), "the relay alone");
+        assert!(midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA])), "the receiver behind it");
+        let mut unsubscribed = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_byte(&mut unsubscribed, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 0).expect("in test RAM");
+        assert!(midi_relay_head(&unsubscribed), "the subscription is not needed");
+        assert!(!midi_relay_head(&midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA])), "the receiver at the head");
+        assert!(!midi_relay_head(&midi_ram(&[MIDI_RELAY_NODE_VA, 0x8990_0000, CLOCK_RX_NODE_VA])), "a third node");
+        let mut unknown = midi_ram(&[MIDI_RELAY_NODE_VA, CLOCK_RX_NODE_VA]);
+        set_ram_u32(&mut unknown, MIDI_RELAY_NODE_VA + NODE_VTABLE, 0).expect("in test RAM");
+        assert!(!midi_relay_head(&unknown), "unknown layout");
+        assert!(!midi_relay_head(&[0u8; 16]), "short RAM");
+    }
+
+    #[test]
+    fn the_clock_receiver_subscription_is_read_from_its_flag() {
+        let mut ram = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA]);
+        assert_eq!(clock_rx_subscribed(&ram), Some(true));
+        assert_eq!(clock_rx_subscribed(&midi_ram(&[MIDI_RELAY_NODE_VA])), Some(false));
+        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 2).expect("in test RAM");
+        assert_eq!(clock_rx_subscribed(&ram), None, "a flag holding neither value");
+        assert_eq!(clock_rx_subscribed(&[0u8; 16]), None, "short RAM");
+    }
+
+    #[test]
+    fn a_short_ram_is_refused_without_a_panic() {
+        let cut = midi_ram(&[CLOCK_RX_NODE_VA, MIDI_RELAY_NODE_VA])[..(MIDI_RING_VA - XT_RAM_BASE) as usize].to_vec();
+        for mut ram in [vec![0u8; 16], cut] {
+            assert!(!midi_layout_known(&ram));
+            assert_eq!(midi_ring(&ram), None);
+            assert!(!midi_hang_shape(&ram));
+            assert!(!keep_midi_relay_first(&mut ram));
+            assert!(!rescue_midi_hang(&mut ram));
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_dt1_ring_tests {
+    use super::*;
+
+    const START: u32 = MIDI_RING_START_VA;
+    const ENTRIES: u32 = (MIDI_RING_END_VA - MIDI_RING_START_VA) / 4;
+
+    /// The ring's entry `step` as an address.
+    fn entry(step: u32) -> u32 {
+        START + 4 * (step % ENTRIES)
+    }
+
+    /// A hung layout with a clock-source DT1 from entry `dt1`, the read and write at entries `read` and `write`.
+    fn ring(dt1: u32, read: u32, write: u32) -> Vec<u8> {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, dt1);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(read)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(write)).expect("in test RAM");
+        ram
+    }
+
+    /// The state of a DT1 pushed with the ring's write at its start.
+    fn state(ram: &[u8]) -> Option<ClockDt1> {
+        clock_dt1_state(ram, START)
+    }
+
+    #[test]
+    fn a_dt1_not_yet_written_is_unwritten() {
+        assert_eq!(state(&ring(1, 0, 0)), Some(ClockDt1::Unwritten), "nothing written since the push");
+        assert_eq!(state(&ring(3, 0, 2)), Some(ClockDt1::Unwritten), "written up to entry 2 only");
+    }
+
+    #[test]
+    fn a_dt1_ahead_of_the_read_is_unread() {
+        assert_eq!(state(&ring(1, 0, 5)), Some(ClockDt1::Unread));
+        assert_eq!(state(&ring(1, 0, 1)), Some(ClockDt1::Unread), "its first entry just written");
+    }
+
+    #[test]
+    fn a_read_on_its_body_is_at_read() {
+        for read in 1..=4 {
+            assert_eq!(state(&ring(1, read, 5)), Some(ClockDt1::AtRead), "read on body entry {read}");
+        }
+        assert_eq!(state(&ring(1, 5, 5)), Some(ClockDt1::Passed), "the next message's entry is past the DT1");
+    }
+
+    #[test]
+    fn a_later_dt1_decides_over_an_earlier_one() {
+        let mut ram = hung_midi_ram();
+        put_clock_dt1(&mut ram, 1);
+        put_clock_dt1(&mut ram, 6);
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_READ, entry(5)).expect("in test RAM");
+        set_ram_u32(&mut ram, MIDI_RING_VA + RING_WRITE, entry(10)).expect("in test RAM");
+        assert_eq!(state(&ram), Some(ClockDt1::Unread), "the DT1 pushed last, not the earlier one");
+    }
+
+    #[test]
+    fn a_read_past_its_last_body_entry_is_passed() {
+        assert_eq!(state(&ring(1, 6, 6)), Some(ClockDt1::Passed));
+        assert_eq!(state(&ring(1, 9, 9)), Some(ClockDt1::Passed));
+    }
+
+    #[test]
+    fn a_dt1_across_the_ring_end_is_found_and_judged() {
+        let recorded = entry(ENTRIES - 2);
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 1, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, 0, 2), recorded), Some(ClockDt1::AtRead));
+        assert_eq!(clock_dt1_state(&ring(ENTRIES - 1, ENTRIES - 2, 2), recorded), Some(ClockDt1::Unread));
+    }
+
+    #[test]
+    fn an_unknown_layout_is_none() {
+        assert_eq!(clock_dt1_state(&vec![0; 0x20000], START), None);
+    }
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    #[test]
+    fn a_relink_leaves_the_subscribed_flag_clear() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(midi_relay_head(&ram), "the relay heads the list with the receiver behind it");
+        assert_eq!(clock_rx_subscribed(&ram), Some(false), "flag clear");
+    }
+
+    #[test]
+    fn an_unlink_restores_the_unsubscribed_list_from_a_relink() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        assert!(unlink_relinked_receiver(&mut ram), "unlinked");
+        assert!(midi_list_hang_shape(&ram), "the hang's unsubscribed shape again");
+    }
+
+    #[test]
+    fn an_unlink_leaves_a_list_whose_flag_is_set_alone() {
+        let mut ram = hung_midi_ram();
+        assert!(rescue_midi_list(&mut ram));
+        set_ram_byte(&mut ram, CLOCK_RX_NODE_VA + CLOCK_RX_SUBSCRIBED, 1).expect("in test RAM");
+        let before = ram.clone();
+        assert!(!unlink_relinked_receiver(&mut ram), "not restored");
+        assert_eq!(ram, before, "RAM untouched");
     }
 }

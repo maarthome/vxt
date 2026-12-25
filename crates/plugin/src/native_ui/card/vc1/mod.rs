@@ -14,13 +14,14 @@ pub mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Stroke, Vec2};
 
-use super::CardUiState;
+use super::{ANALYZER_PAGE, CardUiState};
 use crate::native_ui::kit::{self, RingSize};
+use crate::native_ui::page_analyzer;
 use crate::native_ui::theme;
 use crate::native_ui::NativeAction;
 
 /// The pages, in navigation order.
-pub const PAGES: [&str; 7] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON"];
+pub const PAGES: [&str; 8] = ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -45,26 +46,30 @@ pub fn program_label(p: u8) -> String {
     (bank * 10 + number).to_string()
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line.
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
+/// Draw the editor in `screen` (the 1280 × 960 canvas): status line, page and navigation line. While `setup` is
+/// open the page is left out, and SETUP is the navigation line's active item.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
     draw_status(ui, status, st, actions);
-    match st.vc1.page {
-        1 => {
-            if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
-                && st.program_change(actions, None, p)
-            {
-                st.vc1.program = p;
+    if !setup {
+        match st.vc1.page {
+            1 => {
+                if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
+                    && st.program_change(actions, None, p)
+                {
+                    st.vc1.program = p;
+                }
             }
+            2 => page_tone::draw(ui, content, st, actions),
+            3 => page_wg::draw(ui, content, st, actions),
+            4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
+            5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
+            6 => page_patch::draw(ui, content, st, actions),
+            ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
+            _ => page_home::draw(ui, content, st, actions),
         }
-        2 => page_tone::draw(ui, content, st, actions),
-        3 => page_wg::draw(ui, content, st, actions),
-        4 => page_env::draw(ui, content, st, actions, page_env::Stage::Tvf),
-        5 => page_env::draw(ui, content, st, actions, page_env::Stage::Tva),
-        6 => page_patch::draw(ui, content, st, actions),
-        _ => page_home::draw(ui, content, st, actions),
     }
-    if let Some(page) = super::nav(ui, "vc1", nav, &PAGES, st.vc1.page) {
+    if let Some(page) = crate::native_ui::nav_line_with_setup(ui, "vc1", nav, &PAGES, st.vc1.page, setup, actions) {
         st.vc1.page = page;
     }
 }
@@ -76,24 +81,26 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let cy = rect.center().y;
     let mut x = rect.left() + super::BODY_MARGIN;
 
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "TONE", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "TONE", theme::INK_SEC);
     let opts = ["U", "L"];
-    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.tone, 9.0) {
+    let seg_x = x + cap + super::CAPTION_GAP;
+    if let Some(i) = kit::segment(ui, "vc1_tone", Pos2::new(seg_x, cy), &opts, st.vc1.tone, zerosize_ui::Type::SEGMENT) {
         st.vc1.tone = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, 9.0) + super::STATUS_GAP * 2.0;
+    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "PARTIAL", theme::INK_SEC);
     let opts = ["1", "2"];
-    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(x + cap + 8.0, cy), &opts, st.vc1.partial, 9.0) {
+    let seg_x = x + cap + super::CAPTION_GAP;
+    if let Some(i) = kit::segment(ui, "vc1_partial", Pos2::new(seg_x, cy), &opts, st.vc1.partial, zerosize_ui::Type::SEGMENT) {
         st.vc1.partial = i;
     }
-    x = x + cap + 8.0 + kit::segment_width(&painter, &opts, 9.0) + super::STATUS_GAP * 2.0;
+    x = seg_x + kit::segment_width(&painter, &opts, zerosize_ui::Type::SEGMENT) + super::STATUS_GAP * 2.0;
 
     let key = usize::from(st.value(&params::K_KEY_MODE.at(params::PATCH_BASE)));
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", 7.5, 1.0, theme::INK_SEC);
+    let cap = super::caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "KEY", theme::INK_SEC);
     let word = params::KEY_MODE.get(key).copied().unwrap_or("");
-    let _ = kit::spaced_label(&painter, Pos2::new(x + cap + 8.0, cy), Align2::LEFT_CENTER, word, 9.0, 1.0, theme::INK);
+    let _ = zerosize_ui::paint_tracked(&painter, Pos2::new(x + cap + super::CAPTION_GAP, cy), Align2::LEFT_CENTER, word, zerosize_ui::Type::READOUT, theme::INK);
 
     super::system_keys(ui, rect, st, actions);
 }
@@ -104,9 +111,9 @@ pub(crate) fn selected_partial(st: &CardUiState) -> usize {
     params::partial_base(st.vc1.tone, st.vc1.partial)
 }
 
-/// A small caption and its value, in one line.
+/// A caption on a page, left-aligned on `at`.
 pub(crate) fn caption(ui: &egui::Ui, at: Pos2, text: &str) {
-    let _ = kit::spaced_label(ui.painter(), at, Align2::LEFT_CENTER, text, 7.5, 1.2, theme::INK_SEC);
+    let _ = super::caption_at(ui.painter(), at, Align2::LEFT_CENTER, text, theme::INK_SEC);
 }
 
 /// Size of the rings on the pages' bottom rows.
@@ -139,12 +146,12 @@ mod tests {
                     st.vc1.tone = tone;
                     st.vc1.partial = partial;
                     let raw = egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)),
                         ..Default::default()
                     };
                     let out = ctx.run(raw, |ctx| {
                         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0)), &mut st);
+                            let _ = super::super::draw(ui, Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS), &mut st, true, false);
                         });
                     });
                     assert!(!out.shapes.is_empty(), "page {name} tone {tone} partial {partial} produced no shapes");
@@ -220,7 +227,7 @@ mod tests {
                 st.local[128 + 0x0A] = s;
             }
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st);
+                let _ = super::super::draw(ui, screen, &mut st, true, false);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
             if structure.is_some() {
@@ -236,7 +243,7 @@ mod tests {
             st.vc1.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
-                let _ = super::super::draw(ui, screen, &mut st);
+                let _ = super::super::draw(ui, screen, &mut st, true, false);
             });
             crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
         }
@@ -256,5 +263,13 @@ mod tests {
         assert_eq!(params::P_TVF_BIAS_PT.show.text(0), "<A1");
         assert_eq!(params::P_TVF_BIAS_PT.show.text(64), ">A1");
         assert!(matches!(params::P_TVF_BIAS_PT.show, Show::Text(_)));
+    }
+
+    /// The VC-1 navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
+        let labels = crate::native_ui::nav_labels(&PAGES);
+        assert_eq!(labels, ["HOME", "PATCHES", "TONE", "WG", "TVF", "TVA", "COMMON", "ANALYZER", "SETUP"]);
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
     }
 }

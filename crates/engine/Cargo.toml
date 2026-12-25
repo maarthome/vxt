@@ -11,21 +11,32 @@ publish.workspace = true
 anyhow.workspace = true
 machine.workspace = true
 sha2.workspace = true
+flate2.workspace = true
 sh4-jit.workspace = true
 ssfdc.workspace = true
+fat16.workspace = true
 vsynth-pkg.workspace = true
 rtrb = "0.3"
 rubato = "5.1"
 audioadapter-buffers = "5.2"
 ab_glyph = "0.2.32"
+machine-uid = "0.6"
+hmac = "0.12"
+chacha20poly1305 = "0.10"
 
 [features]
 # Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.
 profiling = ["machine/profiling"]
+# Check the machine's lazy device paths against an eager shadow (see `machine`'s `lazy-check`).
+lazy-check = ["machine/lazy-check"]
 
 [dev-dependencies]
-assert_no_alloc = "1.1"
+# Keep the allocator check in release test builds: its default `disable_release` feature removes
+# `AllocDisabler`, and the no-allocation tests in resample.rs would not compile or check anything.
+assert_no_alloc = { version = "1.1", default-features = false }
 png.workspace = true
+# The disassembler of the load_bench example.
+sh4.workspace = true
 
 [lints.rust]
 # The workspace forbids unsafe code. The engine needs one FFI call (`qos`), so it denies instead,

@@ -12,10 +12,10 @@ use crate::Key;
 use crate::inline::branch_target;
 
 /// Most steps in one block.
-pub const MAX_BLOCK_STEPS: usize = 64;
+pub const MAX_BLOCK_STEPS: usize = 128;
 
 /// One step of a block: an instruction, or a delayed branch together with its slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StepInfo {
     /// PC of the step (of the branch, for a delayed branch).
     pub pc: u32,
@@ -33,9 +33,9 @@ pub fn discover<B: sh4::Bus>(bus: &mut B, pc: u32, key: Key) -> Vec<StepInfo> {
     discover_with_stops(bus, pc, key, &[])
 }
 
-/// Like [`discover`], but stops block discovery before any non-entry PC in `stops` so the host
+/// Like [`discover`], but stops block discovery before any non-entry PC in `stop_pcs` so the host
 /// dispatcher always observes entry to those PCs.
-pub fn discover_with_stops<B: sh4::Bus>(bus: &mut B, pc: u32, key: Key, stops: &[u32]) -> Vec<StepInfo> {
+pub fn discover_with_stops<B: sh4::Bus>(bus: &mut B, pc: u32, key: Key, stop_pcs: &[u32]) -> Vec<StepInfo> {
     let mut steps = Vec::new();
     if pc & 1 != 0 {
         return steps;
@@ -44,7 +44,7 @@ pub fn discover_with_stops<B: sh4::Bus>(bus: &mut B, pc: u32, key: Key, stops: &
     let fpu_disabled = key.fpu_disabled();
     let mut at = pc;
     while steps.len() < MAX_BLOCK_STEPS && at.wrapping_sub(page) < 0x1000 {
-        if !steps.is_empty() && stops.contains(&at) {
+        if !steps.is_empty() && stop_pcs.contains(&at) {
             break;
         }
         let phys = at & 0x1FFF_FFFF;
@@ -60,7 +60,7 @@ pub fn discover_with_stops<B: sh4::Bus>(bus: &mut B, pc: u32, key: Key, stops: &
         let slot = if delayed { bus.read16((at.wrapping_add(2)) & 0x1FFF_FFFF) } else { 0 };
         steps.push(StepInfo { pc: at, raw, delayed, slot });
         if let Some(next) = continuation(op, at, raw, slot, page, fpu_disabled, &steps) {
-            if stops.contains(&next) {
+            if stop_pcs.contains(&next) {
                 break;
             }
             at = next;

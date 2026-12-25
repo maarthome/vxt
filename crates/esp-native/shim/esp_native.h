@@ -46,6 +46,31 @@ int32_t esp_native_read_iram(const EspNativeChip* chip, uint32_t core, uint8_t o
 // One frame: runProgram(clocks) then sync(), as the board does.
 void esp_native_run_program(EspNativeChip* chip, uint32_t clocks);
 void esp_native_sync(EspNativeChip* chip);
+// Combined audio frame: runProgram(clocks), read 8 DAC taps (0xa0..0xae) and 8 DMA return taps
+// (0x90..0x9e) shifted left by 8, write 8 inputs (0x20..0x2e, shifted right by 8; zeros if null)
+// and optional 2 ext inputs (0x10..0x12, shifted right by 8), sync(), and drain/count DINT edges.
+void esp_native_run_audio_frame(
+    EspNativeChip* chip,
+    uint32_t clocks,
+    const int32_t in_words[8],
+    const int32_t ext_in[2],
+    int32_t dac_outs[8],
+    int32_t dma_outs[8],
+    uint64_t* out_edges,
+    uint64_t* out_falls);
+
+// The same for `frames` frames in a row: 8 inputs, 8 DAC taps and 8 DMA return taps each, and 2 ext
+// inputs each (or null); the DINT edges are totals.
+void esp_native_run_audio_frames(
+    EspNativeChip* chip,
+    uint32_t frames,
+    uint32_t clocks,
+    const int32_t* in_words,
+    const int32_t* ext_in,
+    int32_t* dac_outs,
+    int32_t* dma_outs,
+    uint64_t* out_edges,
+    uint64_t* out_falls);
 
 uint8_t esp_native_read_dint(const EspNativeChip* chip);
 uint32_t esp_native_dint_edge_count(const EspNativeChip* chip);
@@ -54,8 +79,9 @@ void esp_native_dint_edge(const EspNativeChip* chip, uint32_t i, uint32_t out[3]
 void esp_native_drain_dint_edges(EspNativeChip* chip);
 uint64_t esp_native_inhibited_frames(const EspNativeChip* chip);
 
-// out[0..5] = interpreted, native, compiles, adopted, failed.
-void esp_native_stats(const EspNativeChip* chip, uint64_t out[5]);
+// out[0..5] = interpreted, native, compiles, adopted, failed; out[5..9] = second-tier frames, compiles,
+// and the code bytes and assumed constants of its last kernel.
+void esp_native_stats(const EspNativeChip* chip, uint64_t out[9]);
 
 // Full state dump in the text format of the reference harness (esp_ref.cpp dumpState).
 // Writes up to cap bytes into buf and returns the full length; call again with a larger

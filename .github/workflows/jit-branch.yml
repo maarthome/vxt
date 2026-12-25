@@ -1,0 +1,97 @@
+name: jit-branch
+
+on:
+  push:
+    branches: [hand-jit]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jit-branch-${{ github.ref }}
+  cancel-in-progress: true
+
+# Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
+env:
+  RUSTFLAGS: -D warnings
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  jit:
+    name: JIT backends (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS
+            targets: x86_64-apple-darwin
+          - os: windows-latest
+            label: Windows x86-64
+            targets: ""
+          - os: ubuntu-latest
+            label: Linux x86-64
+            targets: ""
+          - os: windows-11-arm
+            label: Windows arm64
+            targets: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+
+      - name: hand, debug
+        env:
+          SH4_JIT_BACKEND: hand
+        run: cargo test -p sh4-jit --lib
+
+      - name: hand, release
+        env:
+          SH4_JIT_BACKEND: hand
+        run: cargo test -p sh4-jit --lib --release
+
+      - name: cranelift, debug
+        env:
+          SH4_JIT_BACKEND: cranelift
+        run: cargo test -p sh4-jit --lib
+
+      - name: cranelift, release
+        env:
+          SH4_JIT_BACKEND: cranelift
+        run: cargo test -p sh4-jit --lib --release
+
+      - name: hand, debug, x86_64 under Rosetta
+        if: runner.os == 'macOS'
+        env:
+          SH4_JIT_BACKEND: hand
+        run: cargo test -p sh4-jit --lib --target x86_64-apple-darwin
+
+      - name: hand, release, x86_64 under Rosetta
+        if: runner.os == 'macOS'
+        env:
+          SH4_JIT_BACKEND: hand
+        run: cargo test -p sh4-jit --lib --release --target x86_64-apple-darwin
+
+      - name: cranelift, debug, x86_64 under Rosetta
+        if: runner.os == 'macOS'
+        env:
+          SH4_JIT_BACKEND: cranelift
+        run: cargo test -p sh4-jit --lib --target x86_64-apple-darwin
+
+      - name: cranelift, release, x86_64 under Rosetta
+        if: runner.os == 'macOS'
+        env:
+          SH4_JIT_BACKEND: cranelift
+        run: cargo test -p sh4-jit --lib --release --target x86_64-apple-darwin

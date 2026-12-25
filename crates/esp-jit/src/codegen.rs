@@ -898,8 +898,6 @@ pub fn build<const L: u32>(
 
     // native: one cycle of both cores (`step_clock` with normal = true).
     b.switch_to_block(native);
-    let rt = b.use_var(v_rt);
-    let cyc = b.use_var(v_cyc);
     let raw = [b.use_var(cvs[0].pc), b.use_var(cvs[1].pc)];
     let pj = [b.use_var(cvs[0].pjat), b.use_var(cvs[1].pjat)];
     let pt = [b.use_var(cvs[0].pjto), b.use_var(cvs[1].pjto)];

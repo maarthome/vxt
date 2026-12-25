@@ -8,11 +8,13 @@
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
-    reason = "patch grid geometry operates on bounded 592 x 416 point coordinates"
+    reason = "patch grid geometry operates on bounded 1200 x 780 point coordinates"
 )]
 
 use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::SynthCatalog;
+use zerosize_ui::metrics::{BUTTON_H, FIELD_H, SPACE_4};
+use zerosize_ui::{Type, paint_tracked};
 
 use super::kit;
 use super::theme::{self, font_ui_bold};
@@ -22,15 +24,17 @@ use super::{NativeAction, NativeUiState};
 const PER_PAGE: usize = 64;
 /// Patch count when no catalog is loaded.
 const FALLBACK_PATCHES: usize = 512;
-/// Top of the list, relative to the page's top edge.
-const GRID_Y: f32 = 92.0;
+/// Top of the list, relative to the page's top edge: below the page tabs.
+const GRID_Y: f32 = 136.0;
+/// Width of the search field, top right.
+const SEARCH_W: f32 = 320.0;
 
-/// Draw the PATCHES page inside `rect` (the 592 × 416 body).
+/// Draw the PATCHES page inside `rect` (the 1200 × 780 body).
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let (left, top, right, bottom) = (rect.left(), rect.top(), rect.right(), rect.bottom());
 
     // Search field, top right
-    let search_r = Rect::from_min_size(Pos2::new(right - 200.0, top + 4.0), Vec2::new(200.0, 24.0));
+    let search_r = Rect::from_min_size(Pos2::new(right - SEARCH_W, top), Vec2::new(SEARCH_W, FIELD_H));
     draw_search(ui, search_r, state);
 
     let query = state.patch_search.trim().to_ascii_lowercase();
@@ -60,7 +64,7 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         })
         .collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    if let Some(i) = kit::segment(ui, "patch_page", Pos2::new(left, top + 68.0), &label_refs, page, 9.0) {
+    if let Some(i) = kit::segment(ui, "patch_page", Pos2::new(left, top + 104.0), &label_refs, page, Type::SEGMENT) {
         page = i;
     }
     ui.data_mut(|d| d.insert_temp(page_id, (page, state.local.patch_num)));
@@ -71,14 +75,14 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
     let shown: Vec<u16> = if searching { matches[start..end].to_vec() } else { (start..end).map(|i| i as u16).collect() };
     let entries: Vec<(String, Option<String>)> = shown.iter().map(|&p| (format!("{:03}", p + 1), Some(patch_name(catalog, p)))).collect();
     let loaded = shown.iter().position(|&p| p == state.local.patch_num);
-    let grid = Rect::from_min_max(Pos2::new(left, top + GRID_Y), Pos2::new(right, bottom - 14.0));
+    let grid = Rect::from_min_max(Pos2::new(left, top + GRID_Y), Pos2::new(right, bottom - SPACE_4));
     let (hover_k, click_k) = kit::patch_list(ui, "patch_cell", grid, &entries, loaded);
     let hovered: Option<u16> = hover_k.map(|k| shown[k]);
     let picked: Option<u16> = click_k.map(|k| shown[k]);
 
     // Header: the hovered patch's name, otherwise the loaded one; a caption under it
-    let painter = ui.painter();
-    let name_r = Rect::from_min_max(Pos2::new(left, top), Pos2::new(search_r.left() - 16.0, top + 44.0));
+    let painter = ui.painter().clone();
+    let name_r = Rect::from_min_max(Pos2::new(left, top), Pos2::new(search_r.left() - SPACE_4 * 2.0, top + 56.0));
     let (name, caption) = if let Some(p) = hovered {
         (patch_name(catalog, p), format!("PATCH {:03}  •  CLICK TO LOAD", p + 1))
     } else {
@@ -90,9 +94,9 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
         };
         (loaded, caption)
     };
-    let (shown_name, size) = kit::fit_name(painter, &name, name_r.width(), 26.0, 16.0);
-    painter.text(Pos2::new(name_r.left(), top + 22.0), Align2::LEFT_CENTER, shown_name, font_ui_bold(painter, size), theme::INK);
-    let _ = kit::spaced_label(painter, Pos2::new(name_r.left(), top + 44.0), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    let (shown_name, style) = zerosize_ui::text::fit(&painter, Type::TITLE, &name, name_r.width(), 32.0);
+    paint_tracked(&painter, Pos2::new(name_r.left(), top + 28.0), Align2::LEFT_CENTER, &shown_name, style, theme::INK);
+    paint_tracked(&painter, Pos2::new(name_r.left(), top + 72.0), Align2::LEFT_CENTER, &caption, Type::CAPTION, theme::INK_SEC);
 
     if let Some(p) = picked {
         pick(state, actions, catalog, p);
@@ -118,20 +122,21 @@ fn matches_query(catalog: Option<&SynthCatalog>, patch: u16, query: &str) -> boo
 
 fn draw_search(ui: &mut egui::Ui, r: Rect, state: &mut NativeUiState) {
     ui.painter().rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0_f32, theme::HAIRLINE_HI), StrokeKind::Inside);
-    let clear_w = if state.patch_search.is_empty() { 0.0 } else { 16.0 };
-    let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(6.0, 3.0))));
+    let clear_w = if state.patch_search.is_empty() { 0.0 } else { BUTTON_H * 0.6 };
+    let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(SPACE_4 * 0.75, SPACE_4 * 0.5))));
     field.add(
         egui::TextEdit::singleline(&mut state.patch_search)
             .frame(false)
+            .font(Type::VALUE_SM.font())
             .hint_text("SEARCH PATCHES")
             .text_color(theme::INK)
-            .desired_width(r.width() - 12.0 - clear_w),
+            .desired_width(r.width() - SPACE_4 * 1.5 - clear_w),
     );
     if !state.patch_search.is_empty() {
-        let clear = Rect::from_min_max(Pos2::new(r.right() - 18.0, r.top()), r.max);
+        let clear = Rect::from_min_max(Pos2::new(r.right() - BUTTON_H * 0.6, r.top()), r.max);
         let resp = ui.interact(clear, ui.id().with("patch_clear"), Sense::click());
         let color = if resp.hovered() { theme::INK } else { theme::INK_SEC };
-        ui.painter().text(clear.center(), Align2::CENTER_CENTER, "×", font_ui_bold(ui.painter(), 13.0), color);
+        ui.painter().text(clear.center(), Align2::CENTER_CENTER, "×", font_ui_bold(ui.painter(), 18.0), color);
         if resp.clicked() {
             state.patch_search.clear();
         }

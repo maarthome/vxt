@@ -12,9 +12,9 @@ use crate::native_ui::theme::{self, font_ui_bold};
 /// Stored patches per card (VC-1 and VC-2 each hold 64).
 const PATCHES: u8 = 64;
 /// Top of the list, below the header (relative to the content's top edge).
-const LIST_TOP: f32 = 64.0;
+const LIST_TOP: f32 = 128.0;
 /// Space kept under the list.
-const LIST_BOTTOM: f32 = 14.0;
+const LIST_BOTTOM: f32 = 28.0;
 
 /// Draw the PATCHES page inside `content`. `label` gives a patch's display number and `program` is the
 /// loaded patch (0..=63). Returns the patch clicked this frame, if any.
@@ -44,23 +44,23 @@ pub fn patches_page(ui: &mut egui::Ui, id_salt: &str, content: Rect, st: &CardUi
         };
         (name_of(usize::from(program)), caption)
     };
-    let (shown, size) = kit::fit_name(&painter, &name, content.width(), 26.0, 16.0);
-    painter.text(Pos2::new(content.left(), content.top() + 22.0), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), theme::INK);
-    let _ = kit::spaced_label(&painter, Pos2::new(content.left(), content.top() + 44.0), Align2::LEFT_CENTER, &caption, 7.5, 1.2, theme::INK_SEC);
+    let (shown, size) = kit::fit_name(&painter, &name, content.width(), 52.0, 28.0);
+    painter.text(Pos2::new(content.left(), content.top() + 44.0), Align2::LEFT_CENTER, shown, font_ui_bold(&painter, size), theme::INK);
+    let _ = super::caption_at(&painter, Pos2::new(content.left(), content.top() + 92.0), Align2::LEFT_CENTER, &caption, theme::INK_SEC);
 
     click_k.and_then(|k| u8::try_from(k).ok())
 }
 
 #[cfg(test)]
 mod tests {
-    use nih_plug_egui::egui::{self, Pos2, Rect, Vec2};
+    use nih_plug_egui::egui::{self, Pos2, Rect};
     use vxt_engine::card_sysex::Model;
 
     use super::*;
     use crate::native_ui::card::{sample_names, sample_state};
 
     fn screen() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))
+        Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)
     }
 
     fn three_digits(p: u8) -> String {

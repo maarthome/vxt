@@ -10,6 +10,11 @@ on:
       seconds:
         description: Seconds measured per case
         default: "60"
+      backend:
+        description: JIT code generator
+        type: choice
+        options: [hand, cranelift]
+        default: hand
   # The Run workflow button only appears once this file is on the default branch.
   push:
     branches: [windows-cpu-profile]
@@ -22,10 +27,14 @@ defaults:
     shell: bash
 
 env:
+  # Any compiler warning in this repository's code fails the build (dependencies' lints stay capped).
+  RUSTFLAGS: -D warnings
   OS_URL: https://static.roland.com/assets/media/zip/VSYNTHXTv202.zip
   OS_SHA256: e994487fb12c5f96bce1eede9a545c9ff1702727d7eb70c0db94aa845baba32c
   # Line tables give the profile function names and lines without changing the optimised code.
   CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  # The JIT's code generator for every step (a push run has no inputs and uses the default).
+  SH4_JIT_BACKEND: ${{ inputs.backend || 'hand' }}
 
 jobs:
   profile:
@@ -95,18 +104,29 @@ jobs:
 
       - name: JIT bench
         # The emulator flat out while chords play, on the snapshot the measure step wrote: block
-        # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), alternated,
-        # then exact timing.
+        # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), then exact
+        # timing, for both code generators alternated on this runner, so they compare on one CPU.
         continue-on-error: true
         run: |
           set -euo pipefail
           cargo build --release -p vxt-engine --example jit_bench
-          for mode in block regions block regions exact; do
-            echo "== mode: $mode"
-            if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
-            if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
-            target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
-          done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
+          {
+            case "$RUNNER_OS" in
+              Linux) echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)" ;;
+              Windows) echo "cpu: $(powershell -NoProfile -Command '(Get-CimInstance Win32_Processor).Name')" ;;
+              macOS) echo "cpu: $(sysctl -n machdep.cpu.brand_string)" ;;
+            esac
+            for round in 1 2; do
+              for backend in hand cranelift; do
+                for mode in block regions exact; do
+                  echo "== round: $round, mode: $mode, backend: $backend"
+                  if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
+                  if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
+                  SH4_JIT_BACKEND=$backend target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
+                done
+              done
+            done
+          } | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 
       - name: Install samply
         continue-on-error: true

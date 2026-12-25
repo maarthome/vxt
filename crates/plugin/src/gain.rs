@@ -10,7 +10,7 @@ use nih_plug::prelude::*;
 use nih_plug_egui::egui;
 
 use crate::VxtParams;
-use crate::native_ui::Level;
+use crate::native_ui::{Level, typed};
 
 /// Which level knob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,16 @@ const WHEEL_HOLD_S: f64 = 0.5;
 
 /// Both levels span this many decibels either side of 0 dB.
 const RANGE_DB: f32 = 12.0;
+
+/// The level in decibels at a normalized knob position.
+pub(crate) fn db_of(normalized: f32) -> f32 {
+    normalized * 2.0 * RANGE_DB - RANGE_DB
+}
+
+/// The normalized knob position of a level in decibels.
+pub(crate) fn normalized_of(db: f32) -> f32 {
+    (db + RANGE_DB) / (2.0 * RANGE_DB)
+}
 
 /// The input level: -12 to +12 dB, 0 dB at the centre.
 pub(crate) fn input_param() -> FloatParam {
@@ -122,9 +132,16 @@ fn wheel_running(ui: &egui::Ui, id: egui::Id) -> Option<f32> {
         .map(|(v, _)| v)
 }
 
+/// One complete gesture that sets `g` to `normalized`: the value a typed field read, or the reset.
+/// It also forgets the wheel's running value, which would otherwise show the old level for a moment.
+pub(crate) fn set_gesture(ui: &egui::Ui, id: egui::Id, g: Gain, normalized: f32, edits: &mut Vec<GainEdit>) {
+    ui.data_mut(|d| d.remove::<(f32, f64)>(id.with("wheel")));
+    edits.extend([GainEdit::Begin(g), GainEdit::Set(g, normalized), GainEdit::End(g)]);
+}
+
 /// The interaction both skins share. A drag sets the value from the pointer's movement, starting
-/// from the value when the drag began. A wheel notch steps it, and a double-click resets it to
-/// `default`. Every change is queued in `edits` as a complete gesture.
+/// from the value when the drag began. A wheel notch steps it. Alt-click resets it to `default`, and
+/// only when it differs. Every change is queued in `edits` as a complete gesture.
 pub(crate) fn interact(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -133,6 +150,12 @@ pub(crate) fn interact(
     default: f32,
     edits: &mut Vec<GainEdit>,
 ) {
+    if typed::alt_clicked(ui, response) {
+        if (normalized - default).abs() > 1e-6 {
+            set_gesture(ui, response.id, g, default, edits);
+        }
+        return;
+    }
     if response.drag_started() {
         ui.data_mut(|d| d.insert_temp(response.id, normalized));
         edits.push(GainEdit::Begin(g));
@@ -147,10 +170,7 @@ pub(crate) fn interact(
     if response.drag_stopped() {
         edits.push(GainEdit::End(g));
     }
-    if response.double_clicked() {
-        ui.data_mut(|d| d.remove::<(f32, f64)>(response.id.with("wheel")));
-        edits.extend([GainEdit::Begin(g), GainEdit::Set(g, default), GainEdit::End(g)]);
-    } else if response.hovered() && !response.dragged() {
+    if response.hovered() && !response.dragged() {
         let scroll = ui.input_mut(|i| {
             let s = i.smooth_scroll_delta.y;
             if s.abs() > 0.01 {

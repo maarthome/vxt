@@ -474,7 +474,7 @@ fn main() {
                 // MIDI due in this block, timed like the plugin: engine frame relative to consumed().
                 let block_end = t_host + block as f64 / rate;
                 // The plugin's lead, taken before this block's render (see `HostResampler::stamp_lead`).
-                let lead = resampler.as_mut().map_or(0, |r| r.stamp_lead(audio.consumed()));
+                let lead = resampler.as_mut().map_or(0, |r| r.stamp_lead(audio.consumed() - audio.skipped()));
                 while next_ev < events.len() && events[next_ev].at < block_end {
                     let e = &events[next_ev];
                     let offset = ((e.at - t_host).max(0.0) * ENGINE_RATE) as u64;

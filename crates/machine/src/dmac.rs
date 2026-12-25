@@ -35,6 +35,12 @@ pub const fn is_reg(addr: u32) -> bool {
     matches!(addr, 0xFFA0_0000..=0xFFA0_003F | DMAOR)
 }
 
+/// Whether `addr` is a channel's source or destination address register.
+#[must_use]
+pub(crate) const fn is_address_reg(addr: u32) -> bool {
+    matches!(addr, 0xFFA0_0000..=0xFFA0_003F) && addr & 8 == 0
+}
+
 /// Register state of one channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Channel {
@@ -317,6 +323,19 @@ impl Dmac {
         }
     }
 
+    /// [`Dmac::finish_unit`] for `n` units in a row of an incrementing or fixed transfer (`n` at least
+    /// one and at most the count left).
+    pub(crate) fn finish_units(&mut self, job: &DmaJob, n: u32) {
+        let c = &mut self.channels[job.channel];
+        c.sar = advance(c.sar, job.src_mode, job.unit * (n - 1));
+        c.dar = advance(c.dar, job.dst_mode, job.unit * (n - 1));
+        c.tcr -= n - 1;
+        let s = &mut self.stats[job.channel];
+        s.started += u64::from(n - 1);
+        s.bytes += u64::from(job.unit) * u64::from(n - 1);
+        self.finish_unit(job);
+    }
+
     /// Advance the completion countdowns by `cycles` CPU cycles; a channel whose countdown runs
     /// out gets TE set.
     #[inline]
@@ -333,10 +352,27 @@ impl Dmac {
         }
     }
 
+    /// Whether a channel waits in the queue: the next [`Dmac::take_job_except`] takes or drops it.
+    #[must_use]
+    pub fn has_queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// Cycles from now until the next pending TE is set, if one is counting down.
     #[must_use]
     pub fn cycles_to_event(&self) -> Option<u64> {
         self.countdown.iter().flatten().copied().min()
+    }
+
+    /// What a write of the channel register at `addr` can change of this DMAC's events, interrupts and
+    /// paced transfers (see `Sh7750::event_key`): the channel's countdown, the queue, and the channel's
+    /// interrupt request and, while it may run, its pacing and count.
+    pub(crate) fn event_key(&self, addr: u32) -> Option<[u64; 3]> {
+        let (ch, _) = decode(addr)?;
+        let c = &self.channels[ch];
+        let run = if self.may_run(ch) { 1 | u64::from(c.external_request()) << 1 | u64::from(c.tcr) << 8 } else { 0 };
+        let te = u64::from(c.chcr & (CHCR_TE | CHCR_IE) == (CHCR_TE | CHCR_IE));
+        Some([self.countdown[ch].map_or(0, |c| c + 1), self.queue.len() as u64, run << 1 | te])
     }
 
     /// Channels whose DMTE interrupt is requested (TE and IE both set), as `(channel, INTEVT)`.

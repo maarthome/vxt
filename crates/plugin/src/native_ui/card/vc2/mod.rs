@@ -20,14 +20,16 @@ mod page_vocoder;
 pub(crate) mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
+use zerosize_ui::Type;
 
-use super::{BODY_MARGIN, CardUiState, Param, STATUS_GAP};
+use super::{ANALYZER_PAGE, BODY_MARGIN, CAPTION_GAP, CardUiState, Param, STATUS_GAP, caption_at};
 use crate::native_ui::kit::{self, RingSize};
+use crate::native_ui::page_analyzer;
 use crate::native_ui::theme::{self, font_mono};
-use crate::native_ui::NativeAction;
+use crate::native_ui::{NativeAction, status_typing_key, tenths_text, typed};
 
 /// The navigation words, in order: the page index is the position here.
-const PAGES: [&str; 7] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX"];
+const PAGES: [&str; 8] = ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER"];
 
 /// The editor's page and selections, kept while the editor is closed.
 #[derive(Default)]
@@ -46,32 +48,36 @@ fn three_digits(p: u8) -> String {
     format!("{:03}", p + 1)
 }
 
-/// Draw the editor in `screen` (640 × 480): status line, page and navigation line.
-pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
+/// Draw the editor in `screen` (the 1280 × 960 canvas): status line, page and navigation line. While `setup` is
+/// open the page is left out, and SETUP is the navigation line's active item.
+pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>, setup: bool) {
     let (status, content, nav) = super::frame(screen);
     draw_status(ui, status, st, actions);
-    match st.vc2.page {
-        1 => {
-            if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
-                && st.program_change(actions, None, p)
-            {
-                st.vc2.program = p;
+    if !setup {
+        match st.vc2.page {
+            1 => {
+                if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
+                    && st.program_change(actions, None, p)
+                {
+                    st.vc2.program = p;
+                }
             }
+            2 => page_carrier::draw(ui, content, st, actions),
+            3 => page_mod::draw(ui, content, st, actions),
+            4 => page_vocoder::draw(ui, content, st, actions),
+            5 => page_eq::draw(ui, content, st, actions),
+            6 => page_fx::draw(ui, content, st, actions),
+            ANALYZER_PAGE => page_analyzer::draw(ui, content, &mut st.analyzer, &mut st.analyzer_page),
+            _ => page_home::draw(ui, content, st, actions),
         }
-        2 => page_carrier::draw(ui, content, st, actions),
-        3 => page_mod::draw(ui, content, st, actions),
-        4 => page_vocoder::draw(ui, content, st, actions),
-        5 => page_eq::draw(ui, content, st, actions),
-        6 => page_fx::draw(ui, content, st, actions),
-        _ => page_home::draw(ui, content, st, actions),
     }
-    if let Some(page) = super::nav(ui, "vc2", nav, &PAGES, st.vc2.page) {
+    if let Some(page) = crate::native_ui::nav_line_with_setup(ui, "vc2", nav, &PAGES, st.vc2.page, setup, actions) {
         st.vc2.page = page;
     }
 }
 
-/// Status line: `ALGO ‹ 01 ›`, the MONO / POLY segment and `BPM` (drag or scroll), with the LCD
-/// switch at the right end.
+/// Status line: `ALGO ‹ 01 ›`, the MONO / POLY segment and `BPM` (drag or scroll, double-click to
+/// type), with the LCD switch at the right end.
 fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     painter.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, theme::HAIRLINE));
@@ -79,69 +85,113 @@ fn draw_status(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mu
     let mut x = rect.left() + BODY_MARGIN;
 
     let algo = i32::from(st.value(&params::ALGORITHM));
-    let (step, end) = status_stepper(ui, rect, x, "vc2_algo", "ALGO", &format!("{:02}", algo + 1));
-    if step != 0 {
-        st.set(actions, params::ALGORITHM.offset, (algo + step).rem_euclid(12) as u8);
+    let algo_txt = format!("{:02}", algo + 1);
+    let algo_item = stepper_item(ui, rect, x, "vc2_algo", "ALGO", &algo_txt, true);
+    let typed_algo = stepper_entry(ui, "vc2_algo", &algo_item, &algo_txt, (0, 11), &|v| format!("{:02}", v + 1));
+    if algo_item.step != 0 {
+        st.set(actions, params::ALGORITHM.offset, (algo + algo_item.step).rem_euclid(12) as u8);
+    } else if let Some(a) = typed_algo {
+        st.set(actions, params::ALGORITHM.offset, a as u8);
     }
-    x = end + STATUS_GAP;
+    x = algo_item.end + STATUS_GAP;
 
-    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), 9.0, st, actions, &params::MONO_POLY) + STATUS_GAP;
+    x += super::words(ui, "vc2_status_mono_poly", Pos2::new(x, cy), Type::SEGMENT, st, actions, &params::MONO_POLY) + STATUS_GAP;
 
     let bpm = params::tempo_x10(st);
-    let cap = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", 7.5, 1.0, theme::INK_SEC);
-    let font = font_mono(&painter, 9.5);
-    let txt = format!("{:.1}", bpm as f32 / 10.0);
-    let val_x = x + cap + 6.0;
-    let val_w = kit::text_width(&painter, &font, &txt);
-    let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 2.0, rect.bottom()));
+    let cap = caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, "BPM", theme::INK_SEC);
+    let txt = tenths_text(bpm);
+    let val_x = x + cap + CAPTION_GAP;
+    let val_w = zerosize_ui::tracked_width(&painter, Type::READOUT, &txt);
+    let tempo_r = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(val_x + val_w + 4.0, rect.bottom()));
     let resp = ui.interact(tempo_r, ui.id().with("vc2_status_tempo"), Sense::click_and_drag());
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        let step = ((d.x - d.y) * 2.0).round() as i32;
-        if step != 0 {
-            params::set_tempo(st, actions, bpm + step);
-        }
-    } else if resp.hovered() {
-        let s = scroll_step(ui);
-        if s != 0 {
-            params::set_tempo(st, actions, bpm + 10 * s);
+    let key = status_typing_key(ui, "vc2_status_tempo");
+    if typed::alt_clicked(ui, &resp) {
+        params::set_tempo(st, actions, 1200);
+    } else if !typed::is_open(ui.ctx(), key) {
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            let step = ((d.x - d.y) * 2.0).round() as i32;
+            if step != 0 {
+                params::set_tempo(st, actions, bpm + step);
+            }
+        } else if resp.hovered() {
+            let s = scroll_step(ui);
+            if s != 0 {
+                params::set_tempo(st, actions, bpm + 10 * s);
+            }
         }
     }
+    let value_r = Rect::from_min_size(Pos2::new(val_x, cy - 14.0), Vec2::new(val_w + 4.0, 28.0));
+    let open = (resp.double_clicked() && !ui.input(|i| i.modifiers.alt)).then(|| txt.clone());
+    if let Some(v) = typed::entry(ui, key, open, value_r, &|t: &str| typed::read(t, params::TEMPO_RANGE.0, params::TEMPO_RANGE.1, &tenths_text)) {
+        params::set_tempo(st, actions, v);
+    }
     let hot = resp.hovered() || resp.dragged();
-    painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, txt, font, if hot { theme::ACCENT } else { theme::INK });
+    if !typed::is_open(ui.ctx(), key) {
+        zerosize_ui::paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, &txt, Type::READOUT, if hot { theme::ACCENT } else { theme::INK });
+    }
 
     super::system_keys(ui, rect, st, actions);
 }
 
-/// A tiny `CAPTION ‹ value ›` stepper for the status line. Returns the step (`-1`, `0` or `1`) and
-/// the x where the item ends.
-fn status_stepper(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str) -> (i32, f32) {
+/// What a status-line stepper reports for one frame.
+struct Stepper {
+    /// `-1` or `1` when a chevron is clicked or the wheel steps it, otherwise `0`.
+    step: i32,
+    /// The x after the item.
+    end: f32,
+    /// The value's rect, where its typed field opens.
+    value: Rect,
+    /// Whether the value was double-clicked this frame (opens its typed field).
+    double_clicked: bool,
+}
+
+/// A status-line stepper `CAPTION ‹ value ›` at `x`, the value in the kit's readout type. The chevrons
+/// and the wheel step it, and nothing steps while its typed field is open.
+fn stepper_item(ui: &mut egui::Ui, rect: Rect, x: f32, id: &str, caption: &str, value: &str, accent: bool) -> Stepper {
     let painter = ui.painter().clone();
     let cy = rect.center().y;
-    let cap_w = kit::spaced_label(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, 7.5, 1.0, theme::INK_SEC);
-    let font = font_mono(&painter, 9.5);
-    let val_w = kit::text_width(&painter, &font, value);
-    let dec_r = Rect::from_min_size(Pos2::new(x + cap_w + 6.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let val_x = dec_r.right() + 3.0;
-    let inc_r = Rect::from_min_size(Pos2::new(val_x + val_w + 3.0, rect.top()), Vec2::new(9.0, rect.height()));
-    let dec = ui.interact(dec_r, ui.id().with((id, "dec")), Sense::click());
-    let inc = ui.interact(inc_r, ui.id().with((id, "inc")), Sense::click());
-    let area = ui.interact(Rect::from_min_max(dec_r.min, inc_r.max), ui.id().with((id, "area")), Sense::hover());
+    let cap_w = caption_at(&painter, Pos2::new(x, cy), Align2::LEFT_CENTER, caption, theme::INK_SEC);
+    let val_w = zerosize_ui::tracked_width(&painter, Type::READOUT, value);
+    let dec_c = Pos2::new(x + cap_w + CAPTION_GAP + 8.0, cy);
+    let val_x = dec_c.x + 16.0;
+    let inc_c = Pos2::new(val_x + val_w + 16.0, cy);
+    let dec = ui.interact(Rect::from_center_size(dec_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "dec")), Sense::click());
+    let inc = ui.interact(Rect::from_center_size(inc_c, Vec2::new(24.0, rect.height())), ui.id().with((id, "inc")), Sense::click());
+    let value_r = Rect::from_min_size(Pos2::new(val_x, cy - 14.0), Vec2::new(val_w + 4.0, 28.0));
+    let area = ui.interact(Rect::from_min_max(Pos2::new(dec_c.x - 12.0, rect.top()), Pos2::new(inc_c.x + 12.0, rect.bottom())), ui.id().with((id, "area")), Sense::hover());
+    let value_resp = ui.interact(value_r, ui.id().with((id, "value")), Sense::click());
+    let alt_clicked = typed::alt_clicked(ui, &value_resp);
+    let double_clicked = value_resp.double_clicked() && !alt_clicked;
+    let open = typed::is_open(ui.ctx(), status_typing_key(ui, id));
 
-    kit::draw_chevron(&painter, dec_r.center(), 3.5, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
-    kit::draw_chevron(&painter, inc_r.center(), 3.5, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
-    painter.text(Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, font, theme::ACCENT);
+    kit::draw_chevron(&painter, dec_c, -1, if dec.hovered() { theme::INK } else { theme::INK_SEC });
+    kit::draw_chevron(&painter, inc_c, 1, if inc.hovered() { theme::INK } else { theme::INK_SEC });
+    if !open {
+        zerosize_ui::paint_tracked(&painter, Pos2::new(val_x, cy), Align2::LEFT_CENTER, value, Type::READOUT, if accent { theme::ACCENT } else { theme::INK });
+    }
 
-    let step = if dec.clicked() {
-        -1
-    } else if inc.clicked() {
-        1
-    } else if area.hovered() {
-        scroll_step(ui)
-    } else {
-        0
-    };
-    (step, inc_r.right())
+    let mut step = 0;
+    if !open && dec.clicked() {
+        step = -1;
+    } else if !open && inc.clicked() {
+        step = 1;
+    } else if !open && area.hovered() {
+        let s = scroll_step(ui);
+        if s != 0 {
+            step = s;
+        }
+    }
+    Stepper { step, end: inc_c.x + 12.0, value: value_r, double_clicked }
+}
+
+/// Runs the typed-value field of the stepper `id` over its value (`shown` as drawn). It opens on the
+/// double-click frame, and returns the value Enter read.
+fn stepper_entry(ui: &mut egui::Ui, id: &str, s: &Stepper, shown: &str, range: (i32, i32), label: &dyn Fn(i32) -> String) -> Option<i32> {
+    let key = status_typing_key(ui, id);
+    let open = s.double_clicked.then(|| shown.to_owned());
+    let read = |t: &str| typed::read(t, range.0, range.1, label);
+    typed::entry(ui, key, open, s.value, &read)
 }
 
 /// One step of the mouse wheel over the hovered control: `1`, `-1` or `0`. The wheel's delta is
@@ -254,7 +304,7 @@ mod tests {
     }
 
     fn screen() -> Rect {
-        Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))
+        Rect::from_min_size(Pos2::ZERO, crate::native_ui::CANVAS)
     }
 
     /// Every page, and each CARRIER selection, draws at least one shape headlessly.
@@ -264,13 +314,13 @@ mod tests {
         ctx.set_fonts(crate::skin::fonts());
         let mut st = sample_card();
         assert!(st.has_state, "the sample image is complete");
-        for (page, carrier) in [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 0), (4, 0), (5, 0), (6, 0)] {
+        for (page, carrier) in [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)] {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let raw = egui::RawInput { screen_rect: Some(screen()), ..Default::default() };
             let out = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    let _ = draw(ui, screen(), &mut st);
+                    let _ = draw(ui, screen(), &mut st, true, false);
                 });
             });
             assert!(!out.shapes.is_empty(), "page {page} carrier {carrier} produced no shapes");
@@ -307,7 +357,7 @@ mod tests {
             st.vc2.page = page;
             st.vc2.carrier = carrier;
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st);
+                let _ = draw(ui, s, &mut st, true, false);
             });
             write_png(&dir.join(format!("vc2_{name}.png")), 1280, 960, &rgba);
         }
@@ -320,7 +370,7 @@ mod tests {
             st.vc2.page = 0;
             st.preview_run(kind, share, std::time::Instant::now());
             let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
-                let _ = draw(ui, s, &mut st);
+                let _ = draw(ui, s, &mut st, true, false);
             });
             write_png(&dir.join(file), 1280, 960, &rgba);
         }
@@ -352,5 +402,85 @@ mod tests {
         let NativeAction::MidiRaw(bytes) = &actions[0] else { panic!("not MIDI") };
         assert_eq!(&bytes[7..11], &[0x10, 0x00, 0x03, 0x28], "address of the OSC 2 formant");
         assert_eq!(bytes[11], 70, "the value");
+    }
+
+    /// The VC-2 navigation line: its eight pages, then SETUP, and the labels fit the 640 pt screen.
+    #[test]
+    fn the_nav_lists_the_pages_then_setup_and_fits_the_screen() {
+        let labels = crate::native_ui::nav_labels(&PAGES);
+        assert_eq!(labels, ["HOME", "PATCHES", "CARRIER", "MOD", "VOCODER", "EQ / AMP", "FX", "ANALYZER", "SETUP"]);
+        assert!(crate::native_ui::kit::nav_labels_fit(&labels, crate::native_ui::CANVAS.x));
+    }
+
+    /// One frame of the status line on `s`: the actions it sent, and the id of the frame's root `Ui`.
+    fn status_frame(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> (Vec<NativeAction>, egui::Id) {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::native_ui::CANVAS.x, crate::native_ui::STATUS_H));
+        let (mut actions, mut root) = (Vec::new(), None);
+        s.frame(events, modifiers, |ui| {
+            root = Some(ui.id());
+            draw_status(ui, rect, st, &mut actions);
+        });
+        (actions, root.expect("the frame drew the status line"))
+    }
+
+    /// Opens the typed field over the status widget `id` (two clicks, the second a double-click) and
+    /// types `typed` with Enter; the widget is laid out first.
+    fn type_over_status(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, widget: impl std::hash::Hash, typed: &str) {
+        use crate::native_ui::typed::harness::{click, enter, text};
+        let root = status_frame(s, st, vec![], egui::Modifiers::NONE).1;
+        let at = s.ctx.read_response(root.with(widget)).expect("laid out").rect.center();
+        status_frame(s, st, click(at, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        status_frame(s, st, click(at, egui::Modifiers::NONE), egui::Modifiers::NONE);
+        status_frame(s, st, vec![text(typed)], egui::Modifiers::NONE);
+        status_frame(s, st, vec![enter()], egui::Modifiers::NONE);
+    }
+
+    #[test]
+    fn typing_algo_sets_it() {
+        let mut st = sample_card();
+        let mut s = crate::native_ui::typed::harness::Screen::new();
+        type_over_status(&mut s, &mut st, ("vc2_algo", "value"), "5");
+        assert_eq!(st.value(&params::ALGORITHM), 4, "ALGO 05 is algorithm 4");
+    }
+
+    #[test]
+    fn typing_the_card_tempo_sets_it() {
+        let mut st = sample_card();
+        let mut s = crate::native_ui::typed::harness::Screen::new();
+        type_over_status(&mut s, &mut st, "vc2_status_tempo", "128.5");
+        assert_eq!(params::tempo_x10(&st), 1285);
+    }
+
+    /// One frame of the VC-2 editor on the canvas, with `events`.
+    fn canvas_frame(s: &mut crate::native_ui::typed::harness::Screen, st: &mut CardUiState, events: Vec<egui::Event>) {
+        s.frame(events, egui::Modifiers::NONE, |ui| {
+            let _ = draw(ui, screen(), st, true, false);
+        });
+    }
+
+    /// A click on the eighth navigation item selects the ANALYZER page (index 7), and that page draws.
+    /// The label sits 44 px under the navigation line's top hairline, so the strip is tried at that
+    /// height, point by point, until one click selects the page.
+    #[test]
+    fn the_eighth_nav_item_selects_the_analyzer_page() {
+        use crate::native_ui::typed::harness::Screen;
+        let nav_top = crate::native_ui::CANVAS.y - crate::native_ui::NAV_H;
+        let label_y = nav_top + 44.0;
+        let hit = (0..crate::native_ui::CANVAS.x as i32).step_by(4).map(|x| Pos2::new(x as f32, label_y)).find(|&at| {
+            let mut s = Screen::new();
+            let mut st = sample_card();
+            canvas_frame(&mut s, &mut st, vec![]);
+            // The pointer rests on the label first: a click registers on a widget the pointer hovered.
+            for _ in 0..3 {
+                canvas_frame(&mut s, &mut st, vec![egui::Event::PointerMoved(at)]);
+            }
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            canvas_frame(&mut s, &mut st, vec![press(true)]);
+            canvas_frame(&mut s, &mut st, vec![press(false)]);
+            st.vc2.page == ANALYZER_PAGE
+        });
+        assert!(hit.is_some(), "some point of the navigation line selects the ANALYZER page");
+        assert_eq!(PAGES[ANALYZER_PAGE], "ANALYZER");
+        assert_eq!(crate::native_ui::nav_click(ANALYZER_PAGE, PAGES.len(), false).0, Some(ANALYZER_PAGE));
     }
 }

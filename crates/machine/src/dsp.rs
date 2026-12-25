@@ -73,6 +73,8 @@ pub const EXT_INPUT_OFFSETS: [u8; 2] = [0x10, 0x12];
 /// with the patches tried (0x90..0x9e feed the ch0 DMA return; switching ch0 between them and the
 /// DAC taps leaves patch 1's audio bit-identical). Which DAC outputs they drive on the real board is not established.
 pub const STEREO_TAPS: (usize, usize) = (0, 1);
+/// Most frames in one [`Dsp::run_audio_batch_direct`].
+pub(crate) const MAX_BATCH: usize = 32;
 /// Words kept in each FIFO; the oldest are dropped beyond this.
 const FIFO_LIMIT: usize = 1 << 16;
 
@@ -96,7 +98,7 @@ enum Chip {
 impl Chip {
     /// A chip in power-on state, in `engine`, with the board's 44.1 kHz external clock present
     /// (required by VC-1 D-50, which leaves ESP internal clock bit `cfg[2].7` clear).
-    fn power_on(engine: DspEngine) -> Self {
+    fn power_on(engine: DspEngine, background: bool) -> Self {
         match engine {
             DspEngine::Interpreter => {
                 let mut c = Box::new(Esp19::new());
@@ -104,7 +106,7 @@ impl Chip {
                 Self::Interpreter(c)
             }
             DspEngine::Native => {
-                let mut c = Box::new(native_chip());
+                let mut c = Box::new(native_chip(background));
                 c.set_external_clock(true);
                 Self::Native(c)
             }
@@ -112,8 +114,8 @@ impl Chip {
     }
 
     /// A chip in `engine` with the state of `image` (a chip state image from either engine).
-    fn from_image(engine: DspEngine, image: &[u8]) -> Self {
-        let mut chip = Self::power_on(engine);
+    fn from_image(engine: DspEngine, background: bool, image: &[u8]) -> Self {
+        let mut chip = Self::power_on(engine, background);
         chip.import(image);
         chip.set_external_clock(true);
         chip
@@ -213,9 +215,12 @@ impl Chip {
     }
 }
 
-/// The native engine's chip, compiled synchronously so that results do not depend on timing.
-fn native_chip() -> NativeEsp {
-    NativeEsp::new(19, NativeKernels::Native, Compile::Synchronous).expect("ERAM 2^19 is a supported size")
+/// The native engine's chip: synchronous by default so tests and offline renders do not depend on
+/// timing, or background-compiled when driving real-time audio so patch changes do not stall the
+/// audio worker thread.
+fn native_chip(background: bool) -> NativeEsp {
+    let mode = if background { Compile::Background } else { Compile::Synchronous };
+    NativeEsp::new(19, NativeKernels::Native, mode).expect("ERAM 2^19 is a supported size")
 }
 
 /// Most external audio input frames held at once. Older frames are dropped beyond this.
@@ -255,8 +260,13 @@ pub struct Dsp {
     irq0_total: u64,
     /// DINT edges of either line since power-on (diagnostics, not snapshotted).
     dint_total: u64,
+    /// Whether `frame_program` times each DSP pass (off by default to avoid per-sample clock calls).
+    pub time_program: bool,
     /// Wall time spent in the chip's program pass, per frame (diagnostics, not snapshotted).
     run_time: std::time::Duration,
+    /// Whether `DspEngine::Native` compiles ESP kernels on a background thread (off by default for
+    /// deterministic tests; enabled by the real-time engine worker). Transient.
+    native_background: bool,
 }
 
 /// The DSP cost report of [`Dsp::cost`].
@@ -290,14 +300,16 @@ impl Dsp {
             discarded: 0,
             irq0_total: 0,
             dint_total: 0,
+            time_program: false,
             run_time: std::time::Duration::ZERO,
+            native_background: false,
         }
     }
 
     /// A DSP in power-on state, running `engine`.
     #[must_use]
     pub fn new(engine: DspEngine) -> Self {
-        Self::with_chip(Chip::power_on(engine), 0, VecDeque::new(), VecDeque::new())
+        Self::with_chip(Chip::power_on(engine, false), 0, VecDeque::new(), VecDeque::new())
     }
 
     /// The engine running the chip.
@@ -311,7 +323,21 @@ impl Dsp {
     pub fn set_engine(&mut self, engine: DspEngine) {
         if self.chip.engine() != engine {
             let image = self.chip.export();
-            self.chip = Chip::from_image(engine, &image);
+            self.chip = Chip::from_image(engine, self.native_background, &image);
+        }
+    }
+
+    /// Choose whether `DspEngine::Native` compiles newly loaded ESP microcode on a background
+    /// thread (`true`, used by the real-time engine worker so patch switches do not stall audio)
+    /// or synchronously (`false`, the default for deterministic tests and offline renders).
+    pub fn set_native_background_compile(&mut self, background: bool) {
+        if self.native_background == background {
+            return;
+        }
+        self.native_background = background;
+        if self.chip.engine() == DspEngine::Native {
+            let image = self.chip.export();
+            self.chip = Chip::from_image(DspEngine::Native, background, &image);
         }
     }
 
@@ -372,6 +398,12 @@ impl Dsp {
         self.frame_cycle(0)
     }
 
+    /// Frames due by cycle `now` that have not run.
+    #[must_use]
+    pub(crate) fn frames_due(&self, now: u64) -> u64 {
+        cycle_to_frames(now).saturating_sub(self.frames)
+    }
+
     /// Cycle at which the frame `ahead` frames after the next one is due (`0` is the next frame).
     #[must_use]
     pub fn frame_cycle(&self, ahead: u64) -> u64 {
@@ -410,6 +442,16 @@ impl Dsp {
         std::mem::take(&mut self.capture)
     }
 
+    /// Drain the stereo capture so far while keeping the buffer allocation for the next chunk.
+    pub fn drain_capture(&mut self) -> std::vec::Drain<'_, [i32; 2]> {
+        self.capture.drain(..)
+    }
+
+    /// Discard the stereo capture so far while keeping the buffer allocation.
+    pub fn clear_capture(&mut self) {
+        self.capture.clear();
+    }
+
     /// Run every frame that is due by absolute CPU cycle `now`.
     pub fn catch_up(&mut self, now: u64) {
         let due = cycle_to_frames(now);
@@ -436,13 +478,93 @@ impl Dsp {
         self.frame_outputs(outs, dma_outs);
     }
 
+    /// Combined fast path for one DREQ-paced audio frame on the native ESP engine: runs the
+    /// program pass, reads the 8 DAC taps and 8 DMA return taps, writes the 8 DMA inputs (and
+    /// optional external stereo inputs), syncs, captures stereo/tap outputs, and drains DINT edges
+    /// in a single FFI call without touching the input/output FIFOs.
+    pub(crate) fn run_audio_frame_direct(&mut self, in_words: &[i32; 8]) -> [i32; 8] {
+        let ext = if self.ext_active { Some(self.ext_in_frames.pop_front().unwrap_or([0, 0])) } else { None };
+        let start = self.time_program.then(std::time::Instant::now);
+        let (dac_outs, dma_outs, edges, falls) = match &mut self.chip {
+            Chip::Native(c) => c.run_audio_frame(FRAME_CLOCKS, Some(in_words), ext.as_ref()),
+            Chip::Interpreter(c) => {
+                c.run_program(FRAME_CLOCKS);
+                let dac = OUTPUT_TAPS.map(|o| c.read_gram(o) << 8);
+                let dma = DMA_RETURN_TAPS.map(|o| c.read_gram(o) << 8);
+                for (&k, &v) in INPUT_OFFSETS.iter().zip(in_words) {
+                    c.write_gram(v >> 8, k);
+                }
+                if let Some(ext) = ext {
+                    c.write_gram(ext[0] >> 8, EXT_INPUT_OFFSETS[0]);
+                    c.write_gram(ext[1] >> 8, EXT_INPUT_OFFSETS[1]);
+                }
+                c.sync();
+                let (mut f, mut e) = (0u64, 0u64);
+                for edge in c.drain_dint_edges() {
+                    e += 1;
+                    f += u64::from(edge.before & 1 != 0 && edge.after & 1 == 0);
+                }
+                (dac, dma, e, f)
+            }
+        };
+        if let Some(start) = start {
+            self.run_time += start.elapsed();
+        }
+        self.frames += 1;
+        if self.capture.len() < self.capture_limit {
+            self.capture.push([dac_outs[STEREO_TAPS.0], dac_outs[STEREO_TAPS.1]]);
+        }
+        if self.taps.len() < self.taps_limit {
+            self.taps.push(dac_outs);
+        }
+        self.irq0_total += falls;
+        self.dint_total += edges;
+        dma_outs
+    }
+
+    /// [`Dsp::run_audio_frame_direct`] for each frame of `in_words` in a row (at most
+    /// [`MAX_BATCH`]), one FFI call on the native engine.
+    pub(crate) fn run_audio_batch_direct(&mut self, in_words: &[[i32; 8]], dma_outs: &mut [[i32; 8]]) {
+        let n = in_words.len();
+        let Chip::Native(chip) = &mut self.chip else {
+            for (words, outs) in in_words.iter().zip(dma_outs) {
+                *outs = self.run_audio_frame_direct(words);
+            }
+            return;
+        };
+        let mut ext = [[0i32; 2]; MAX_BATCH];
+        if self.ext_active {
+            for e in &mut ext[..n] {
+                *e = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
+            }
+        }
+        let ext = self.ext_active.then_some(&ext[..n]);
+        let mut dac = [[0i32; 8]; MAX_BATCH];
+        let start = self.time_program.then(std::time::Instant::now);
+        let (edges, falls) = chip.run_audio_frames(FRAME_CLOCKS, in_words, ext, &mut dac[..n], dma_outs);
+        if let Some(start) = start {
+            self.run_time += start.elapsed();
+        }
+        self.frames += n as u64;
+        let room = self.capture_limit.saturating_sub(self.capture.len());
+        self.capture.extend(dac[..n].iter().take(room).map(|d| [d[STEREO_TAPS.0], d[STEREO_TAPS.1]]));
+        let room = self.taps_limit.saturating_sub(self.taps.len());
+        self.taps.extend(dac[..n].iter().take(room));
+        self.irq0_total += falls;
+        self.dint_total += edges;
+    }
+
     /// First phase of a frame, in the reference order (gearmulator `MultiAsic::runForCycles`):
     /// the program pass, then the read of the eight DAC outputs (`0xa0..0xae`) and eight DMA ch0
     /// return outputs (`0x90..0x9e`). The DMA may run between the phases.
     pub(crate) fn frame_program(&mut self) -> ([i32; 8], [i32; 8]) {
-        let start = std::time::Instant::now();
-        self.chip.run_program();
-        self.run_time += start.elapsed();
+        if self.time_program {
+            let start = std::time::Instant::now();
+            self.chip.run_program();
+            self.run_time += start.elapsed();
+        } else {
+            self.chip.run_program();
+        }
         // The chip's 24-bit samples are left-justified in the 32-bit DMA word, as the DMA reads them.
         let dac_outs = OUTPUT_TAPS.map(|o| self.chip.read_gram(o) << 8);
         let dma_outs = DMA_RETURN_TAPS.map(|o| self.chip.read_gram(o) << 8);
@@ -538,6 +660,7 @@ impl Dsp {
         let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard()).map_err(|e| e.to_string())?;
         let (mut d, _): (Self, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
+        d.set_native_background_compile(self.native_background);
         d.set_engine(self.engine());
         Ok(d)
     }

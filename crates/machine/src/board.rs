@@ -7,7 +7,7 @@
 //! | 2    | 0x0800_0000..0x0C00_0000  | ESP DSP memories/registers (unknown → logged) |
 //! | 3    | 0x0C00_0000..0x1000_0000  | 64 MiB SDRAM                                  |
 //! | 4    | 0x1000_0000..0x1400_0000  | DSP host port at +0x0000/+0x2000; NAND ports; XT: 16550 UART at 0x1100_0000 (+ unknown) |
-//! | 5    | 0x1400_0000..0x1800_0000  | USB / IDE controller (unknown → logged)       |
+//! | 5    | 0x1400_0000..0x1800_0000  | XT: PC card slot when a card is inserted (see [`crate::pccard`]); else unknown → logged |
 //! | 6    | 0x1800_0000..0x1C00_0000  | XT: display controller (0x1800_0000..0x1802_0000); else PCMCIA (unknown → logged) |
 //! | P4   | 0xE000_0000..             | SH7750 on-chip peripherals                    |
 
@@ -15,15 +15,28 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::Model;
 use crate::dmac::DmaJob;
-use crate::dsp::Dsp;
+use crate::dsp::{Dsp, MAX_BATCH};
 use crate::idle;
 use crate::esp::{self, Esp};
 use crate::flash::Flash;
 use crate::nand::Nand;
 use crate::uart16550::{self, Uart16550};
 use crate::panel::Panel;
-use crate::sh7750::Sh7750;
+use crate::pccard::{PcCard, Space};
+use crate::sh7750::{AddrBuildHasher, Sh7750};
 use crate::video::{Video, WINDOW_LEN};
+
+/// Area 5: the PC card slot (PCMCIA interface; PTEA selects the space).
+const AREA5: core::ops::Range<u32> = 0x1400_0000..0x1800_0000;
+/// Physical address of the PC card slot's power and reset latch (area 4, write-only). The OS
+/// writes it as a byte; it stays an unmodelled register as well, so its last value is in the
+/// board state.
+const CARD_LATCH: u32 = 0x1380_0000;
+/// Card latch bit: card supply on. The OS sets it before it touches the card and clears it when
+/// the card has been idle a while.
+const CARD_POWER: u8 = 0x08;
+/// Card latch bit: card reset released (the OS sets it after the supply).
+const CARD_RUN: u8 = 0x80;
 
 /// Physical base of the display controller window (area 6).
 const VIDEO_BASE: u32 = 0x1800_0000;
@@ -202,6 +215,8 @@ pub enum Region {
     Soc,
     /// Display controller window (XT only).
     Video,
+    /// Area 5 with a card in the slot.
+    PcCard,
     /// Anything else: unmodelled ports and the modelled DSP and ESP windows.
     Unmodelled,
 }
@@ -226,7 +241,7 @@ pub struct Board {
     /// Backing store for devices that are not modelled yet (register file semantics). Written in
     /// key order so that equal states give equal snapshot bytes.
     #[serde(serialize_with = "crate::board::sorted_map")]
-    unmodelled: HashMap<u32, u8>,
+    unmodelled: HashMap<u32, u8, AddrBuildHasher>,
     /// Access statistics for unmodelled devices, keyed by physical address.
     pub io_log: BTreeMap<u32, AccessStat>,
     /// Print each new unmodelled address the first time it is touched.
@@ -287,9 +302,25 @@ pub struct Board {
     /// Code pages written since the last [`sh4::Bus::take_dirty_code_pages`] (physical bases).
     #[serde(skip)]
     dirty_code: Vec<u32>,
+    /// Incremented whenever any marked code page is written or code-page marks are cleared.
+    #[serde(skip)]
+    code_gen: u64,
     /// Set by any flash write; the JIT discards its flash blocks when it sees it. Transient.
     #[serde(skip)]
     flash_written: bool,
+    /// Lazy device advancing: the lag and the cached device decisions (see [`crate::lazy`]).
+    /// Transient: a board is encoded only between run calls, with no lag.
+    #[serde(skip)]
+    pub(crate) lazy: crate::lazy::Lazy,
+    /// The card in the PC card slot. Not in snapshots: the caller keeps the image and inserts it
+    /// again after a restore (see [`crate::Machine::insert_card`]).
+    #[serde(skip)]
+    pub(crate) card: Option<PcCard>,
+    /// Last value written to PTEA (the CPU passes every PTEA write to the bus); its SA bits select
+    /// the card's space. Transient: the CPU keeps the register, and
+    /// [`crate::Machine::insert_card`] copies it from there.
+    #[serde(skip)]
+    pub(crate) ptea: u32,
 }
 
 impl Board {
@@ -308,7 +339,7 @@ impl Board {
             sdram: vec![0; SDRAM_SIZE],
             xt_ram: if model == Model::VSynthXt { vec![0; XT_RAM_SIZE] } else { Vec::new() },
             soc: Sh7750::new(),
-            unmodelled: HashMap::new(),
+            unmodelled: HashMap::default(),
             io_log: BTreeMap::new(),
             log_new_io: true,
             pc: 0,
@@ -331,7 +362,11 @@ impl Board {
             code_pages: Vec::new(),
             code_any: false,
             dirty_code: Vec::new(),
+            code_gen: 0,
             flash_written: false,
+            lazy: crate::lazy::Lazy::default(),
+            card: None,
+            ptea: 0,
         }
     }
 
@@ -340,6 +375,25 @@ impl Board {
         self.code_pages.clear();
         self.code_any = false;
         self.dirty_code.clear();
+        self.code_gen = self.code_gen.wrapping_add(1);
+    }
+
+    /// Generation counter bumped whenever any marked code page is modified or cleared.
+    #[inline]
+    #[must_use]
+    pub(crate) fn code_gen(&self) -> u64 {
+        self.code_gen
+    }
+
+    /// Whether the 4 KiB physical page containing `phys` is currently marked as a code page.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_code_page_marked(&self, phys: u32) -> bool {
+        if !self.code_any {
+            return false;
+        }
+        let page = phys >> 12;
+        self.code_pages.get((page >> 6) as usize).is_some_and(|w| *w & (1u64 << (page & 63)) != 0)
     }
 
     /// A RAM write landed at physical `phys`: if its page holds compiled code, clear the mark and
@@ -359,6 +413,7 @@ impl Board {
             if *word & bit != 0 {
                 *word &= !bit;
                 self.dirty_code.push(page << 12);
+                self.code_gen = self.code_gen.wrapping_add(1);
             }
         }
     }
@@ -432,12 +487,178 @@ impl Board {
         if !self.dsp_enabled {
             return;
         }
-        while self.dsp.next_frame_cycle() <= now {
-            self.run_audio_frame();
+        loop {
+            let due = self.dsp.frames_due(now);
+            if due == 0 {
+                return;
+            }
+            if !self.run_audio_batch(due) {
+                self.run_audio_frame();
+            }
         }
     }
 
+    /// Flash changed since [`sh4::Bus::take_flash_written`].
+    pub(crate) fn flash_dirty(&self) -> bool {
+        self.flash_written
+    }
+
+    /// Most frames that lag behind the clock (see [`Board::frames_due`]).
+    const MAX_FRAME_LAG: u64 = MAX_BATCH as u64;
+
+    /// The cycle by which the DSP frames must have run. In exact timing every frame runs when it is
+    /// due. In block timing (`Lazy::defer_frames`) frames may lag, so that several run together, for as
+    /// long as nothing tells the CPU the time: until the next device event, until a device is read or
+    /// a DMA or DSP register written, until the frame that ends a paced channel's transfer, and for
+    /// [`Board::MAX_FRAME_LAG`] frames at most. A lagging frame reads and writes its part of the DMA
+    /// buffers late, so running past any of these breaks programs that refill a buffer behind the DMA.
+    #[must_use]
+    pub(crate) fn frames_due(&self) -> u64 {
+        if !self.lazy.defer_frames || !self.lazy.active || self.esp.log_enabled || self.audio_capture_limit != 0 {
+            return self.dsp.next_frame_cycle();
+        }
+        let mut frames = Self::MAX_FRAME_LAG;
+        for ch in [0, 1] {
+            if self.dreq_paced(ch) && self.soc.dmac.paced_ready(ch) {
+                frames = frames.min(u64::from(self.soc.dmac.channels[ch].tcr));
+            }
+        }
+        self.dsp.frame_cycle(frames.max(1) - 1)
+    }
+
+    /// Run up to `due` frames at once: both DREQ-paced channels armed on incrementing RAM <-> DSP
+    /// AREA1, no ESP logging, no raw DMA capture. False, with nothing done, when that is not so.
+    fn run_audio_batch(&mut self, due: u64) -> bool {
+        if self.esp.log_enabled
+            || self.audio_capture_limit != 0
+            || !self.dreq_paced(1)
+            || !self.dreq_paced(0)
+            || !self.soc.dmac.paced_ready(1)
+            || !self.soc.dmac.paced_ready(0)
+        {
+            return false;
+        }
+        let j1 = self.soc.dmac.unit_job(1);
+        let j0 = self.soc.dmac.unit_job(0);
+        let (src1, dst1) = (phys(j1.src), phys(j1.dst));
+        let (src0, dst0) = (phys(j0.src), phys(j0.dst));
+        let units = self.soc.dmac.channels[0].tcr.min(self.soc.dmac.channels[1].tcr);
+        let mut n = due.min(u64::from(units)).min(MAX_BATCH as u64) as usize;
+        let span = 32 * n as u32;
+        // A device side that increments moves through its window.
+        let window = |mode: u8| if mode == 0 { 0 } else { span.wrapping_sub(4) };
+        if n == 0
+            || j1.unit != 32
+            || j1.src_mode != 1
+            || j1.dst_mode > 1
+            || !self.dsp_audio_in(dst1)
+            || !self.dsp_audio_in(dst1.wrapping_add(window(j1.dst_mode)))
+            || j0.unit != 32
+            || j0.src_mode > 1
+            || j0.dst_mode != 1
+            || !self.dsp_audio_out(src0)
+            || !self.dsp_audio_out(src0.wrapping_add(window(j0.src_mode)))
+        {
+            return false;
+        }
+        if src1 < dst0.wrapping_add(span) && dst0 < src1.wrapping_add(span) {
+            // A frame may read what an earlier one wrote.
+            n = 1;
+        }
+        let len = 32 * n;
+        let dst = Self::sdram_index(dst0)
+            .filter(|&i| i + len <= SDRAM_SIZE)
+            .map(|i| (true, i))
+            .or_else(|| self.xt_ram_index(dst0).filter(|&i| i + len <= self.xt_ram.len()).map(|i| (false, i)));
+        let (Some(bytes), Some((main, d))) = (self.ram_slice(src1, len), dst) else {
+            return false;
+        };
+        let mut words = [[0i32; 8]; MAX_BATCH];
+        for (w, b) in words[..n].as_flattened_mut().iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *w = i32::from_le_bytes(*b);
+        }
+        self.dsp.discard_inputs();
+        self.dsp.discard_outputs();
+        self.device_access();
+        self.audio_dma_jobs += n as u64;
+        let mut outs = [[0i32; 8]; MAX_BATCH];
+        self.dsp.run_audio_batch_direct(&words[..n], &mut outs[..n]);
+        let ram = if main { &mut self.sdram } else { &mut self.xt_ram };
+        for (b, w) in ram[d..d + len].as_chunks_mut::<4>().0.iter_mut().zip(outs.as_flattened()) {
+            *b = w.to_le_bytes();
+        }
+        for page in dst0 >> 12..=(dst0 + len as u32 - 1) >> 12 {
+            self.ram_written(page << 12);
+        }
+        self.soc.dmac.finish_units(&j1, n as u32);
+        self.soc.dmac.finish_units(&j0, n as u32);
+        true
+    }
+
     fn run_audio_frame(&mut self) {
+        // Combined fast path: both DREQ-paced channels armed on incrementing RAM <-> DSP AREA1,
+        // no ESP logging, no raw DMA capture, no per-frame program timing.
+        if !self.esp.log_enabled
+            && self.audio_capture_limit == 0
+            && !self.dsp.time_program
+            && self.dreq_paced(1)
+            && self.dreq_paced(0)
+            && self.soc.dmac.paced_ready(1)
+            && self.soc.dmac.paced_ready(0)
+        {
+            let j1 = self.soc.dmac.unit_job(1);
+            let j0 = self.soc.dmac.unit_job(0);
+            let src1 = phys(j1.src);
+            let dst1 = phys(j1.dst);
+            let src0 = phys(j0.src);
+            let dst0 = phys(j0.dst);
+            if j1.unit == 32
+                && j1.count == 1
+                && j1.src_mode == 1
+                && j1.dst_mode <= 1
+                && self.dsp_audio_in(dst1)
+                && (j1.dst_mode == 0 || self.dsp_audio_in(dst1.wrapping_add(28)))
+                && j0.unit == 32
+                && j0.count == 1
+                && j0.src_mode <= 1
+                && j0.dst_mode == 1
+                && self.dsp_audio_out(src0)
+                && (j0.src_mode == 0 || self.dsp_audio_out(src0.wrapping_add(28)))
+                && let Some(in_bytes) = self.ram_slice(src1, 32)
+            {
+                let dst_ok = Self::sdram_index(dst0).is_some_and(|i| i + 32 <= SDRAM_SIZE)
+                    || self.xt_ram_index(dst0).is_some_and(|i| i + 32 <= self.xt_ram.len());
+                if dst_ok {
+                    let mut in_words = [0i32; 8];
+                    for (slot, chunk) in in_words.iter_mut().zip(in_bytes.chunks_exact(4)) {
+                        *slot = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                    self.dsp.discard_inputs();
+                    self.dsp.discard_outputs();
+                    self.audio_dma_jobs += 1;
+                    self.device_access();
+                    let dma_outs = self.dsp.run_audio_frame_direct(&in_words);
+                    if let Some(idx) = Self::sdram_index(dst0) {
+                        for (k, &w) in dma_outs.iter().enumerate() {
+                            self.sdram[idx + k * 4..idx + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                    } else if let Some(idx) = self.xt_ram_index(dst0) {
+                        for (k, &w) in dma_outs.iter().enumerate() {
+                            self.xt_ram[idx + k * 4..idx + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                    let p0 = dst0 & !0xFFF;
+                    let p1 = (dst0 + 31) & !0xFFF;
+                    self.ram_written(p0);
+                    if p1 != p0 {
+                        self.ram_written(p1);
+                    }
+                    self.soc.dmac.finish_unit(&j1);
+                    self.soc.dmac.finish_unit(&j0);
+                    return;
+                }
+            }
+        }
         let (outs, dma_outs) = self.dsp.frame_program();
         if self.dreq_paced(1) {
             self.dsp.discard_inputs();
@@ -470,14 +691,49 @@ impl Board {
         if !self.dreq_pending() {
             return horizon;
         }
-        let mut dmac = self.soc.dmac.clone();
         let paced = [self.dreq_paced(0), self.dreq_paced(1)];
+        let ch1_active = paced[1] && self.soc.dmac.paced_ready(1);
+        let ch0_active = paced[0] && self.soc.dmac.paced_ready(0);
+        if !ch1_active && !ch0_active {
+            return self.dsp.frame_cycle(Self::QUIET_FRAME_BUDGET).min(horizon);
+        }
+        let j1 = ch1_active.then(|| self.soc.dmac.unit_job(1));
+        let j0 = ch0_active.then(|| self.soc.dmac.unit_job(0));
+        // Analytical O(1) fast path for fixed (0) and incrementing (1) DMA streams (all audio DMA).
+        let simple_modes = j1.as_ref().is_none_or(|j| j.src_mode <= 1) && j0.as_ref().is_none_or(|j| j.dst_mode <= 1);
+        if simple_modes {
+            let mut max_quiet = Self::QUIET_FRAME_BUDGET;
+            if let Some(ref job) = j1 {
+                max_quiet = max_quiet.min(self.quiet_channel_frames(
+                    self.soc.dmac.channels[1].tcr,
+                    job,
+                    job.src,
+                    job.src_mode,
+                    false,
+                    fp,
+                    max_quiet,
+                ));
+            }
+            if let Some(ref job) = j0 {
+                max_quiet = max_quiet.min(self.quiet_channel_frames(
+                    self.soc.dmac.channels[0].tcr,
+                    job,
+                    job.dst,
+                    job.dst_mode,
+                    true,
+                    fp,
+                    max_quiet,
+                ));
+            }
+            return self.dsp.frame_cycle(max_quiet).min(horizon);
+        }
+        // Fallback for decrementing mode (mode == 2).
+        let mut dmac = self.soc.dmac.clone();
         for ahead in 0..Self::QUIET_FRAME_BUDGET {
             let at = self.dsp.frame_cycle(ahead);
             if at >= horizon {
                 return horizon;
             }
-            // Order within a frame (see `run_audio_frame`): the ch1 unit, then the ch0 unit.
             if paced[1] && dmac.paced_ready(1) {
                 let job = dmac.unit_job(1);
                 if dmac.channels[1].tcr == 1 || !self.quiet_unit(&job, job.src, job.src_mode, false, fp) {
@@ -494,6 +750,50 @@ impl Board {
             }
         }
         self.dsp.frame_cycle(Self::QUIET_FRAME_BUDGET).min(horizon)
+    }
+
+    /// Maximum number of consecutive quiet frames (capped at `budget`) for one paced DMA channel
+    /// whose address mode is fixed (0) or incrementing (1).
+    #[allow(clippy::too_many_arguments, reason = "channel state, footprint, and budget")]
+    fn quiet_channel_frames(
+        &self,
+        tcr: u32,
+        job: &DmaJob,
+        start: u32,
+        mode: u8,
+        dst: bool,
+        fp: &idle::Footprint,
+        budget: u64,
+    ) -> u64 {
+        let max_tcr = if tcr == 0 { (1u64 << 24) - 1 } else { u64::from(tcr - 1) };
+        let cap = budget.min(max_tcr);
+        if cap == 0 {
+            return 0;
+        }
+        if mode == 0 {
+            return if self.quiet_unit(job, start, mode, dst, fp) { cap } else { 0 };
+        }
+        // Incrementing stream: frame `k` covers `[start + k*unit, start + (k+1)*unit)`.
+        let start = phys(start);
+        let bank_end = if Self::sdram_index(start).is_some() {
+            SDRAM_BASE + SDRAM_SIZE as u32
+        } else if self.xt_ram_index(start).is_some() {
+            XT_RAM_BASE + self.xt_ram.len() as u32
+        } else {
+            return 0;
+        };
+        let unit = job.unit;
+        let bank_frames = u64::from(bank_end - start) / u64::from(unit);
+        let mut frames = cap.min(bank_frames);
+        if frames == 0 {
+            return 0;
+        }
+        let span = (frames as u32).saturating_mul(unit);
+        let end = start.saturating_add(span);
+        if let Some(hit) = fp.first_overlap(start, end, dst) {
+            frames = u64::from((hit - start) / unit);
+        }
+        frames
     }
 
     /// Whether the single unit `job` (one of `Dmac::unit_job`) touches only RAM that the loop
@@ -540,11 +840,86 @@ impl Board {
     fn copy_units(&mut self, job: &DmaJob) {
         let access = job.unit.min(4);
         let per_unit = job.unit / access;
+        let total = job.count * per_unit;
         let to_area1 = AREA1.contains(&phys(job.dst));
         if to_area1 {
             self.audio_dma_jobs += 1;
         }
-        for e in 0..job.count * per_unit {
+        // Fast paths for 32-bit audio DMA between RAM (SDRAM or XT RAM) and the DSP AREA1 windows.
+        if access == 4 && total > 0 && !self.esp.log_enabled {
+            let byte_len = (total as usize).saturating_mul(4);
+            let src_p = phys(job.src);
+            let dst_p = phys(job.dst);
+            let last_off = (total - 1).saturating_mul(4);
+            // ch1 fast path: incrementing RAM -> DSP audio input window (fixed or incrementing).
+            if job.src_mode == 1
+                && job.dst_mode <= 1
+                && self.dsp_audio_in(dst_p)
+                && (job.dst_mode == 0 || self.dsp_audio_in(dst_p.wrapping_add(last_off)))
+                && self.audio_capture_limit == 0
+                && let Some(src_slice) = self.ram_slice(src_p, byte_len)
+            {
+                let mut words = [0i32; 8];
+                if byte_len == 32 {
+                    for (slot, chunk) in words.iter_mut().zip(src_slice.chunks_exact(4)) {
+                        *slot = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                    self.device_access();
+                    for w in words {
+                        self.dsp.push_input(w);
+                    }
+                    return;
+                }
+                let copied: Vec<i32> = src_slice
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                self.device_access();
+                for w in copied {
+                    self.dsp.push_input(w);
+                }
+                return;
+            }
+            // ch0 fast path: DSP audio output window (fixed or incrementing) -> incrementing RAM.
+            if job.src_mode <= 1
+                && job.dst_mode == 1
+                && self.dsp_audio_out(src_p)
+                && (job.src_mode == 0 || self.dsp_audio_out(src_p.wrapping_add(last_off)))
+            {
+                let in_sdram = Self::sdram_index(dst_p).filter(|&i| i + byte_len <= SDRAM_SIZE);
+                let in_xt = if in_sdram.is_none() {
+                    self.xt_ram_index(dst_p).filter(|&i| i + byte_len <= self.xt_ram.len())
+                } else {
+                    None
+                };
+                if in_sdram.is_some() || in_xt.is_some() {
+                    self.device_access();
+                    if let Some(idx) = in_sdram {
+                        for off in (0..byte_len).step_by(4) {
+                            let v = self.dsp.pop_output() as u32;
+                            self.sdram[idx + off..idx + off + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    } else if let Some(idx) = in_xt {
+                        for off in (0..byte_len).step_by(4) {
+                            let v = self.dsp.pop_output() as u32;
+                            self.xt_ram[idx + off..idx + off + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    let first_page = dst_p & !0xFFF;
+                    let last_page = (dst_p + byte_len as u32 - 1) & !0xFFF;
+                    self.ram_written(first_page);
+                    if last_page != first_page {
+                        let mut p = first_page + 0x1000;
+                        while p <= last_page {
+                            self.ram_written(p);
+                            p += 0x1000;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        for e in 0..total {
             let off = e * access;
             let src = element_addr(job.src, job.src_mode, off);
             let dst = element_addr(job.dst, job.dst_mode, off);
@@ -650,6 +1025,21 @@ impl Board {
         }
     }
 
+    /// Apply the card latch's last value (the low byte of the unmodelled register at
+    /// [`CARD_LATCH`]) to the card's supply and reset lines.
+    pub(crate) fn card_lines(&mut self) {
+        let latch = self.unmodelled.get(&CARD_LATCH).copied().unwrap_or(0);
+        if let Some(card) = self.card.as_mut() {
+            card.set_slot_lines(latch & CARD_POWER != 0, latch & CARD_RUN == 0);
+        }
+    }
+
+    /// Whether `addr` reaches the card: area 5 with a card in the slot.
+    #[inline]
+    fn is_card(&self, addr: u32) -> bool {
+        self.card.is_some() && AREA5.contains(&addr)
+    }
+
     /// Whether a physical address falls in the display controller window of this model.
     #[inline]
     fn is_video(&self, addr: u32) -> bool {
@@ -678,6 +1068,9 @@ impl Board {
         if self.is_uart(addr) {
             return Region::Uart;
         }
+        if self.is_card(addr) {
+            return Region::PcCard;
+        }
         match addr {
             0x0000_0000..0x0400_0000 => Region::Flash,
             0xE000_0000.. => Region::Soc,
@@ -705,6 +1098,18 @@ impl Board {
         self.xt_ram_index(addr).map(|i| ram_read(&self.xt_ram, i, size))
     }
 
+    /// Borrow a contiguous slice of `len` bytes from physical RAM starting at `addr`, or `None`
+    /// if the range does not lie entirely inside one RAM bank.
+    #[inline]
+    #[must_use]
+    pub fn ram_slice(&self, addr: u32, len: usize) -> Option<&[u8]> {
+        if let Some(i) = Self::sdram_index(addr) {
+            return self.sdram.get(i..i.checked_add(len)?);
+        }
+        let i = self.xt_ram_index(addr)?;
+        self.xt_ram.get(i..i.checked_add(len)?)
+    }
+
     #[inline]
     fn sdram_index(addr: u32) -> Option<usize> {
         addr.checked_sub(SDRAM_BASE).map(|o| o as usize).filter(|&o| o < SDRAM_SIZE)
@@ -728,7 +1133,8 @@ impl Board {
             }
             None => stat.reads += 1,
         }
-        if new && self.log_new_io {
+        // Debug and profiling builds print each new I/O address; a release build prints nothing.
+        if cfg!(any(debug_assertions, feature = "profiling")) && new && self.log_new_io {
             match write {
                 Some(v) => eprintln!("io: pc={pc:08x} W{} {addr:08x} = {v:#x}", size * 8),
                 None => eprintln!("io: pc={pc:08x} R{} {addr:08x}", size * 8),
@@ -746,6 +1152,13 @@ impl Board {
     #[inline]
     fn dsp_audio_out(&self, addr: u32) -> bool {
         self.dsp_enabled && self.model == Model::VSynthXt && AUDIO_OUT.contains(&addr)
+    }
+
+    /// Whether `addr` is one of the XT's plain latches in area 1, above the audio windows: stored
+    /// bytes that no modelled device reads or shows, so an access needs no device at the clock.
+    #[inline]
+    fn is_latch(&self, addr: u32) -> bool {
+        (AUDIO_OUT.end..esp::AREA1_RANGE.end).contains(&addr) && self.model == Model::VSynthXt && !self.is_uart(addr)
     }
 
     /// Whether the ESP model observes this physical address (host port, and area 1 on the XT).
@@ -808,6 +1221,17 @@ impl Board {
         if let Some(i) = self.xt_ram_index(addr) {
             return ram_read(&self.xt_ram, i, size);
         }
+        // Everything but RAM and the flash array is a device (see `crate::lazy`).
+        if addr >= 0xE000_0000 {
+            self.impure_ops += 1;
+            return self.soc_read(addr, size);
+        }
+        if self.is_latch(addr) {
+            return self.io_read(addr, size);
+        }
+        if addr >= 0x0400_0000 {
+            self.device_access();
+        }
         if self.is_nand_port(addr) {
             self.impure_ops += 1;
             return self.nand_read(addr, size);
@@ -815,16 +1239,16 @@ impl Board {
         if self.is_uart(addr) {
             return self.uart_read(addr, size);
         }
+        if let Some(card) = self.card.as_mut().filter(|_| AREA5.contains(&addr)) {
+            self.impure_ops += 1;
+            return card.read(Space::from_ptea(self.ptea), addr - AREA5.start, size);
+        }
         match addr {
             0x0000_0000..0x0400_0000 => match size {
                 1 => u32::from(self.flash.read8(addr)),
                 2 => u32::from(self.flash.read16(addr)),
                 _ => self.flash.read32(addr),
             },
-            0xE000_0000.. => {
-                self.impure_ops += 1;
-                self.soc.read(addr, size)
-            }
             _ if self.is_video(addr) => {
                 self.impure_ops += 1;
                 let off = addr - VIDEO_BASE;
@@ -849,12 +1273,35 @@ impl Board {
             self.ram_written(addr);
             return;
         }
+        // Every write but a RAM write is a device access (see `crate::lazy`).
+        if addr >= 0xE000_0000 {
+            if addr == sh4::cpu::PTEA {
+                self.ptea = v;
+                return;
+            }
+            self.soc_write(addr, size, v);
+            return;
+        }
+        if self.is_latch(addr) {
+            self.io_write(addr, size, v);
+            return;
+        }
+        self.device_access();
         if self.is_nand_port(addr) {
             self.nand_write(addr, size, v);
             return;
         }
         if self.is_uart(addr) {
             self.uart_write(addr, size, v);
+            return;
+        }
+        if let Some(card) = self.card.as_mut().filter(|_| AREA5.contains(&addr)) {
+            card.write(Space::from_ptea(self.ptea), addr - AREA5.start, size, v);
+            return;
+        }
+        if addr == CARD_LATCH {
+            self.io_write(addr, size, v);
+            self.card_lines();
             return;
         }
         match addr {
@@ -868,7 +1315,6 @@ impl Board {
                     _ => self.flash.write16(addr & !1, v as u16),
                 }
             }
-            0xE000_0000.. => self.soc.write(addr, size, v),
             _ if self.is_video(addr) => {
                 let off = addr - VIDEO_BASE;
                 match size {
@@ -878,6 +1324,51 @@ impl Board {
                 }
             }
             _ => self.io_write(addr, size, v),
+        }
+    }
+}
+
+impl Board {
+    /// The highest-priority interrupt the board requests now: the on-chip one, the UART's IRQ2 line
+    /// or a pending IRL source. [`sh4::Bus::pending_interrupt`] answers it from a cache.
+    pub(crate) fn pending_now(&mut self) -> Option<(u8, u32)> {
+        self.soc.cache_priorities();
+        let soc = self.soc.pending();
+        // The UART's INT output is level-sensitive and wired to IRQ2 (INTEVT 0x300).
+        let uart = self.uart.irq_line();
+        if !uart && !self.irl_sources.iter().any(|s| s.pending) {
+            return soc;
+        }
+        // ICR.IRLM = 1: the IRL pins are independent IRQ0..3 (INTEVT 0x240/0x2A0/0x300/0x360)
+        // whose priorities come from IPRD [15:12], [11:8], [7:4], [3:0] instead of the encoded level.
+        let irlm = self.soc.read(0xFFD0_0000, 2) & 0x80 != 0;
+        let iprd = if irlm { self.soc.read(0xFFD0_0010, 2) } else { 0 };
+        let priority = |intevt: u32, level: u8| -> u8 {
+            match (irlm, intevt) {
+                (true, 0x240 | 0x2A0 | 0x300 | 0x360) => {
+                    let shift = 12 - 4 * ((intevt - 0x240) / 0x60);
+                    ((iprd >> shift) & 0xF) as u8
+                }
+                _ => level,
+            }
+        };
+        // First pending IRL source of the highest priority; an equal-level SoC request wins.
+        let irl = self
+            .irl_sources
+            .iter()
+            .filter(|s| s.pending && (1..=15).contains(&s.level))
+            .map(|s| (priority(s.intevt(), s.level), s.intevt()))
+            // The UART is encoded as level 7 (INTEVT 0x300) when the IRL pins are encoded.
+            .chain(uart.then_some((priority(IRQ2_INTEVT, 7), IRQ2_INTEVT)))
+            .filter(|&(p, _)| p > 0)
+            .fold(None, |best: Option<(u8, u32)>, cand| match best {
+                Some((l, _)) if l >= cand.0 => best,
+                _ => Some(cand),
+            });
+        match (soc, irl) {
+            (Some(s), Some(i)) if i.0 > s.0 => Some(i),
+            (Some(s), _) => Some(s),
+            (None, i) => i,
         }
     }
 }
@@ -1031,45 +1522,10 @@ impl sh4::Bus for Board {
         &self.code_pages
     }
     fn pending_interrupt(&mut self) -> Option<(u8, u32)> {
-        let soc = self.soc.pending();
-        // The UART's INT output is level-sensitive and wired to IRQ2 (INTEVT 0x300).
-        let uart = self.uart.irq_line();
-        if !uart && !self.irl_sources.iter().any(|s| s.pending) {
-            return soc;
-        }
-        // ICR.IRLM = 1: the IRL pins are independent IRQ0..3 (INTEVT 0x240/0x2A0/0x300/0x360)
-        // whose priorities come from IPRD [15:12], [11:8], [7:4], [3:0] instead of the encoded level.
-        let irlm = self.soc.read(0xFFD0_0000, 2) & 0x80 != 0;
-        let iprd = if irlm { self.soc.read(0xFFD0_0010, 2) } else { 0 };
-        let priority = |intevt: u32, level: u8| -> u8 {
-            match (irlm, intevt) {
-                (true, 0x240 | 0x2A0 | 0x300 | 0x360) => {
-                    let shift = 12 - 4 * ((intevt - 0x240) / 0x60);
-                    ((iprd >> shift) & 0xF) as u8
-                }
-                _ => level,
-            }
-        };
-        // First pending IRL source of the highest priority; an equal-level SoC request wins.
-        let irl = self
-            .irl_sources
-            .iter()
-            .filter(|s| s.pending && (1..=15).contains(&s.level))
-            .map(|s| (priority(s.intevt(), s.level), s.intevt()))
-            // The UART is encoded as level 7 (INTEVT 0x300) when the IRL pins are encoded.
-            .chain(uart.then_some((priority(IRQ2_INTEVT, 7), IRQ2_INTEVT)))
-            .filter(|&(p, _)| p > 0)
-            .fold(None, |best: Option<(u8, u32)>, cand| match best {
-                Some((l, _)) if l >= cand.0 => best,
-                _ => Some(cand),
-            });
-        match (soc, irl) {
-            (Some(s), Some(i)) if i.0 > s.0 => Some(i),
-            (Some(s), _) => Some(s),
-            (None, i) => i,
-        }
+        self.pending_cached()
     }
     fn acknowledge_interrupt(&mut self, intevt: u32) {
+        self.devices_changed();
         *self.irq_counts.entry(intevt).or_default() += 1;
         if let Some(s) = self.irl_sources.iter_mut().find(|s| s.pending && s.intevt() == intevt) {
             s.pending = false;
@@ -1675,6 +2131,20 @@ mod dreq_tests {
         frames(&mut b, 1);
         let next = idle::Footprint::new(&[(SDRAM_DST + 32, SDRAM_DST + 36)], &[]);
         assert_eq!(b.quiet_horizon(&next, u64::MAX), b.dsp.frame_cycle(0), "the next unit is the one at SDRAM_DST + 32");
+    }
+
+    #[test]
+    fn quiet_horizon_accepts_p1_and_p2_dma_addresses() {
+        let mut b = xt();
+        // Real SH-4 firmware programs DMAC SAR/DAR with P1 (0x8C..) or P2 (0xAC..) addresses.
+        let p1_src = SDRAM_SRC | 0x8000_0000;
+        let p2_dst = SDRAM_DST | 0xA000_0000;
+        program(&mut b, 1, p1_src, WINDOW_IN, 8, CHCR_XT);
+        program(&mut b, 0, WINDOW_OUT, p2_dst, 8, CHCR_XT);
+        let far = idle::Footprint::new(&[(0x0C0F_0000, 0x0C0F_0004)], &[]);
+        assert_eq!(b.quiet_horizon(&far, u64::MAX), b.dsp.frame_cycle(7), "P1/P2 DMA buffers skip through quiet frames");
+        let reads_dst = idle::Footprint::new(&[(SDRAM_DST + 64, SDRAM_DST + 68)], &[]);
+        assert_eq!(b.quiet_horizon(&reads_dst, u64::MAX), b.dsp.frame_cycle(2), "overlap stops at physical frame 2");
     }
 
     #[test]

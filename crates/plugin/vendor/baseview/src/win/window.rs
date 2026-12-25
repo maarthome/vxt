@@ -10,16 +10,21 @@ use winapi::um::winuser::{
     RegisterClassW, ReleaseCapture, SetCapture, SetCursor, SetFocus, SetProcessDpiAwarenessContext,
     SetTimer, SetWindowLongPtrW, SetWindowPos, TrackMouseEvent, TranslateMessage, UnregisterClassW,
     CS_OWNDC, GET_XBUTTON_WPARAM, GWLP_USERDATA, HTCLIENT, IDC_ARROW, MSG, SWP_NOMOVE,
-    SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DPICHANGED,
-    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUPWINDOW, WS_SIZEBOX, WS_VISIBLE,
-    XBUTTON1, XBUTTON2,
+    SWP_NOZORDER, TRACKMOUSEEVENT, WHEEL_DELTA, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE,
+    WM_DPICHANGED, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUPWINDOW,
+    WS_SIZEBOX, WS_VISIBLE, XBUTTON1, XBUTTON2,
 };
+// vxt-plugin: for `WindowHandle::close`.
+use winapi::um::processthreadsapi::GetCurrentThreadId;
+use winapi::um::winuser::{GetWindowThreadProcessId, IsWindow};
+// vxt-plugin: for `Window::is_visible`.
+use winapi::um::winuser::{GetAncestor, IsIconic, IsWindowVisible, GA_ROOT};
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
@@ -34,9 +39,13 @@ use raw_window_handle::{
 const BV_WINDOW_MUST_CLOSE: UINT = WM_USER + 1;
 
 use crate::{
-    Event, MouseButton, MouseCursor, MouseEvent, PhyPoint, PhySize, ScrollDelta, Size, WindowEvent,
-    WindowHandler, WindowInfo, WindowOpenOptions, WindowScalePolicy,
+    Event, EventStatus, MouseButton, MouseCursor, MouseEvent, PhyPoint, PhySize, ScrollDelta, Size,
+    WindowEvent, WindowHandler, WindowInfo, WindowOpenOptions, WindowScalePolicy,
 };
+
+use crate::capture::PressedButtons;
+use crate::close::{how_to_close, Close, ProcDepth};
+use keyboard_types::Modifiers;
 
 use super::cursor::cursor_to_lpcwstr;
 use super::drop_target::DropTarget;
@@ -69,13 +78,29 @@ const WIN_FRAME_TIMER: usize = 4242;
 pub struct WindowHandle {
     hwnd: Option<HWND>,
     is_open: Rc<Cell<bool>>,
+    proc_depth: ProcDepth,
 }
 
 impl WindowHandle {
+    /// vxt-plugin: destroys the window now when that is safe, so its state and the handler it owns
+    /// are freed before this returns; a posted close left them (for a plugin, the whole instance and
+    /// its threads) alive until the host next dispatched messages, which a host unloading the
+    /// library first never did. See `crate::close` for when the close is still posted.
     pub fn close(&mut self) {
         if let Some(hwnd) = self.hwnd.take() {
             unsafe {
-                PostMessageW(hwnd, BV_WINDOW_MUST_CLOSE, 0, 0);
+                let own_thread = GetWindowThreadProcessId(hwnd, null_mut()) == GetCurrentThreadId();
+                // `is_open` belongs to the window's thread, so it is not read from another.
+                let open = IsWindow(hwnd) != 0 && (!own_thread || self.is_open.get());
+                match how_to_close(open, own_thread, self.proc_depth.is_inside()) {
+                    Close::Destroy => {
+                        DestroyWindow(hwnd);
+                    }
+                    Close::Post => {
+                        PostMessageW(hwnd, BV_WINDOW_MUST_CLOSE, 0, 0);
+                    }
+                    Close::Nothing => {}
+                }
             }
         }
     }
@@ -103,10 +128,10 @@ struct ParentHandle {
 }
 
 impl ParentHandle {
-    pub fn new(hwnd: HWND) -> (Self, WindowHandle) {
+    pub fn new(hwnd: HWND, proc_depth: ProcDepth) -> (Self, WindowHandle) {
         let is_open = Rc::new(Cell::new(true));
 
-        let handle = WindowHandle { hwnd: Some(hwnd), is_open: Rc::clone(&is_open) };
+        let handle = WindowHandle { hwnd: Some(hwnd), is_open: Rc::clone(&is_open), proc_depth };
 
         (Self { is_open }, handle)
     }
@@ -127,8 +152,17 @@ unsafe extern "system" fn wnd_proc(
     }
 
     let window_state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    // vxt-plugin: counts this call, until it returns (the last `DefWindowProcW` included), so
+    // `WindowHandle::close` posts instead of destroying the window and freeing its state under it.
+    let _in_procedure = window_state_ptr.as_ref().map(|state| state.proc_depth.enter());
     if !window_state_ptr.is_null() {
         let result = wnd_proc_inner(hwnd, msg, wparam, lparam, &*window_state_ptr);
+
+        // vxt-plugin: a posted close (`BV_WINDOW_MUST_CLOSE`) destroys the window inside this call,
+        // and the nested `WM_NCDESTROY` frees the state; it must not be read after that.
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState != window_state_ptr {
+            return result.unwrap_or(0);
+        }
 
         // If any of the above event handlers caused tasks to be pushed to the deferred tasks list,
         // then we'll try to handle them now
@@ -150,7 +184,12 @@ unsafe extern "system" fn wnd_proc(
             RevokeDragDrop(hwnd);
             unregister_wnd_class((*window_state_ptr).window_class);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Rc::from_raw(window_state_ptr));
+            // vxt-plugin (issue #2): if the window is destroyed from inside a handler call (a modal
+            // loop in `on_frame` dispatched the close), that call still uses this state, so it is
+            // leaked rather than freed under it.
+            if (*window_state_ptr).handler.try_borrow_mut().is_ok() {
+                drop(Rc::from_raw(window_state_ptr));
+            }
         }
 
         // The actual custom window proc has been moved to another function so we can always handle
@@ -170,10 +209,9 @@ unsafe fn wnd_proc_inner(
 ) -> Option<LRESULT> {
     match msg {
         WM_MOUSEMOVE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let mut mouse_was_outside_window = window_state.mouse_was_outside_window.borrow_mut();
-            if *mouse_was_outside_window {
+            // vxt-plugin: not borrowed across the handler call, so a re-entrant WM_MOUSEMOVE
+            // cannot find it borrowed.
+            if window_state.mouse_was_outside_window.replace(false) {
                 // this makes Windows track whether the mouse leaves the window.
                 // When the mouse leaves it results in a `WM_MOUSELEAVE` event.
                 let mut track_mouse = TRACKMOUSEEVENT {
@@ -185,15 +223,8 @@ unsafe fn wnd_proc_inner(
                 // Couldn't find a good way to track whether the mouse enters,
                 // but if `WM_MOUSEMOVE` happens, the mouse must have entered.
                 TrackMouseEvent(&mut track_mouse);
-                *mouse_was_outside_window = false;
 
-                let enter_event = Event::Mouse(MouseEvent::CursorEntered);
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, enter_event);
+                window_state.trigger_event(Event::Mouse(MouseEvent::CursorEntered));
             }
 
             let x = (lparam & 0xFFFF) as i16 as i32;
@@ -208,21 +239,17 @@ unsafe fn wnd_proc_inner(
                     .borrow()
                     .get_modifiers_from_mouse_wparam(wparam),
             });
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, move_event);
+            window_state.trigger_event(move_event);
             Some(0)
         }
 
         WM_MOUSELEAVE => {
-            let mut window = crate::Window::new(window_state.create_window());
-            let event = Event::Mouse(MouseEvent::CursorLeft);
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, event);
+            window_state.trigger_event(Event::Mouse(MouseEvent::CursorLeft));
 
             *window_state.mouse_was_outside_window.borrow_mut() = true;
             Some(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             let value = (wparam >> 16) as i16;
             let value = value as i32;
             let value = value as f32 / WHEEL_DELTA as f32;
@@ -239,15 +266,13 @@ unsafe fn wnd_proc_inner(
                     .get_modifiers_from_mouse_wparam(wparam),
             });
 
-            window_state.handler.borrow_mut().as_mut().unwrap().on_event(&mut window, event);
+            window_state.trigger_event(event);
 
             Some(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_RBUTTONDOWN
         | WM_RBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let mut mouse_button_counter = window_state.mouse_button_counter.get();
+            let mut pressed = window_state.pressed_buttons.get();
 
             let button = match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some(MouseButton::Left),
@@ -265,7 +290,8 @@ unsafe fn wnd_proc_inner(
                 let event = match msg {
                     WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN => {
                         // Capture the mouse cursor on button down
-                        mouse_button_counter = mouse_button_counter.saturating_add(1);
+                        pressed.press(button);
+                        window_state.pressed_buttons.set(pressed);
                         SetCapture(hwnd);
                         MouseEvent::ButtonPressed {
                             button,
@@ -277,8 +303,12 @@ unsafe fn wnd_proc_inner(
                     }
                     WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
                         // Release the mouse cursor capture when all buttons are released
-                        mouse_button_counter = mouse_button_counter.saturating_sub(1);
-                        if mouse_button_counter == 0 {
+                        let release = pressed.release(button);
+                        // vxt-plugin (issue #4): stored before `ReleaseCapture`, which sends
+                        // `WM_CAPTURECHANGED` to this window at once; that nested call must find
+                        // nothing down, or it would release this button to the handler twice.
+                        window_state.pressed_buttons.set(pressed);
+                        if release {
                             ReleaseCapture();
                         }
 
@@ -295,39 +325,49 @@ unsafe fn wnd_proc_inner(
                     }
                 };
 
-                window_state.mouse_button_counter.set(mouse_button_counter);
-
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Mouse(event));
+                window_state.trigger_event(Event::Mouse(event));
             }
 
             None
         }
+        // vxt-plugin (issue #4): the capture was taken away mid-drag (another window's `SetCapture`,
+        // a menu, Alt-Tab, `WM_CANCELMODE` through `DefWindowProcW`), so the buttons down will come
+        // up elsewhere. Forget them, or every later click captures the mouse again and never
+        // releases it (the host's window can then not be moved or clicked), and release them to the
+        // handler so its drag ends. Also sent when this window releases or re-takes the capture
+        // itself; then nothing is down, or `lparam` is this window.
+        WM_CAPTURECHANGED => {
+            if lparam as HWND != hwnd {
+                let mut pressed = window_state.pressed_buttons.get();
+                let lost = pressed.capture_lost();
+                window_state.pressed_buttons.set(pressed);
+                if !lost.is_empty() {
+                    // A sent message: it can arrive while `process_message` holds the keyboard state.
+                    let modifiers = window_state
+                        .keyboard_state
+                        .try_borrow()
+                        .map(|keyboard_state| keyboard_state.get_modifiers())
+                        .unwrap_or(Modifiers::empty());
+                    for button in lost.buttons() {
+                        window_state.trigger_event(Event::Mouse(MouseEvent::ButtonReleased {
+                            button,
+                            modifiers,
+                        }));
+                    }
+                }
+            }
+            Some(0)
+        }
         WM_TIMER => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             if wparam == WIN_FRAME_TIMER {
-                window_state.handler.borrow_mut().as_mut().unwrap().on_frame(&mut window);
+                window_state.trigger_frame();
             }
 
             Some(0)
         }
         WM_CLOSE => {
             // Make sure to release the borrow before the DefWindowProc call
-            {
-                let mut window = crate::Window::new(window_state.create_window());
-
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Window(WindowEvent::WillClose));
-            }
+            window_state.trigger_event(Event::Window(WindowEvent::WillClose));
 
             // DestroyWindow(hwnd);
             // Some(0)
@@ -335,18 +375,16 @@ unsafe fn wnd_proc_inner(
         }
         WM_CHAR | WM_SYSCHAR | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
         | WM_INPUTLANGCHANGE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
-            let opt_event =
-                window_state.keyboard_state.borrow_mut().process_message(hwnd, msg, wparam, lparam);
+            // vxt-plugin (issue #2): `process_message` calls `PeekMessageW`, which can run this
+            // window procedure again for a sent message; that nested call skips the keyboard state
+            // instead of panicking on a second borrow.
+            let opt_event = match window_state.keyboard_state.try_borrow_mut() {
+                Ok(mut keyboard_state) => keyboard_state.process_message(hwnd, msg, wparam, lparam),
+                Err(_) => None,
+            };
 
             if let Some(event) = opt_event {
-                window_state
-                    .handler
-                    .borrow_mut()
-                    .as_mut()
-                    .unwrap()
-                    .on_event(&mut window, Event::Keyboard(event));
+                window_state.trigger_event(Event::Keyboard(event));
             }
 
             if msg != WM_SYSKEYDOWN {
@@ -356,8 +394,6 @@ unsafe fn wnd_proc_inner(
             }
         }
         WM_SIZE => {
-            let mut window = crate::Window::new(window_state.create_window());
-
             let width = (lparam & 0xFFFF) as u16 as u32;
             let height = ((lparam >> 16) & 0xFFFF) as u16 as u32;
 
@@ -376,12 +412,7 @@ unsafe fn wnd_proc_inner(
                 new_window_info
             };
 
-            window_state
-                .handler
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .on_event(&mut window, Event::Window(WindowEvent::Resized(new_window_info)));
+            window_state.trigger_event(Event::Window(WindowEvent::Resized(new_window_info)));
 
             None
         }
@@ -495,10 +526,13 @@ pub(super) struct WindowState {
     /// GWLP_USERDATA) } as *const WindowState`.
     pub hwnd: HWND,
     window_class: ATOM,
+    /// The calls of `wnd_proc` running for this window. vxt-plugin, see `crate::close`.
+    proc_depth: ProcDepth,
     window_info: RefCell<WindowInfo>,
     _parent_handle: Option<ParentHandle>,
     keyboard_state: RefCell<KeyboardState>,
-    mouse_button_counter: Cell<usize>,
+    /// The buttons down, behind the mouse capture. vxt-plugin (issue #4): was a bare counter.
+    pressed_buttons: Cell<PressedButtons>,
     mouse_was_outside_window: RefCell<bool>,
     cursor_icon: Cell<MouseCursor>,
     // Initialized late so the `Window` can hold a reference to this `WindowState`
@@ -514,25 +548,62 @@ pub(super) struct WindowState {
     /// window state at the same time.
     pub deferred_tasks: RefCell<VecDeque<WindowTask>>,
 
+    /// Events that arrived while `handler` was borrowed, delivered when that borrow ends.
+    /// Patched in by vxt-plugin (see crates/plugin/README.md, issue #2).
+    deferred_events: RefCell<VecDeque<Event>>,
+
     #[cfg(feature = "opengl")]
     pub gl_context: Option<GlContext>,
 }
 
 impl WindowState {
-    pub(super) fn create_window(&self) -> Window {
+    pub(super) fn create_window(&self) -> Window<'_> {
         Window { state: self }
     }
 
-    pub(super) fn window_info(&self) -> Ref<WindowInfo> {
+    pub(super) fn window_info(&self) -> Ref<'_, WindowInfo> {
         self.window_info.borrow()
     }
 
-    pub(super) fn keyboard_state(&self) -> Ref<KeyboardState> {
+    pub(super) fn keyboard_state(&self) -> Ref<'_, KeyboardState> {
         self.keyboard_state.borrow()
     }
 
-    pub(super) fn handler_mut(&self) -> RefMut<Option<Box<dyn WindowHandler>>> {
-        self.handler.borrow_mut()
+    /// Deliver `event` to the handler and return its status. If the handler is already borrowed
+    /// (a message that re-enters `wnd_proc` from inside `on_frame` or another event, for example
+    /// from a modal loop), the event is queued, delivered when that borrow ends, and
+    /// `EventStatus::Ignored` is returned. Patched in by vxt-plugin (see crates/plugin/README.md,
+    /// issue #2): every call site used `borrow_mut`, and a panic in `wnd_proc` aborts the host.
+    pub(super) fn trigger_event(&self, event: Event) -> EventStatus {
+        crate::deferred::dispatch(&self.handler, &self.deferred_events, event, |handler, event| {
+            self.deliver(handler, event)
+        })
+        .unwrap_or(EventStatus::Ignored)
+    }
+
+    /// Run `on_frame`, then the events queued meanwhile. Skips the frame if the handler is already
+    /// borrowed (a modal loop inside a handler call can dispatch `WM_TIMER`). vxt-plugin, issue #2.
+    fn trigger_frame(&self) {
+        crate::deferred::with_handler(
+            &self.handler,
+            &self.deferred_events,
+            |handler| {
+                if let Some(handler) = handler {
+                    handler.on_frame(&mut crate::Window::new(self.create_window()));
+                }
+            },
+            |handler, event| {
+                self.deliver(handler, event);
+            },
+        );
+    }
+
+    /// The handler is `None` only while it is being built, before `wnd_proc` can see this state.
+    fn deliver(&self, handler: &mut Option<Box<dyn WindowHandler>>, event: Event) -> EventStatus {
+        match handler {
+            Some(handler) => handler.on_event(&mut crate::Window::new(self.create_window()), event),
+            None => EventStatus::Ignored,
+        }
     }
 
     /// Handle a deferred task as described in [`Self::deferred_tasks`].
@@ -695,16 +766,18 @@ impl Window<'_> {
                 GlContext::create(&handle, gl_config).expect("Could not create OpenGL context")
             });
 
-            let (parent_handle, window_handle) = ParentHandle::new(hwnd);
+            let proc_depth = ProcDepth::default();
+            let (parent_handle, window_handle) = ParentHandle::new(hwnd, proc_depth.clone());
             let parent_handle = if parented { Some(parent_handle) } else { None };
 
             let window_state = Rc::new(WindowState {
                 hwnd,
                 window_class,
+                proc_depth,
                 window_info: RefCell::new(window_info),
                 _parent_handle: parent_handle,
                 keyboard_state: RefCell::new(KeyboardState::new()),
-                mouse_button_counter: Cell::new(0),
+                pressed_buttons: Cell::new(PressedButtons::default()),
                 mouse_was_outside_window: RefCell::new(true),
                 cursor_icon: Cell::new(MouseCursor::Default),
                 // The Window refers to this `WindowState`, so this `handler` needs to be
@@ -715,6 +788,7 @@ impl Window<'_> {
                 dw_style: flags,
 
                 deferred_tasks: RefCell::new(VecDeque::with_capacity(4)),
+                deferred_events: RefCell::new(VecDeque::new()),
 
                 #[cfg(feature = "opengl")]
                 gl_context,
@@ -797,6 +871,13 @@ impl Window<'_> {
     pub fn has_focus(&mut self) -> bool {
         let focused_window = unsafe { GetFocus() };
         focused_window == self.state.hwnd
+    }
+
+    /// `IsWindowVisible` covers this window and its parents being hidden. A minimised window stays
+    /// "visible" to it, and only the top-level one is iconic, so that one is asked too.
+    pub fn is_visible(&self) -> bool {
+        let hwnd = self.state.hwnd;
+        unsafe { IsWindowVisible(hwnd) != FALSE && IsIconic(GetAncestor(hwnd, GA_ROOT)) == FALSE }
     }
 
     pub fn focus(&mut self) {

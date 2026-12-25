@@ -30,8 +30,9 @@ const SRC_KNOB2: i32 = 106;
 /// Matrix destination value of the TVA level.
 const DEST_TVA_LEVEL: i32 = 65;
 
-/// The boot snapshot for the package, booting through the engine first if the cache lacks it.
-fn snapshot() -> Option<PathBuf> {
+/// The boot snapshot for the package and its package hash, booting through the engine first if the
+/// cache lacks it.
+fn snapshot() -> Option<(PathBuf, String)> {
     let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
         eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
         return None;
@@ -39,19 +40,19 @@ fn snapshot() -> Option<PathBuf> {
     let cache = cache_dir();
     let hash = vxt_engine::cache::hash_file(&zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(&cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let engine = Engine::start(Config::new(&zip, &cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
         assert!(matches!(status, Status::Ready { .. }), "boot failed: {status:?}");
     }
     assert!(snap.is_file(), "no boot snapshot at {}", snap.display());
-    Some(snap)
+    Some((snap, hash))
 }
 
 /// A machine at the play screen, prepared as the engine runs it (JIT compiling on this thread, so
 /// the result does not depend on timing).
-fn machine(snap: &Path) -> Machine {
-    let mut m = Machine::load_state(snap).expect("load boot snapshot");
+fn machine(snap: &Path, hash: &str) -> Machine {
+    let mut m = vxt_engine::cache::load_snapshot(snap, hash).expect("load boot snapshot");
     m.idle_skip = true;
     m.idle_profile = false;
     m.enable_jit().expect("JIT");
@@ -108,8 +109,8 @@ fn level_change(m: &mut Machine, c: Controller) -> f64 {
 }
 
 /// A machine with the controller slots assigned and a note held on the controller channel.
-fn prepared(snap: &Path) -> Machine {
-    let mut m = machine(snap);
+fn prepared(snap: &Path, hash: &str) -> Machine {
+    let mut m = machine(snap, hash);
     for msg in setup_messages() {
         send(&mut m, &msg);
     }
@@ -120,8 +121,8 @@ fn prepared(snap: &Path) -> Machine {
 
 #[test]
 fn firmware_c1_cc_moves_a_knob1_destination() {
-    let Some(snap) = snapshot() else { return };
-    let mut m = prepared(&snap);
+    let Some((snap, hash)) = snapshot() else { return };
+    let mut m = prepared(&snap, &hash);
     route_to_level(&mut m, SRC_KNOB1);
     let change = level_change(&mut m, Controller::C1);
     eprintln!("C1 (CC{}) 0 -> 127 with KNOB1 -> TVA level -63: {change:+.1} dB", cc(Controller::C1));
@@ -130,8 +131,8 @@ fn firmware_c1_cc_moves_a_knob1_destination() {
 
 #[test]
 fn firmware_every_controller_moves_its_sources() {
-    let Some(snap) = snapshot() else { return };
-    let mut m = prepared(&snap);
+    let Some((snap, hash)) = snapshot() else { return };
+    let mut m = prepared(&snap, &hash);
     let cases = [
         (SRC_KNOB1, Controller::C1),
         (SRC_KNOB2, Controller::C2),
@@ -155,8 +156,8 @@ fn firmware_every_controller_moves_its_sources() {
 
 #[test]
 fn firmware_without_the_setup_c1_moves_nothing() {
-    let Some(snap) = snapshot() else { return };
-    let mut m = machine(&snap);
+    let Some((snap, hash)) = snapshot() else { return };
+    let mut m = machine(&snap, &hash);
     send(&mut m, &[0x90 | CHANNEL, 60, 100]);
     let _ = run(&mut m, 0.5);
     route_to_level(&mut m, SRC_KNOB1);

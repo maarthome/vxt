@@ -27,24 +27,25 @@ fn cache_dir() -> PathBuf {
     std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vxt-jit-oracle-cache"), PathBuf::from)
 }
 
-/// The boot snapshot for the package, booting through the engine first if the cache lacks it.
-fn snapshot(zip: &Path) -> PathBuf {
+/// The boot snapshot for the package and its package hash, booting through the engine first if the
+/// cache lacks it.
+fn snapshot(zip: &Path) -> (PathBuf, String) {
     let cache = cache_dir();
     let hash = vxt_engine::cache::hash_file(zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(&cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let engine = Engine::start(Config::new(zip, &cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
         assert!(matches!(status, Status::Ready { .. }), "boot failed: {status:?}");
     }
     assert!(snap.is_file(), "no boot snapshot at {}", snap.display());
-    snap
+    (snap, hash)
 }
 
 /// A machine at the play screen with audio running; `jit` turns on the JIT and idle skipping, as
 /// the engine runs it, otherwise every step is interpreted.
-fn machine(snap: &Path, jit: bool) -> Machine {
-    let mut m = Machine::load_state(snap).expect("load snapshot");
+fn machine(snap: &Path, hash: &str, jit: bool) -> Machine {
+    let mut m = vxt_engine::cache::load_snapshot(snap, hash).expect("load snapshot");
     m.idle_profile = false;
     m.idle_skip = jit;
     if jit {
@@ -61,8 +62,8 @@ fn machine(snap: &Path, jit: bool) -> Machine {
 
 /// [`machine`] with the JIT and idle skipping on, and compiled code in block timing (as the engine
 /// runs it, see `Machine::set_block_timing`).
-fn block_machine(snap: &Path) -> Machine {
-    let mut m = machine(snap, true);
+fn block_machine(snap: &Path, hash: &str) -> Machine {
+    let mut m = machine(snap, hash, true);
     m.set_block_timing(true);
     m
 }
@@ -89,15 +90,15 @@ fn play(m: &mut Machine) -> Vec<[i32; 2]> {
 #[test]
 fn jit_and_idle_skip_match_the_interpreter_while_playing() {
     let Some(zip) = zip() else { return };
-    let snap = snapshot(&zip);
+    let (snap, hash) = snapshot(&zip);
 
     let t = Instant::now();
-    let mut fast = machine(&snap, true);
+    let mut fast = machine(&snap, &hash, true);
     let fast_out = play(&mut fast);
     let fast_time = t.elapsed();
 
     let t = Instant::now();
-    let mut slow = machine(&snap, false);
+    let mut slow = machine(&snap, &hash, false);
     let slow_out = play(&mut slow);
     let slow_time = t.elapsed();
 
@@ -134,19 +135,19 @@ fn level_db(frames: &[[i32; 2]], ch: usize) -> f64 {
 #[test]
 fn block_timing_stays_within_1_db_of_exact_timing_and_is_deterministic() {
     let Some(zip) = zip() else { return };
-    let snap = snapshot(&zip);
+    let (snap, hash) = snapshot(&zip);
 
     let t = Instant::now();
-    let mut exact = machine(&snap, true);
+    let mut exact = machine(&snap, &hash, true);
     let exact_out = play(&mut exact);
     let exact_time = t.elapsed();
 
     let t = Instant::now();
-    let mut block = block_machine(&snap);
+    let mut block = block_machine(&snap, &hash);
     let block_out = play(&mut block);
     let block_time = t.elapsed();
 
-    let mut again = block_machine(&snap);
+    let mut again = block_machine(&snap, &hash);
     let again_out = play(&mut again);
 
     eprintln!("exact timing {exact_time:.2?}, block timing {block_time:.2?}, {} frames", block_out.len());

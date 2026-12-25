@@ -17,7 +17,11 @@ use vxt_engine::synth_state::{addr_env, addr_patch_common, dt1_nib2, dt1_nib4_u1
 use vxt_engine::{AudioPort, CardMode, Config, Engine, EngineHandle, Status};
 
 /// Patch tempo the tests give the arpeggio patch, in BPM. Both clock tempos differ from it clearly.
-const PATCH_BPM: f64 = 120.0;
+///
+/// The patch tempo plays about 10% slower than a MIDI clock of the same BPM (measured: 120 BPM gives
+/// 7.20 onsets/s, 140 BPM 8.41/s; a 90 BPM clock 6.2-6.6/s, 150 BPM 10.0-10.5/s). At 120 the 90 BPM
+/// clock rate sat within noise of the 0.9 margin the tests ask for; 140 leaves about 20% on each side.
+const PATCH_BPM: f64 = 140.0;
 /// Pid of the patch tempo (`DT1` value in tenths of a BPM).
 const TEMPO_PID: usize = 0x011A;
 /// `DT1` address of the arpeggio switch.
@@ -35,23 +39,33 @@ fn cache_dir() -> PathBuf {
     std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vxt-clock-test-cache"), PathBuf::from)
 }
 
-/// The boot snapshot for the package, booting through the engine first if the cache lacks it.
-fn snapshot(zip: &Path) -> PathBuf {
+/// The boot snapshot for the package and its package hash, booting through the engine first if the
+/// cache lacks it.
+fn snapshot(zip: &Path) -> (PathBuf, String) {
     let cache = cache_dir();
     let hash = vxt_engine::cache::hash_file(zip).expect("hash package");
     let snap = vxt_engine::cache::snapshot_path(&cache, &hash);
-    if !snap.is_file() {
+    if vxt_engine::cache::load_snapshot(&snap, &hash).is_err() {
         let engine = Engine::start(Config::new(zip, &cache)).expect("spawn engine");
         let status = engine.wait_ready(Duration::from_hours(1));
         assert!(matches!(status, Status::Ready { .. }), "boot failed: {status:?}");
     }
     assert!(snap.is_file(), "no boot snapshot at {}", snap.display());
-    snap
+    (snap, hash)
 }
 
-/// A machine at the play screen, prepared as the engine runs it.
+/// A machine at the play screen, prepared as the engine runs it, from a snapshot this test saved.
 fn machine(snap: &Path) -> Machine {
-    let mut m = Machine::load_state(snap).expect("load snapshot");
+    set_up(Machine::load_state(snap).expect("load snapshot"))
+}
+
+/// [`machine`] for the engine's boot snapshot `snap` of package `hash` (see [`snapshot`]).
+fn cached_machine(snap: &Path, hash: &str) -> Machine {
+    set_up(vxt_engine::cache::load_snapshot(snap, hash).expect("load snapshot"))
+}
+
+/// Set a loaded machine up as the engine runs it at the play screen.
+fn set_up(mut m: Machine) -> Machine {
     m.idle_skip = true;
     m.idle_profile = false;
     m.enable_jit().expect("JIT");
@@ -129,8 +143,8 @@ fn machine_magnitudes(out: &[[i32; 2]]) -> Vec<f64> {
 
 /// A snapshot of the play screen with the arpeggio on, every zone's amplitude envelope cut to a short
 /// decay (so each arpeggio step is a clear onset) and the patch tempo at [`PATCH_BPM`].
-fn arp_base(snap: &Path, name: &str) -> PathBuf {
-    let mut m = machine(snap);
+fn arp_base(snap: &Path, hash: &str, name: &str) -> PathBuf {
+    let mut m = cached_machine(snap, hash);
     for zone in 0..16u8 {
         // The two oscillators' amplitude envelopes: attack, decay, sustain and release.
         for base in [0x27u8, 0x5B] {
@@ -162,7 +176,8 @@ fn arp_rate(base: &Path, external: bool, bpm: f64) -> f64 {
 #[test]
 fn firmware_arp_follows_the_midi_clock_and_not_the_patch_tempo() {
     let Some(zip) = zip() else { return };
-    let base = arp_base(&snapshot(&zip), "follow");
+    let (snap, hash) = snapshot(&zip);
+    let base = arp_base(&snap, &hash, "follow");
     let slow = arp_rate(&base, true, 90.0);
     let fast = arp_rate(&base, true, 150.0);
     let off_slow = arp_rate(&base, false, 90.0);
@@ -185,7 +200,8 @@ fn firmware_arp_follows_the_midi_clock_and_not_the_patch_tempo() {
 #[test]
 fn firmware_midi_clock_source_stops_the_arp_without_ticks_and_free_running_ticks_restore_it() {
     let Some(zip) = zip() else { return };
-    let base = arp_base(&snapshot(&zip), "freerun");
+    let (snap, hash) = snapshot(&zip);
+    let base = arp_base(&snap, &hash, "freerun");
     let held = |m: &mut Machine| {
         send(m, &clock_source_message(true));
         send(m, &[0x90, 60, 100]);

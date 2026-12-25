@@ -21,8 +21,8 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
 
     // Key mode: a segment of nine words.
     let key = p::K_KEY_MODE.at(PATCH_BASE);
-    caption(ui, Pos2::new(left, top + 8.0), "KEY MODE");
-    let _ = words(ui, "vc1_patch_key", Pos2::new(left + 84.0, top + 8.0), 8.0, st, actions, &key);
+    caption(ui, Pos2::new(left, top + 16.0), "KEY MODE");
+    let _ = words(ui, "vc1_patch_key", Pos2::new(left + 168.0, top + 16.0), zerosize_ui::Type::SEGMENT, st, actions, &key);
 
     split_keyboard(ui, content, st, actions);
 
@@ -35,7 +35,7 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
         ("AFT BEND", p::K_AFT_BEND.at(PATCH_BASE)),
         ("PORTA TIME", p::K_PORTA_TIME.at(PATCH_BASE)),
     ];
-    ring_row(ui, "vc1_patch_r1", band(content, 124.0, ROW_RING.slot_height()), ROW_RING, st, actions, &row1);
+    ring_row(ui, "vc1_patch_r1", band(content, 248.0, ROW_RING.slot_height()), ROW_RING, st, actions, &row1);
 
     let row2 = [
         ("TOTAL VOL", p::K_TOTAL_VOL.at(PATCH_BASE)),
@@ -46,19 +46,19 @@ pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mu
         ("CHASE LVL", p::K_CHASE_LEVEL.at(PATCH_BASE)),
         ("CHASE TIME", p::K_CHASE_TIME.at(PATCH_BASE)),
     ];
-    ring_row(ui, "vc1_patch_r2", band(content, 196.0, ROW_RING.slot_height()), ROW_RING, st, actions, &row2);
+    ring_row(ui, "vc1_patch_r2", band(content, 392.0, ROW_RING.slot_height()), ROW_RING, st, actions, &row2);
 
     // Portamento and hold: a switch with its mode, and the hold mode.
     let porta_sw = p::K_PORTA_SW.at(PATCH_BASE);
-    switch(ui, "vc1_porta_sw", Rect::from_min_size(Pos2::new(left, top + 276.0), Vec2::new(72.0, 20.0)), "PORTA", st, actions, &porta_sw);
-    let _ = words(ui, "vc1_porta_mode", Pos2::new(left + 88.0, top + 286.0), 8.0, st, actions, &p::K_PORTA_MODE.at(PATCH_BASE));
-    caption(ui, Pos2::new(left + 300.0, top + 286.0), "HOLD");
-    let _ = words(ui, "vc1_hold_mode", Pos2::new(left + 348.0, top + 286.0), 8.0, st, actions, &p::K_HOLD_MODE.at(PATCH_BASE));
+    switch(ui, "vc1_porta_sw", Rect::from_min_size(Pos2::new(left, top + 552.0), Vec2::new(144.0, zerosize_ui::metrics::BUTTON_H)), "PORTA", st, actions, &porta_sw);
+    let _ = words(ui, "vc1_porta_mode", Pos2::new(left + 176.0, top + 570.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_PORTA_MODE.at(PATCH_BASE));
+    caption(ui, Pos2::new(left + 600.0, top + 570.0), "HOLD");
+    let _ = words(ui, "vc1_hold_mode", Pos2::new(left + 696.0, top + 570.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_HOLD_MODE.at(PATCH_BASE));
 
     // Chase: a switch with its mode.
     let chase_sw = p::K_CHASE_SW.at(PATCH_BASE);
-    switch(ui, "vc1_chase_sw", Rect::from_min_size(Pos2::new(left, top + 318.0), Vec2::new(72.0, 20.0)), "CHASE", st, actions, &chase_sw);
-    let _ = words(ui, "vc1_chase_mode", Pos2::new(left + 88.0, top + 328.0), 8.0, st, actions, &p::K_CHASE_MODE.at(PATCH_BASE));
+    switch(ui, "vc1_chase_sw", Rect::from_min_size(Pos2::new(left, top + 636.0), Vec2::new(144.0, zerosize_ui::metrics::BUTTON_H)), "CHASE", st, actions, &chase_sw);
+    let _ = words(ui, "vc1_chase_mode", Pos2::new(left + 176.0, top + 654.0), zerosize_ui::Type::SEGMENT, st, actions, &p::K_CHASE_MODE.at(PATCH_BASE));
 }
 
 /// Whether a pitch class is a black key.
@@ -95,7 +95,7 @@ fn split_keyboard(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, action
     let painter = ui.painter().clone();
     let left = content.left();
     let top = content.top();
-    let kb = Rect::from_min_max(Pos2::new(left, top + 56.0), Pos2::new(content.right(), top + 100.0));
+    let kb = Rect::from_min_max(Pos2::new(left, top + 112.0), Pos2::new(content.right(), top + 200.0));
 
     let split = p::K_SPLIT.at(PATCH_BASE);
     let raw = i32::from(st.value(&split));
@@ -123,11 +123,11 @@ fn split_keyboard(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, action
         painter.rect(r, egui::CornerRadius::same(1), fill, line, egui::StrokeKind::Inside);
     }
     let mx = key_rect(kb, shown.clamp(0, KB_NOTES - 1)).center().x;
-    painter.add(Shape::line_segment([Pos2::new(mx, kb.top() - 6.0), Pos2::new(mx, kb.bottom() + 6.0)], Stroke::new(2.0_f32, theme::ACCENT)));
+    painter.add(Shape::line_segment([Pos2::new(mx, kb.top() - 12.0), Pos2::new(mx, kb.bottom() + 12.0)], Stroke::new(2.0_f32, theme::ACCENT)));
 
-    caption(ui, Pos2::new(left, top + 44.0), "SPLIT");
+    caption(ui, Pos2::new(left, top + 88.0), "SPLIT");
     let text = p::K_SPLIT.show.text(shown);
-    painter.text(Pos2::new(left + 56.0, top + 44.0), Align2::LEFT_CENTER, text, font_mono(&painter, 11.0), theme::INK);
+    painter.text(Pos2::new(left + 112.0, top + 88.0), Align2::LEFT_CENTER, text, font_mono(&painter, 22.0), theme::INK);
 }
 
 #[cfg(test)]
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn every_key_is_found_at_its_own_centre_and_the_whites_fill_the_keyboard() {
-        let kb = Rect::from_min_size(Pos2::new(48.0, 100.0), Vec2::new(1184.0, 44.0));
+        let kb = Rect::from_min_size(Pos2::new(0.0, 100.0), Vec2::new(1200.0, 88.0));
         for i in 0..KB_NOTES {
             let r = key_rect(kb, i);
             assert_eq!(key_at(kb, Pos2::new(r.center().x, r.top() + 4.0)), i, "note {i}");

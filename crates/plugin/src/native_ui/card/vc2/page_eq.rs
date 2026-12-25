@@ -12,7 +12,7 @@
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params::{self, EQ_HZ, EQ_Q_VALUES};
-use crate::native_ui::card::CardUiState;
+use crate::native_ui::card::{self, CardUiState};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono};
 use crate::native_ui::NativeAction;
@@ -91,17 +91,17 @@ fn response_db(a: Band, b: Band, hz: f32) -> f32 {
 pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     let painter = ui.painter().clone();
     let (left, top) = (rect.left(), rect.top());
-    let well = Rect::from_min_max(Pos2::new(left + 36.0, top + 8.0), Pos2::new(rect.right(), top + 208.0));
+    let well = Rect::from_min_max(Pos2::new(left + 72.0, top + 16.0), Pos2::new(rect.right(), top + 384.0));
 
     // Scales: dB on the left, frequencies under the well.
     for (db, text) in [(15.0_f32, "+15"), (0.0, "0"), (-15.0, "-15")] {
         let y = well.bottom() - (db + 15.0) / 30.0 * well.height();
-        painter.text(Pos2::new(well.left() - 8.0, y), Align2::RIGHT_CENTER, text, font_mono(&painter, 7.5), theme::INK_MUTED);
+        painter.text(Pos2::new(well.left() - 16.0, y), Align2::RIGHT_CENTER, text, font_mono(&painter, 13.0), theme::INK_MUTED);
     }
     for (hz, text) in [(50.0_f32, "50"), (100.0, "100"), (1000.0, "1k"), (10000.0, "10k"), (20000.0, "20k")] {
         let x = well.left() + freq_pos(hz) * well.width();
         let align = if hz >= F_HI { Align2::RIGHT_CENTER } else { Align2::CENTER_CENTER };
-        painter.text(Pos2::new(x, well.bottom() + 10.0), align, text, font_mono(&painter, 7.5), theme::INK_MUTED);
+        painter.text(Pos2::new(x, well.bottom() + 20.0), align, text, font_mono(&painter, 13.0), theme::INK_MUTED);
     }
     painter.line_segment(
         [Pos2::new(well.left(), well.center().y), Pos2::new(well.right(), well.center().y)],
@@ -133,7 +133,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     // Scroll over a node sets its Q.
     for (k, n) in nodes.iter().enumerate() {
         let c = Pos2::new(well.left() + n.x * well.width(), well.bottom() - n.y * well.height());
-        let hit = Rect::from_center_size(c, Vec2::splat(16.0));
+        let hit = Rect::from_center_size(c, Vec2::splat(32.0));
         let resp = ui.interact(hit, ui.id().with(("vc2_eq_q", k)), Sense::hover());
         if resp.hovered() {
             let s = super::scroll_step(ui);
@@ -155,8 +155,8 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         ("EQ 2 Q", params::EQ2_Q),
         ("EQ 2 GAIN", params::EQ2_GAIN),
     ];
-    super::ring_grid(ui, "vc2_eq_rings", Pos2::new(left, top + 236.0), rect.width(), 6, RingSize::Small, st, actions, &items);
-    let _ = kit::spaced_label(&painter, Pos2::new(left, top + 222.0), Align2::LEFT_CENTER, "BANDS", 7.5, 1.2, theme::INK_SEC);
+    super::ring_grid(ui, "vc2_eq_rings", Pos2::new(left, top + 472.0), rect.width(), 6, RingSize::Small, st, actions, &items);
+    let _ = card::caption_at(&painter, Pos2::new(left, top + 440.0), Align2::LEFT_CENTER, "BANDS", theme::INK_SEC);
 
     // The carrier's amplifier, after the EQ.
     let amp = [
@@ -167,8 +167,8 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
         ("RELEASE", params::TVA_RELEASE),
         ("PAN", params::TVA_PAN),
     ];
-    super::ring_grid(ui, "vc2_amp_rings", Pos2::new(left, top + 320.0), rect.width(), 6, RingSize::Small, st, actions, &amp);
-    let _ = kit::spaced_label(&painter, Pos2::new(left, top + 306.0), Align2::LEFT_CENTER, "AMP", 7.5, 1.2, theme::INK_SEC);
+    super::ring_grid(ui, "vc2_amp_rings", Pos2::new(left, top + 640.0), rect.width(), 6, RingSize::Small, st, actions, &amp);
+    let _ = card::caption_at(&painter, Pos2::new(left, top + 616.0), Align2::LEFT_CENTER, "AMP", theme::INK_SEC);
 }
 
 /// Both bands as read from the card.

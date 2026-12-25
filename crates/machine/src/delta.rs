@@ -38,7 +38,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
 use crate::snapshot::{HEADER_LEN, MAGIC};
-use crate::{Machine, SNAPSHOT_VERSION};
+use crate::{Machine, Model, SNAPSHOT_VERSION};
 
 /// Delta layout version written after [`DELTA_MAGIC`].
 pub const DELTA_FORMAT: u32 = 1;
@@ -113,7 +113,15 @@ pub fn checksum(bytes: &[u8]) -> u32 {
 /// Fails if the file cannot be read, is not a snapshot of the current format version, or its
 /// compressed stream is damaged.
 pub fn snapshot_payload(path: &Path) -> io::Result<Vec<u8>> {
-    let mut input = BufReader::new(File::open(path)?);
+    snapshot_payload_from(BufReader::new(File::open(path)?))
+}
+
+/// [`snapshot_payload`] for bytes already in memory or in another reader, the file's bytes as
+/// [`crate::snapshot::save_to`] wrote them.
+///
+/// # Errors
+/// As [`snapshot_payload`].
+pub fn snapshot_payload_from(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0u8; HEADER_LEN];
     input.read_exact(&mut header)?;
     if header[..MAGIC.len()] != MAGIC[..] {
@@ -181,6 +189,19 @@ impl Machine {
         bincode::serde::encode_into_std_write(&self.board.dsp, &mut *out, cfg).expect("the DSP encodes");
     }
 
+    /// [`payload_into`](Self::payload_into), asking `stop` before each `piece` bytes (and before the
+    /// first): once it says yes the encode ends there, `out` holds only the part made so far, and
+    /// this returns `false`. Run to the end it returns `true` and `out` holds the same bytes as
+    /// `payload_into` gives. The machine is not touched, so a caller that stops loses nothing but
+    /// the time spent; one that finishes has a consistent state.
+    pub fn payload_into_until(&self, out: &mut Vec<u8>, piece: usize, stop: impl FnMut() -> bool) -> bool {
+        let cfg = bincode::config::standard();
+        out.clear();
+        let mut pieces = Pieces { out, piece: piece.max(1), next: 0, stop };
+        bincode::serde::encode_into_std_write(self, &mut pieces, cfg).is_ok()
+            && bincode::serde::encode_into_std_write(&self.board.dsp, &mut pieces, cfg).is_ok()
+    }
+
     /// Length in bytes of [`payload`](Self::payload), counted without building it. A caller that
     /// will encode into a buffer sizes the buffer from this, so the encode does not grow it.
     ///
@@ -217,6 +238,38 @@ impl Machine {
     }
 }
 
+/// A writer into a `Vec` that asks `stop` before every `piece` bytes and fails the write once it
+/// says yes (see [`Machine::payload_into_until`]). A write longer than what is left of a piece is
+/// taken in part, so a large memory is split too.
+struct Pieces<'a, F: FnMut() -> bool> {
+    out: &'a mut Vec<u8>,
+    piece: usize,
+    /// The length at which `stop` is asked next.
+    next: usize,
+    stop: F,
+}
+
+impl<F: FnMut() -> bool> Write for Pieces<'_, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.out.len() >= self.next {
+            if (self.stop)() {
+                return Err(io::Error::other("the encode was stopped"));
+            }
+            self.next = self.out.len() + self.piece;
+        }
+        let n = buf.len().min(self.next - self.out.len());
+        self.out.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Decode a payload: the machine, then the DSP, with the same post-load step a snapshot file gets.
 fn from_payload(bytes: &[u8]) -> Result<Machine, DeltaError> {
     let cfg = bincode::config::standard();
@@ -230,6 +283,42 @@ fn from_payload(bytes: &[u8]) -> Result<Machine, DeltaError> {
     dsp.after_load();
     machine.board.dsp = dsp;
     Ok(machine)
+}
+
+/// The memories of a state payload a reader of the synth's RAM needs, borrowed from the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadRams<'a> {
+    /// The model whose board the payload holds.
+    pub model: Model,
+    /// SDRAM (area 3).
+    pub sdram: &'a [u8],
+    /// The XT's second RAM bank (empty on the V-Synth).
+    pub xt_ram: &'a [u8],
+}
+
+/// The start of a payload, up to the two RAMs: the fields of [`Machine`] and [`crate::Board`] in
+/// their order (bincode writes a nested struct's fields in place, with no framing).
+#[derive(serde::Deserialize)]
+struct PayloadStart<'a> {
+    _cpu: crate::Cpu,
+    model: Model,
+    #[serde(borrow)]
+    _flash: crate::flash::FlashInPayload<'a>,
+    sdram: &'a [u8],
+    xt_ram: &'a [u8],
+}
+
+/// The model, SDRAM and XT RAM of a state payload (see [`Machine::payload`]), read in place: only the
+/// CPU and the flash's small state ahead of them are decoded, nothing of the size of a RAM is copied.
+/// For a reader of the synth's memory at a saved moment that has the payload but not the machine.
+///
+/// # Errors
+/// [`DeltaError::Corrupt`] if the bytes do not start like a machine's payload.
+pub fn payload_rams(payload: &[u8]) -> Result<PayloadRams<'_>, DeltaError> {
+    let cfg = bincode::config::standard();
+    let (start, _): (PayloadStart<'_>, usize) =
+        bincode::serde::borrow_decode_from_slice(payload, cfg).map_err(|e| DeltaError::Corrupt(e.to_string()))?;
+    Ok(PayloadRams { model: start.model, sdram: start.sdram, xt_ram: start.xt_ram })
 }
 
 /// Number of pages a payload of `len` bytes is split into.
@@ -594,6 +683,30 @@ mod tests {
         assert_eq!(apply_pages(&base, &delta, "pkg").expect("apply"), shorter);
     }
 
+    /// Encoded in pieces, the payload is byte for byte the whole one; stopped, it ends within a
+    /// piece of where it was stopped, and the machine is as it was.
+    #[test]
+    fn a_payload_in_pieces_is_the_whole_one_and_stops_within_a_piece() {
+        let mut machine = Machine::new(counter_flash(), Model::VSynthXt, None);
+        machine.run(1_000, None);
+        let whole = machine.payload();
+        let mut out = Vec::new();
+        let mut asked = 0;
+        assert!(machine.payload_into_until(&mut out, 1 << 16, || {
+            asked += 1;
+            false
+        }));
+        assert_eq!(out, whole);
+        assert!(asked >= whole.len() / (1 << 16), "asked before each piece: {asked}");
+        let mut left = 3;
+        assert!(!machine.payload_into_until(&mut out, 1 << 16, || {
+            left -= 1;
+            left == 0
+        }));
+        assert_eq!(out.len(), 2 << 16, "stopped before the third piece");
+        assert_eq!(machine.payload(), whole, "the machine is untouched");
+    }
+
     #[test]
     fn machine_delta_round_trip_resumes_exactly() {
         let mut original = Machine::new(counter_flash(), Model::VSynth, None);
@@ -612,6 +725,24 @@ mod tests {
         assert_eq!(restored.steps, original.steps);
         assert_eq!(format!("{:?}", restored.cpu), format!("{:?}", original.cpu));
         assert!(restored.board.sdram == original.board.sdram, "SDRAM differs after resume");
+    }
+
+    #[test]
+    fn payload_rams_are_the_machines_rams() {
+        for model in [Model::VSynth, Model::VSynthXt] {
+            let mut machine = Machine::new(counter_flash(), model, None);
+            machine.run(500, None);
+            machine.board.sdram[0x1234] = 0xA5;
+            if let Some(b) = machine.board.xt_ram.last_mut() {
+                *b = 0x5A;
+            }
+            let payload = machine.payload();
+            let rams = payload_rams(&payload).expect("the payload's RAMs");
+            assert_eq!(rams.model, model);
+            assert!(rams.sdram == machine.board.sdram.as_slice(), "SDRAM");
+            assert!(rams.xt_ram == machine.board.xt_ram.as_slice(), "XT RAM");
+        }
+        assert!(matches!(payload_rams(&[1, 2, 3]), Err(DeltaError::Corrupt(_))));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "vxt-plugin"
-version = "0.1.7"
+version = "0.3.0"
 description = "VXT Emulator: CLAP, VST3 and (macOS) AU instrument that runs the user's own V-Synth XT OS package through vxt-engine"
 edition = "2024"
 rust-version = "1.97"
@@ -12,7 +12,7 @@ publish = false
 # two packages that link the same native library in one resolution). Build it from this folder.
 [workspace]
 members = [".", "xtask"]
-exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug_egui"]
+exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug", "vendor/nih_plug_egui"]
 resolver = "3"
 
 [lib]
@@ -38,14 +38,16 @@ log = "0.4"
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3", "standalone", "assert_process_allocs"] }
 vxt-engine = { path = "../engine" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+# The Zerosize Audio UI kit: every control the editors draw. Pinned to a commit of its main.
+zerosize-ui = { git = "https://github.com/zerosize-audio/ui", rev = "c996312e777ed5dc7e2ca0263ea841b3bcb38e4a" }
 rfd = "0.15"
 rubato = "5.1"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
-# The daily check for a newer release on GitHub (src/update.rs). Default features: rustls, no OpenSSL.
-ureq = "3"
-# Reads the release JSON from GitHub and writes the update record (src/update.rs).
+# The HD ANALYZER page spectrum (src/analyzer).
+rustfft = "6"
+# Reads the JSON chunk of the 3D background's GLB model (src/native_ui/bg3d.rs).
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -63,9 +65,18 @@ clap-wrapper = { version = "0.18.0", default-features = false, features = ["auv2
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
-assert_no_alloc = "1.1"
+# The fork nih-plug uses, so the guard nih-plug installs as the global allocator is the one these tests check.
+assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }
 # Writes the PNG previews of the unit tests and the ignored visual-check tests.
 png = "0.17"
+# The unload smoke host (examples/unload_smoke.rs): loads the built CLAP binary and unloads it. The
+# CLAP types at the revision nih-plug uses.
+libloading = "0.8"
+clap-sys = { git = "https://github.com/micahrj/clap-sys.git", rev = "25d7f53fdb6363ad63fbd80049cb7a42a97ac156" }
+
+[target.'cfg(unix)'.dev-dependencies]
+# The unload smoke host asks the loader whether the library is still mapped after the unload.
+libc = "0.2"
 
 [lints.rust]
 unsafe_code = "allow"
@@ -87,6 +98,10 @@ egui-baseview = { path = "vendor/egui-baseview" }
 # size per skin (see `editor::set_skin_mode`). Otherwise the same crate at the same nih-plug rev.
 [patch."https://github.com/robbert-vdh/nih-plug"]
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
+# nih_plug with the wrappers' auxiliary bus loops bounded by the buses the host passed: a host that
+# passed fewer inputs than the layout's main + sidechain read past its bus array and crashed
+# (see vendor/nih_plug/README.md).
+nih_plug = { path = "vendor/nih_plug" }
 
 # This crate is its own workspace, so the root profile does not apply here. Whole-program LTO with
 # one codegen unit lets the JIT runtime, the machine and the engine inline across crates: about 9%

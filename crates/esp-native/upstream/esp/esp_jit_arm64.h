@@ -93,7 +93,8 @@ namespace esp
 		void addShifted(const Gp& d, const Gp& l, const Gp& r, unsigned shift) { a.add(d, l, r, asmjit::a64::lsl(shift)); }
 		void signedBits(const Gp& d, const Gp& s, unsigned start, unsigned width) { a.sbfx(d, s, start, width); }
 		void bits(const Gp& d, const Gp& s, unsigned start, unsigned width) { a.ubfx(d, s, start, width); }
-		void invert(const Gp& d, const Gp& s) { a.mvn(d, s); }
+		// Parenthesized so MSVC arm64_neon.h's `#define mvn neon_not` does not expand the method name.
+		void invert(const Gp& d, const Gp& s) { (a.mvn)(d, s); }
 		void negate(const Gp& d, const Gp& s) { a.neg(d, s); }
 		void select(const Gp& d, const Gp& yes, const Gp& no, Cond c) { a.csel(d, yes, no, cc(c)); }
 		void selectZero(const Gp& d, const Gp& yes, Cond c) { a.csel(d, yes, zero(d), cc(c)); }

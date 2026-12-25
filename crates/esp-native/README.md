@@ -14,12 +14,19 @@ with its own licence file.
 | asmjit (`upstream/asmjit/src/asmjit`, `LICENSE.md`) | https://github.com/asmjit/asmjit | `3577608cab0bc509f856ebf6e41b2f9d9f71acc4` (2023-04-27) |
 | `shim/`, `src/`, `examples/`, `build.rs` | this repository | - |
 
-The vendored ESP files are byte-identical to the blobs of the commit above (git blob SHA-1
-checked against the GitHub tree), with one exception: `upstream/esp/esp_base.h` and
-`upstream/esp/esp_interpreter.h` each carry one added friend declaration (`StateImage`, for the
+The vendored ESP files are the blobs of the commit above (git blob SHA-1 checked against the GitHub tree)
+with the changes below; the others are byte-identical.
+
+- **Second tier** (this repository, not upstream): `upstream/esp/esp_specialize.h` is new, and `esp.h`,
+  `esp_base.h` and `esp_jit_backend.h` are changed to use it. A program that has run for a while is compiled a
+  second time with its coefficients as constants, and `SecondTier::runSteady` runs many frames of it in
+  one loop while the host leaves the chip alone. x86-64 only; other hosts run the first tier. It gives the
+  same bits as the first tier (`tests/second_tier.rs`).
+- `upstream/esp/esp_base.h` and `upstream/esp/esp_interpreter.h` each carry one added friend declaration (`StateImage`, for the
 chip state image; marked `esp-native: state image access`), and `esp_interpreter.h` carries a second
-(`ScheduleProbe`, for the kernel gate's lockstep probe; marked `esp-native: schedule probe`). Nothing
-else in the upstream headers changed; notices are unmodified.
+(`ScheduleProbe`, for the kernel gate's lockstep probe; marked `esp-native: schedule probe`).
+
+Notices are unmodified.
 
 asmjit: the gearmulator commit's gitlink points to `32b5f78700e68684066feb99d583d6fb2a4e3b22`
 (2025-09-08). The ESP sources do not compile against that revision (they use the asmjit API

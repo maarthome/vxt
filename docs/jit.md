@@ -15,21 +15,32 @@ exact but lets device events land up to one compiled unit late (see *Timing mode
 
 ## Crate layout
 
-* `crates/jit` (package `sh4-jit`): block discovery, block cache, Cranelift code generation,
-  dispatcher helpers. Depends on `sh4` and the Cranelift crates. This is the only crate allowed
-  to use `unsafe`; every `unsafe` block carries a `// SAFETY:` comment.
+* `crates/jit` (package `sh4-jit`): block discovery, block cache, code generation (the
+  hand-written backend by default, Cranelift as the alternative; see *Hand-written backend*),
+  dispatcher helpers. Depends on `sh4`, `dynasmrt` and the Cranelift crates. This is the only crate
+  allowed to use `unsafe`; every `unsafe` block carries a `// SAFETY:` comment.
   * `discover.rs`: which steps a block holds (and where a block continues past a branch).
   * `inline.rs`: inline code per instruction (`plan`, `Vars`, the effects), and the helper calls.
   * `footprint.rs`: per-opcode footprint of a helper step (which cacheable registers it reads and
     writes), and its test.
   * `regcache.rs`: the register cache (`RegCache`), the per-function invariants (`Consts`).
-  * `codegen.rs`: block functions, side exits, chaining, native loops, the two-pass emission.
+  * `codegen.rs`: block functions, side exits, chaining, native loops, the two-pass emission
+    (Cranelift).
+  * `hand/`: the hand-written backend: the register map (`regmap.rs`), the emitter interface
+    (`emit.rs`) and its arm64 and x86-64 emitters (`a64.rs`, `x64.rs`), the entry stub
+    (`stubs.rs`), the lowering (`lower.rs`, `lower_fp.rs`, `lower_mem.rs`), region code generation
+    (`region.rs`) and the executable-memory arena (`arena.rs`).
   * `runtime.rs`: the step thunk, the wrapping bus with the exit rule, the chain trampoline.
   * `worker.rs`: the compile threads of the asynchronous mode (see *Asynchronous compilation*).
+  * `code_cache.rs`: the code cache file, its key, format, writer thread and compaction (see
+    *Code cache*).
+  * `saved.rs`: the saved form of one block's code, defined again in a later module.
   * `lib.rs`: the cache (`Jit`), keys, statistics, the profile report.
   * `tests.rs`: differential tests against the interpreter (fixed programs, directed family tests
     and random programs).
-* `sh4` stays safe. It provides `Cpu::step_at` and `sh4::cpu::jit_layout` (field offsets).
+* `sh4` stays safe. It provides `Cpu::step_at` and `sh4::cpu::jit_layout` (field offsets). Code
+  saved in the code cache relies on the layout fingerprint in its key (see *Code cache*), so a
+  change of those offsets must change the key.
 * `machine` stays safe. It owns the dispatcher (`run_unit`, `exec_block`, `next_block`) and the
   host hooks.
 
@@ -128,6 +139,15 @@ slot let the successor run under the old key; `delayed_slot_*_does_not_chain_und
 After a run the dispatcher adds the run's steps and cycles to the machine counters and advances
 devices for the part not yet advanced. If anything forced a mid-run sync, the cached event cap and
 interrupt state are recomputed before the next run.
+
+Device advances are lazy (`crates/machine/src/lazy.rs`): an advance that ends before the devices'
+next due cycle (the first cycle at which advancing would do more than move counters: a timer or
+serial event, a DMA countdown or queued job, a UART event, an IRL raise, a DSP frame, a panel poll
+with work) only records how far the devices lag, and the event cap and the pending interrupt come
+from caches. Every device access (the same set the exit rule syncs for) first brings the devices
+to its cycle and invalidates the caches, as do full advances, interrupt acknowledges and the start
+and end of each run call. The results are the eager ones bit for bit; debug builds (and the
+`lazy-check` feature) compare every cached value and every flush with an eagerly advanced shadow.
 
 Otherwise the dispatcher falls back to `Machine::step()` (the interpreter) for one step. That
 path takes interrupts, handles sleep, and covers short budgets and uncompiled PCs.
@@ -321,19 +341,128 @@ code and a list of dirty pages. Every RAM write path checks the bit; on a hit it
 and records the page. The JIT drains the list after every run and discards all blocks on those
 pages. Any flash write discards all flash blocks.
 
+## Hand-written backend
+
+The JIT has two code generators (`Backend`), and both run every step exactly as the interpreter
+does. The hand-written backend (`crates/jit/src/hand`, assembled with `dynasm`) is the default on
+arm64 and x86-64 under macOS, Linux and Windows; Cranelift is the default elsewhere: on other
+architectures the hand-written backend has no code generation, and on other OSes its arena maps no
+executable memory (`hand::SUPPORTED`). `SH4_JIT_BACKEND=cranelift` selects Cranelift and
+`SH4_JIT_BACKEND=hand` the hand-written backend, in every build (the engine, the plugin, `poc`,
+`jit_bench` and the tests), so the two can be compared in one binary. Case and surrounding
+whitespace are ignored; any other value, or none, gives the default. The variable is read when the
+`Jit` is made (`Jit::new`, `Backend::from_env`). When it names no backend and the hand-written
+backend cannot be set up (its arena gets no executable memory, for example in a host process that
+does not allow `MAP_JIT`), the `Jit` runs on Cranelift instead, and `Jit::backend` reports
+Cranelift, so the code cache is keyed for it. A variable that names the hand-written backend makes
+that failure an error.
+
+Both backends compile the same regions (a block is a region of one unit) and follow the same
+rules: the same inline plans (`inline::plan`; a step whose plan holds anything else runs on the
+helper, `jit_step`), the same helper footprints (`footprint.rs`), the same RAM checks and address
+tracking, the same control flow (native loops, region edges, chains through the link table, side
+exits) and the same budgets for block and exact timing. The differences are where values live and
+how a run is entered and left.
+
+**Run model.** A run is one native call. `Jit::run` passes the entry stub (`hand::stubs`) to
+`runtime::execute` as its `BlockFn` and the unit head's code as `ctx.entry`. The stub saves the
+host's callee-saved registers, sets up an aligned frame, loads the run's infrastructure (context,
+CPU, RAM map, cycle and step counters) and every guest register that has a host home from `Cpu`
+(T as `sr & 1`, FR from the bank `FPSCR.FR` selects), and calls the fragment. Fragments are not
+functions: they share the stub's frame and register assignment, jump to each other for region
+edges and chains, and call the helper for steps that are not inline. When the run ends a fragment
+returns into the stub, which stores every guest register back (T into bit 0 of `sr`, FR into the
+bank `fpscr` then selects), stores the counters into the context and returns 0, which ends
+`execute`'s loop. So the chain trampoline of the Cranelift path is not used: a chain is an indirect
+jump inside the run.
+
+Inside a run the cycle and step counters are in host registers. The CPU's `pc`, `cur_pc`,
+`in_slot` and the context's `last_pc` stay in memory but inline steps defer them (as
+`inline::MetaState` does for Cranelift): they are stored at exits and before helper calls, a chain
+stores `pc` and `last_pc`, and a region edge into a unit head stores none of them unless the head's
+first step may run on the helper (then it stores `last_pc`, because the helper's device sync reads
+it). A helper call stores and reloads only the pinned registers the step's footprint reads or
+writes and the ones the call clobbers, and the FR registers of the key's bank (`Emit::call_helper`).
+Generated code never writes FPCR or MXCSR, emits no fused multiply-add, and on x86-64 uses SSE2
+only.
+
+**Register map** (`hand/regmap.rs`; the code-cache key carries its version):
+
+| | arm64 | x86-64 |
+|---|---|---|
+| context, CPU | x19, x20 | rbp, rbx |
+| RAM | x21, the RAM map | r12, the host address of the RAM window |
+| cycles, steps | x22, x23 | r13, r14 |
+| R15, R14, R0, R4, T | x24, x25, x26, x27, x28 (callee-saved) | r15, r10, rsi, rdi, r11 |
+| R5, R6 | x7, x8 | r8, r9 |
+| R1–R3, R7–R13, PR, FPUL | R1–R3 in x4–x6, R7–R13 in x9–x15, PR x16, FPUL x17 | in `Cpu`, used as memory operands |
+| FR0–FR15 of the visible bank | v16–v31 | FR0–FR11 in xmm4–xmm15, FR12–FR15 in `Cpu` |
+| scratch | x0–x3, and x30 as the emitter's temporary | rax, rcx, rdx, and a frame slot |
+| FP scratch | v0–v7 | xmm0–xmm3 |
+
+On x86-64 the table gives the homes: where registers are at unit heads, chains and exits. Inside a unit
+the emitter moves them (`hand/places.rs`): a register that the steps ahead use often gets a host
+register, and the one whose next use is farthest away gives its up. A native loop's back edge moves them to
+where the loop's head has them, an exit moves them home out of line.
+
+On arm64 x18 is never used and x29 holds the frame. The entry stub keeps the return point of its
+call in a frame slot, and a fragment leaves with `ldr x30, [sp, #slot]; ret`, so x30 is free for
+the emitter inside fragments and every `ret` still pairs with the stub's call. On x86-64 a fragment
+keeps rsp where the stub's call left it (16-byte aligned), so helper calls need no adjustment;
+where an instruction cannot take its operands as they are, the emitter pushes and pops rax (and
+rcx). Its integer instructions are encoded in their shortest form (`X64::enc`), and rbx points 128
+bytes into `Cpu`, so R0–R15 and both FR banks are in reach of an 8-bit displacement. Fragments and helper calls use the System V convention on every OS, Windows included, like
+`BlockFn` and `jit_step`.
+
+**T in the host's flags** (x86-64). A compare whose T feeds the branch a few steps on, with only
+instructions between that leave the flags alone, sets no register: the branch tests the flags
+(`Gen::feeds_branch`). After a conditional branch T is known, and it is written only when something may
+read it (`Emit::settle_t`): at loop heads, exits and helper calls.
+
+**RAM window** (x86-64). An inline access tests its address against one constant window, instead of
+loading a RAM map entry, and a store also tests one flag per 1 MiB that says whether the chunk, or the first
+4 KiB after it, holds compiled code. What fails goes to the helper as before.
+
+**Going on after a helper step.** An access the inline code does not make runs its step on the helper. When
+it reaches a device, the devices are brought up to its cycle first. The run then goes on through the link
+table if the access changed neither the next event nor the pending interrupt (`JitHost::event_state`);
+otherwise it leaves, and `runtime::resume` reads both again and enters the next block without a
+round trip to the dispatcher. An indirect jump looks in the jump table first (`BlockCtx::jumps`), which
+holds only links that need no further test.
+
+**Memory.** Code lives in `hand::arena`: on arm64 macOS one `MAP_JIT` mapping with a per-thread
+write window, on x86-64 macOS an RWX `MAP_JIT` mapping, on Linux and Windows two views of the same
+pages (writable and executable). Publishing never changes the protection of memory another thread
+runs. The compile workers own an arena each, which maps 4 MiB chunks as it fills; the stubs live in
+an arena of their own, one page, for the life of the `Jit`. Under Rosetta (x86-64 macOS on Apple
+silicon) a dropped arena's 4 MiB chunks stay mapped in a process-wide pool (`os::Pool`) and are
+handed out again. When code is unmapped and new code is mapped at the same address, Rosetta can
+keep running the old code's translation (seen as a fragment running another fragment's steps after
+a flush); new code written over memory that stays mapped is a change it detects. The pool never
+shrinks: it holds as many chunks as were alive at once. On x86-64 macOS the stubs' arena keeps a
+whole 4 MiB chunk, so it goes to the pool too.
+
+**Tools.** `SH4_JIT_PROFILE=1` (debug and profiling builds) works with both backends.
+`SH4_JIT_DISASM` prints Cranelift code only. `cargo test -p sh4-jit --lib` runs the differential
+tests on the default backend; set `SH4_JIT_BACKEND=cranelift` to run them on Cranelift. Tests that
+apply to one backend only select it themselves, never through a filter on the command line.
+
 ## Asynchronous compilation
 
-Code generation (about 0.9 ms per block) can run on a worker thread, so the emulation thread never
-generates code. `Jit::set_async(true)` starts it (`crates/jit/src/worker.rs`); the engine uses it
-by default (`Options::jit_async`, `host_sim --jit-sync` turns it off), `poc --jit-async` selects it
-and `poc --jit` keeps the synchronous path.
+Code generation (about 0.9 ms per block with Cranelift, about 10 µs with the hand-written backend)
+can run on a worker thread, so the emulation thread never generates code. `Jit::set_async(true)`
+starts it (`crates/jit/src/worker.rs`); the engine uses it by default (`Options::jit_async`,
+`host_sim --jit-sync` turns it off), `poc --jit-async` selects it and `poc --jit` keeps the
+synchronous path.
 
 * **Who does what.** The emulation thread discovers the block (`discover`, which reads guest
   memory), marks its pages as code pages, and sends a `Region` (plain data: steps and keys) to the
-  worker. The worker owns the only Cranelift module; it runs the same `codegen::compile_region` and
-  finalizer as the synchronous path (`worker::build`), and returns the function's address with its
-  counters and the region. Code is never called on the worker, and the module never leaves it, so
-  nothing in the module has to be `Send`.
+  worker. Each worker thread owns its own code generator: a Cranelift module, or an arena for the
+  hand-written backend. It compiles as the synchronous path does (`worker::build`:
+  `codegen::compile_region` and the finalizer, or `hand::compile_region` and the arena's
+  `publish`), and returns the code's address (for hand-written code, also each unit head's) with
+  its counters and the region. Code is never called on the worker, and the generator never leaves
+  it, so nothing in a Cranelift module has to be `Send`.
 * **While a request is pending**, lookups of its entry return `None`. The dispatcher then
   interprets the block's first step (`Machine::run_unit`'s fallback). Interpreted and compiled code
   give the same results, so the block runs in the interpreter until its code is installed.
@@ -347,15 +476,15 @@ and `poc --jit` keeps the synchronous path.
   queued, so a store into it is seen. The machine drains dirty pages before every lookup
   (`run_unit`), and `invalidate_pages` cancels the pending requests on those pages;
   `invalidate_all` (flash writes) cancels all of them; a flush (cache full) clears the requests and
-  resets the worker's module, and its results are dropped by id. So a result that could be stale is
-  never installed.
+  resets the workers' generators, and their results are dropped by id. So a result that could be
+  stale is never installed.
 * **Shutdown.** Dropping the `Jit` sets a cancel flag, drops the channel, and joins the thread after
   the job in progress; queued jobs are not compiled. A panic in code generation fails that request
   only (`catch_unwind`); the block stays interpreted.
-* **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own module; requests
-  are dealt to them in turn. A reset (flush) starts a new module on every thread. The engine narrows
-  to one thread once the warm-up queue has drained (`Jit::set_compile_threads`); the idle threads
-  keep their code.
+* **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own code generator;
+  requests are dealt to them in turn. A reset (flush) starts a new module or arena on every thread.
+  The engine narrows to one thread once the warm-up queue has drained (`Jit::set_compile_threads`);
+  the idle threads keep their code.
 * **Covered PCs.** While a request is pending, the PCs of its steps are *covered*: a lookup at one
   of them is answered "interpret" without a new request. Without this, every interpreted step
   requested a block at its own PC, which is 2–3× the compiles the synchronous path makes.
@@ -375,10 +504,18 @@ and `poc --jit` keeps the synchronous path.
   Region formation runs on the calling thread, and the point of this mode is to keep compiles off it.
 * **Warm-up.** `engine::warm::precompile` calls `lookup` for every entry point of the warm list.
   With the worker that only queues the compiles, so warm-up returns at once and the blocks are
-  installed as the workers finish them, while audio plays. (The alternative, waiting for the queue
-  to drain before the engine reports ready, is 2 s instead of 0.3 s and was not better for dropouts
-  under load; see *Measurements*.)
-  The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory) holds the
+  installed as the workers finish them, while audio plays. (Waiting for the queue to drain before
+  the engine reports ready took 2 s instead of 0.3 s and was not better for dropouts under load; see
+  *Measurements*.)
+  The exception is a full compile: when compile jobs are still queued after `CACHE_WAIT` (2 s) and
+  they make up at least half of the warm list, and the code cache is writable, the start waits
+  silently, reporting `Status::Compiling { percent }`, until the queue drains, 5 s pass with no job
+  finished, 120 s pass in all, or the start is stopped. The wait is limited to this case on
+  purpose: a partial compile, or a start without a writable cache, keeps the return at once and the
+  install while audio plays. A cache that cannot be written never fills, so it would make every
+  start wait.
+  The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory, and
+  `{hash}-vc1-…` and `{hash}-vc2-…` for the V-Card modes, which have no scripted session) holds the
   entry points the live JIT compiled in earlier sessions, such as program changes in the user's own
   sounds, which the scripted session does not reach. The worker saves it every 60 s while playing
   (when the JIT has compiled since the last save) and when the engine stops, merged with the previous
@@ -451,6 +588,81 @@ no JIT, `--jit`, and three runs of `--jit-async` give the same audio. Boot oracl
 brief names no longer loads (the snapshot format changed), so the play oracle here starts from a
 fresh snapshot taken at 15 G cycles with `--jit`.
 
+## Code cache
+
+With the engine's `jit_code_cache` option on (the default), compiled blocks are kept in a file in
+the cache folder, so a later start defines them without compiling them again. The engine opens the
+file once at start, after the JIT is set up for play (`engine::worker::attach_code_cache`).
+
+* **Name.** `<hash>[-vc1|-vc2]-v<snapshot version>-jit-c<code format>-<key as 16 hex digits>.code`
+  (`engine::cache::code_cache_path`). Beside it: `.lock` (the writer's lock), `.new` (a compacted
+  copy waiting to replace the file) and `.new.tmp` (a compacted copy being written). A writable
+  start removes the code files of the same hash and card under other keys, with their leftovers.
+* **Key.** `code_key(backend, block_timing)` hashes the code format, `SH4_JIT_SOURCE_HASH`, the
+  code generator's part, the layout fingerprint and the timing mode. For Cranelift the generator's
+  part is its version, target and flags and the optimisation level; for the hand-written backend it
+  is its name, the assembler's version (`DYNASM_VERSION`, the `dynasm` and `dynasmrt` version), the
+  register map's version (`regmap::REGMAP_VERSION`, now 2), the target architecture and, on x86-64,
+  `sse2`. So the two backends never load each other's code, and a change of the register map or of
+  the fragments' calling convention must change the version. Tests check `CRANELIFT_VERSION` and
+  `DYNASM_VERSION` against Cargo.lock, so an upgrade of either generator changes the key.
+  A compiled block is a function of its steps (the guest instructions, and the key bits they were
+  compiled under) and of the generator that compiled them. The source hash covers the generator
+  (`crates/jit/build.rs` adds the output of `rustc -vV`). The layout fingerprint covers the size and
+  alignment of `sh4::Cpu` and each offset that generated code reads or writes directly. `Cpu` is
+  `repr(Rust)`, so a compiler can move its fields; the runtime's `BlockCtx` and `Link` are `repr(C)`
+  and are listed too. The test `layout_offsets_cover_codegen` fails when codegen uses an offset the
+  list lacks.
+  Each entry also stores its steps, and a lookup matches them exactly.
+  The engine also binds the key to a hash of this computer's ID and the firmware hash, so a cache
+  copied to another computer or used with other firmware is never loaded. Without a readable
+  machine ID the hash of the home folder path stands in for it.
+* **Format.** Code format 2. A 32-byte header: `VXTJITC1`, the code format (`u32`), zeros, the key (`u64`).
+  Then entries, each a length (`u32`), a body and a MAC (`u64`): the first 8 bytes of HMAC-SHA256 over
+  the body, with a key bound to this computer and the firmware (made by the engine). An entry whose MAC
+  does not hold is dropped, so a file written on another computer fails its check. The body holds the
+  block's PC, key and steps, the code alignment, the code bytes and the relocations. The file is read
+  through a memory map.
+* **One writer.** The process that takes the exclusive lock on `.lock` is the only writer. Any other
+  open reads the file and writes nothing. The lock is held for the cache's life.
+* **Writer thread.** The writer appends the records it is sent, in batches, on a background thread
+  (`sh4-jit-cache-writer`). A record that would take the file past 256 MiB is dropped, and the thread
+  keeps running, so a queued compaction still runs and the queue still drains. The compile threads
+  never wait for the writer: a record that would take its backlog of unwritten records past 64 MiB
+  (`QUEUE_BYTES`, about twice a whole warm-up's records on x86-64) is dropped and counted in
+  `cache_dropped`. A writer that stops after a failed write gives back the backlog of the records
+  still queued, and later saves are refused without counting. On open, a torn tail (a short or
+  corrupt last entry) is cut before the first append.
+* **Compaction and the swap.** A file is worth compacting when it holds more than 1.5 times as many
+  entries as distinct blocks, or when it is full (within 1 MiB of its cap, or the writer has dropped
+  a record). The writer then writes one copy of each distinct block, the latest, the entries of the
+  blocks the session has warm first, into `.new.tmp`. It syncs and renames that to `.new` only when
+  complete. The session keeps its file. The next writable open with the same key renames `.new` over
+  the file; a `.new` with another key's header is removed.
+* **Failure.** Failures are silent. A file that cannot be read gives an empty cache. One that cannot
+  be locked gives a read-only cache. An I/O error while the file is read gives a read-only session
+  that truncates nothing. The JIT then compiles as it would without a cache, and the start does not
+  wait for the compile queue (see *Warm-up*), since only a writable cache fills.
+* **Deleting.** The `.code`, `.lock`, `.new` and `.new.tmp` files of the cache folder are safe to
+  delete. The next start compiles again and writes a new file. Delete them when no instance is
+  open: on Windows a file that an instance has mapped cannot be deleted until it closes.
+
+**Keys.** The code cache entries are signed with an HMAC, and the boot snapshots are encrypted with
+XChaCha20-Poly1305. Both keys are bound to this computer and to the firmware. Without a machine ID, the
+binding is the host name and a per-install secret (`install-key`, in the app-support folder beside the
+cache folder, 0600).
+
+**Boot snapshots** (`<hash>[-vc1|-vc2]-v<snapshot version>-sealed.snap`) are encrypted with
+XChaCha20-Poly1305 (`engine::sealed`, magic `VXTSEAL1`). The file name is bound as associated data, so a
+renamed file does not open. A copied snapshot fails to open, and the engine boots the package instead.
+The first start after the update seals an older build's plain snapshot (`-v<snapshot version>.snap`) in
+place, with no extra boot: the same bytes are sealed, and the plain file is removed. Saved projects are
+unaffected: their deltas are made against the decrypted snapshot, which is the same on every computer.
+
+Tests: `cargo test -p sh4-jit code_cache:: saved::` (format, torn tails, compaction, the cap, the
+key and layout list); `cargo test -p vxt-engine --lib cache:: sealed:: machine_id::` (paths, stale files,
+adoption, sealing and keys).
+
 ## Host interface
 
 `sh4::Bus` gains defaulted methods (the interpreter ignores them): `is_plain_memory`,
@@ -510,7 +722,10 @@ DIV0/DIV1, the multiply-accumulate forms, TST #imm,R0, SHLL16 and friends).
 head reached with the same registers as at its previous visit is a candidate. The iteration from
 it is executed once through a recording bus and accepted only when it is state-idempotent: the
 architectural state is unchanged, no store reaches a device, the net RAM effect is nothing, every
-load is from RAM or flash, and no interrupt is acknowledged or due. The accepted iteration is then
+load is from RAM or flash, and no interrupt is acknowledged or due. An accepted head is a stop for
+good: regions that run through it are dropped, and form again without it. Every so often the dispatcher
+also runs one block at a time for a while (`idle::Search`), to find an idle loop inside code that
+compiled runs no longer leave. The accepted iteration is then
 repeated as a whole up to the next event (`Machine::skip_proven`): the clock, the step and retired
 counts and the devices advance by whole iterations.
 
@@ -553,10 +768,11 @@ entry), the compile time, the opcode mix, the helper-step share with its opcode 
 hottest blocks and their disassembly. Native loop passes are not counted as runs, so the per-block
 counts under-count loops (the step mix is not affected).
 
-`SH4_JIT_DISASM=<hex pc>` prints, for every compiled function that holds that guest PC, the Cranelift
-IR and the ARM64 host code (`codegen::compile_region`, on stderr). The functions are separated by
-their `jit disasm: IR` and `jit disasm: host code` lines, so the host instructions of one function
-can be counted from the section between them. It changes nothing else, and it is off by default.
+`SH4_JIT_DISASM=<hex pc>` (Cranelift backend only) prints, for every compiled function that holds
+that guest PC, the Cranelift IR and the ARM64 host code (`codegen::compile_region`, on stderr).
+The functions are separated by their `jit disasm: IR` and `jit disasm: host code` lines, so the host
+instructions of one function can be counted from the section between them. It changes nothing else,
+and it is off by default.
 
 ## Status
 
