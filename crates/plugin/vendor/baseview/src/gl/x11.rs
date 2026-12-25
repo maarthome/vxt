@@ -173,8 +173,15 @@ impl GlContext {
             let mut relaxed = config.clone();
             let mut relaxation = 0;
             loop {
+                // The size attributes are minimums, but GLX matches the boolean ones exactly.
+                // So passing GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB = 0 does not mean "sRGB does not
+                // matter", it means "must NOT be sRGB-capable" - and on a server whose every
+                // config is sRGB-capable that matches nothing at all, however much else is
+                // relaxed. Ask for sRGB only when it is wanted, and leave the attribute out
+                // otherwise. Same for the sample attributes, which only belong in the list
+                // when multisampling was actually asked for.
                 #[rustfmt::skip]
-                let fb_attribs = [
+                let mut fb_attribs: Vec<i32> = vec![
                     glx::GLX_X_RENDERABLE, 1,
                     glx::GLX_X_VISUAL_TYPE, glx::GLX_TRUE_COLOR,
                     glx::GLX_DRAWABLE_TYPE, glx::GLX_WINDOW_BIT,
@@ -186,11 +193,17 @@ impl GlContext {
                     glx::GLX_DEPTH_SIZE, relaxed.depth_bits as i32,
                     glx::GLX_STENCIL_SIZE, relaxed.stencil_bits as i32,
                     glx::GLX_DOUBLEBUFFER, relaxed.double_buffer as i32,
-                    glx::GLX_SAMPLE_BUFFERS, relaxed.samples.is_some() as i32,
-                    glx::GLX_SAMPLES, relaxed.samples.unwrap_or(0) as i32,
-                    GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB, relaxed.srgb as i32,
-                    0,
                 ];
+                if let Some(samples) = relaxed.samples {
+                    fb_attribs.extend_from_slice(&[
+                        glx::GLX_SAMPLE_BUFFERS, 1,
+                        glx::GLX_SAMPLES, samples as i32,
+                    ]);
+                }
+                if relaxed.srgb {
+                    fb_attribs.extend_from_slice(&[GLX_FRAMEBUFFER_SRGB_CAPABLE_ARB, 1]);
+                }
+                fb_attribs.push(0);
 
                 let mut n_configs = 0;
                 let fb_config =
@@ -234,6 +247,7 @@ impl GlContext {
                 // order a remote or software X server is likely to be missing them.
                 relaxation += 1;
                 match relaxation {
+                    // Drops the attribute from the list entirely, rather than asking for 0.
                     1 if relaxed.srgb => relaxed.srgb = false,
                     1 | 2 if relaxed.samples.is_some() => relaxed.samples = None,
                     1..=3 if relaxed.alpha_bits > 0 => relaxed.alpha_bits = 0,
